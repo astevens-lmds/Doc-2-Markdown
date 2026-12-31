@@ -168,4 +168,4 @@ def test_lab_refuses_repo_and_sample_folders(tmp_path, capsys):
 def test_module_entry_point():
     out = subprocess.run([sys.executable, "-m", "doc2md", "--version"], capture_output=True, text=True,
                          check=True)
-    assert out.stdout.startswith("doc2md 3.0.0")
+    assert out.stdout.startswith("doc2md 3.1.0a1")

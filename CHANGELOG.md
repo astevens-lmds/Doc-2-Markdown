@@ -5,6 +5,19 @@ All notable changes to PDF-MD Converter will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.0a1] - 2026-12-31 — Phase 3a: page-window engine for large records (alpha)
+
+Conversion output is unchanged: every golden fixture converts byte for byte as in 3.0.0, also with one-page windows.
+
+- **Page-window engine (`doc2md.engine`).** PDFs converted without AI or Tika run in windows of pages (default 32) instead of one whole-document call. Heading levels are ranked over the whole document (pymupdf4llm ranks heading sizes per call, so naive windows changed levels); blank-page preflight, the fast-path rule and the whole-document fallback stay document-wide. Progress counts real pages and cancel is checked between pages.
+- **Resume.** Each window is checkpointed privately (0700/0600, atomic, refused if linked, shared or group-readable) under a key of source SHA-256, options and engine version. The CLI resumes automatically (`--no-resume`, `--no-checkpoint`), MCP `resume_job` continues from the last window, and the web app has Cancel and Resume. Checkpoints are deleted on success, expire with the retention setting and are listed or purged with `doc2md checkpoints`.
+- **Parallel pages.** Spawned worker processes (default cores − 2, `--workers`, `DOC2MD_PAGE_WORKERS`) with umask 077, `OMP_THREAD_LIMIT=1`, the telemetry variables, a loopback-only socket guard and a parent-death watchdog. Results are assembled in page order. MCP jobs share a machine-wide slot pool (`DOC2MD_MAX_PAGE_WORKERS`).
+- **Split output.** `--split-pages N`, MCP `output.split_pages` and the web *Pages per volume* field write `name.vol01.md`… and `name.index.md` (page ranges, counts and detected Bates ranges). Volumes keep original page numbers. Output is streamed to disk; `convert()` returns a lazily assembled result (`ConversionResult.iter_markdown`, `write_markdown`, `release`), and MCP stores results in page-aligned segments so `read_markdown` reads only what it needs.
+- **Inputs and limits.** Defaults rise to 10,000 pages and 4,096 MiB. The web app converts files by local path under folders allowed in Settings (`input_roots`; links, FIFOs, hard links and `/` or home refused). Source snapshots are APFS clones where possible, with a streaming fallback; the digest is computed from the snapshot either way. `inspect` and MCP `inspect_document` report a preflight estimate (page mix and expected time), shown before long jobs.
+- **Accounting.** Every page is ok, blank, failed or skipped; summaries collapse failed ranges (`failed: 1201–1203, 2877`). The JSON result and MCP file results add `page_counts` and `failed_ranges`.
+- **Benchmarks.** `doc2md lab bench` builds synthetic text, scanned and mixed PDFs outside the repository and reports pages/s, peak RSS, disk and time to first progress.
+- **Deferred.** AI, vision, Tika and image extraction keep the whole-document path. Per-page engine routing (3b) and character-level lost-text accounting are not in this release. A volume set is published file by file, not atomically as a group, and re-splitting into fewer volumes leaves older extra volumes in place.
+
 ## [3.0.0] - 2026-12-31 — Local MCP server
 
 - Added `doc2md-mcp` with 11 typed stdio tools, progress, bounded Markdown resources, page rendering and hidden-text warnings. The server offers only local conversion modes.
