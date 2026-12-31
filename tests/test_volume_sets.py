@@ -134,6 +134,10 @@ def test_readers_detect_a_replaced_or_missing_volume(tmp_path):
     assert "record.vol03.md" in " ".join(verify_volume_set(index)["problems"])
     index.write_text(index.read_text().replace("ok 5", "ok 6"))  # an edited index proves nothing
     assert verify_volume_set(index)["state"] == "unverified"
+    index.unlink()
+    assert verify_volume_set(out / "record.vol01.md") == {
+        "state": "unverified", "count": 0, "volumes": [], "problems": ["record.index.md: index missing"]}
+    assert verify_volume_set(out / "notes.md")["state"] == "none"
 
 
 def test_resplit_removes_only_unmodified_stale_volumes(tmp_path):
@@ -185,3 +189,21 @@ def test_volume_set_refuses_user_files_and_links(tmp_path):
     record_exports(out, second["digests"])
     assert json.loads((out / ".doc2md-exports.json").read_text())["doc2md_exports"] == 1
     result.release()
+
+
+def test_publish_without_overwrite_never_removes_stale_volumes(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    source = note_pdf(tmp_path / "record.pdf", 9, "Original")
+    assert publish(source, out / "record.md", 2) == (0, "")   # five volumes, all in the manifest
+    for name in ("record.index.md", "record.vol01.md", "record.vol02.md", "record.vol03.md"):
+        (out / name).unlink()
+    import doc2md
+    result = doc2md.convert(source, execution=doc2md.Execution(workers=1))
+    publish_volumes(source, out / "record.md", result.body, 4, manifest=read_manifest(out))  # no overwrite
+    result.release()
+    names = sorted(p.name for p in volumes_on_disk(out))
+    assert names == ["record.vol01.md", "record.vol02.md", "record.vol03.md", "record.vol04.md",
+                     "record.vol05.md"]   # vol04 and vol05 of the old set were left alone
+    assert verify_volume_set(out / "record.index.md")["count"] == 3
+    assert verify_volume_set(out / "record.vol05.md")["state"] == "incomplete"  # not part of this set

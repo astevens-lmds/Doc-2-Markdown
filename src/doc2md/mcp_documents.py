@@ -138,8 +138,8 @@ def _volume_set(policy, path):
     if index is None:
         return None
     try:
-        policy.check(index)
-    except PathDenied:
+        policy.check(index, missing=True)
+    except (PathDenied, LimitExceeded):
         return dict(state="unverified", count=0, problems=["index not readable here"])
     found = verify_volume_set(path)
     if found["state"] == "none":

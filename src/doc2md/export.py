@@ -475,7 +475,7 @@ def _publish_set(source, target, body, split_pages, manifest, stage, *, exclusiv
             on_disk[name] = (file_identity(path), digest)
     stale = {}
     pattern = re.compile(rf"{re.escape(target.stem)}\.vol\d{{2,}}{re.escape(target.suffix)}")
-    for name in sorted(os.listdir(target.parent)):
+    for name in sorted(os.listdir(target.parent)) if not exclusive else ():   # only when replacing a set
         if pattern.fullmatch(name) and name not in fresh:
             digest = _file_sha256(index_path.with_name(name))
             if digest is not None and digest in known.get(name, ()):
