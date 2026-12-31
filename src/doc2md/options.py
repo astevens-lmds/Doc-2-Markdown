@@ -46,6 +46,12 @@ class ConvertOptions:
     ``checkpoint_store`` Caller-owned AI checkpoint store (``load``/``save``,
                        see :mod:`doc2md.checkpoints`). The core itself never
                        writes; without a store, AI progress is not persisted.
+    ``page_range``     ``(first, last)``: convert only these PDF pages (1-based,
+                       inclusive). Markers keep the original page numbers;
+                       the other pages are reported as ``skipped``.
+
+    How the work is run (workers, windows, page checkpoints) is not an option:
+    see :class:`doc2md.Execution`. It never changes the output.
     """
 
     force_ocr: bool = False
@@ -57,10 +63,16 @@ class ConvertOptions:
     wrap_xml: bool = False
     ai: Optional[AiOptions] = None
     checkpoint_store: Optional[object] = None
+    page_range: Optional[tuple] = None
 
     def __post_init__(self):
         if self.tables not in TABLE_ENGINES:
             raise ValueError(f"tables must be one of {', '.join(TABLE_ENGINES)}")
+        if self.page_range is not None:
+            first, last = self.page_range
+            if type(first) is not int or type(last) is not int or not 1 <= first <= last:
+                raise ValueError("page_range must be (first, last) with 1 <= first <= last")
+            object.__setattr__(self, "page_range", (first, last))
 
     def legacy_kwargs(self) -> dict:
         """Keyword arguments for ``DocumentConverter.convert_to_markdown``."""
