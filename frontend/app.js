@@ -338,6 +338,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 card.cancelButton?.remove();
                 card.cancelButton = null;
                 if (paged && state.resumable) addResumeButton(actionsEl, card, jobId);
+                if (state.unverified) addReviewDownload(actionsEl, state);
                 addDeleteButton(actionsEl, jobId);
                 return renderError(card, effective + ' · ' + state.error +
                     (state.resumable && !paged ? ' Re-upload the same file to resume.' : ''));
@@ -378,6 +379,24 @@ document.addEventListener('DOMContentLoaded', () => {
             } catch (error) { showToast(error.message); }
         });
         card.cancelButton = button;
+        actionsEl.appendChild(button);
+    }
+
+    // Output of a job never recorded as finished: offered for review only, named .partial.
+    function addReviewDownload(actionsEl, state) {
+        const button = document.createElement('button');
+        button.className = 'btn';
+        button.textContent = 'Download for review';
+        button.addEventListener('click', async () => {
+            try {
+                const result = await api('/api/download?review=1&job_id=' + encodeURIComponent(state.job_id));
+                const link = document.createElement('a');
+                link.href = URL.createObjectURL(await result.blob());
+                link.download = state.download_name;
+                link.click();
+                setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+            } catch (error) { showToast(error.message); }
+        });
         actionsEl.appendChild(button);
     }
 

@@ -239,7 +239,11 @@ def test_retention_and_legacy_jobs(web, tmp_path):
         os.utime(path, (past, past))
     app.restore_jobs()
     assert not old.exists() and other.exists()
-    assert web.get("/api/download?job_id=" + recent.name).text == "legacy"
+    # Markdown without a job record proves nothing: review-only, named .partial.
+    assert web.get("/api/download?job_id=" + recent.name).status_code == 404
+    review = web.get("/api/download?review=1&job_id=" + recent.name)
+    assert review.text == "legacy" and review.headers["Content-Disposition"].endswith(".partial.md")
+    assert app._get_job(recent.name)["status"] == "error" and app._get_job(recent.name)["unverified"]
     jobs = web.get("/api/jobs").json
     assert {j["job_id"] for j in jobs} == {recent.name, partial.name}
     assert "private" not in str(jobs)

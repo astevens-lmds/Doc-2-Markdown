@@ -328,7 +328,7 @@ ACTIVE = {"queued", "running"}
 JOB_FIELDS = {"status", "filename", "input_name", "updated_at", "model", "provider",
               "percent", "message", "cost_info", "warnings", "failed_pages", "error", "resumable",
               "pages", "accounting", "page_counts", "volumes", "estimate", "artifacts", "download_name",
-              "volumes_name"}
+              "volumes_name", "unverified"}
 # Cancel tokens of running jobs. A page job ("pages" in its state) keeps its
 # input copy and page checkpoints until it succeeds, so it can be resumed.
 _CANCELS = {}
@@ -372,24 +372,36 @@ def restore_jobs():
             if cutoff is not None and max(p.stat().st_mtime for p in files.values()) < cutoff:
                 shutil.rmtree(directory)
                 continue
-            state = {}
+            state, recorded = {}, False
             if "job.json" in files:
                 try:
                     record = json.loads(files["job.json"].read_text(encoding="utf-8"))
-                    if isinstance(record, dict):
+                    if isinstance(record, dict) and isinstance(record.get("status"), str):
                         state = {k: record[k] for k in JOB_FIELDS if k in record}
-                except ValueError:
-                    app.logger.warning("Recovering damaged job index")
+                        recorded = True
+                except (ValueError, UnicodeDecodeError):
+                    pass
+                if not recorded:
+                    app.logger.warning("Damaged job record; its output is not trusted")
             state["job_id"] = directory.name
             if not isinstance(state.get("updated_at"), (int, float)):
                 state["updated_at"] = directory.stat().st_mtime
-            state.setdefault("filename", f"recovered-{directory.name[:8]}.md")
-            if isinstance(state.get("pages"), dict):
+            if not isinstance(state.get("filename"), str) or Path(state["filename"]).name != state["filename"]:
+                state["filename"] = f"recovered-{directory.name[:8]}.md"
+            if recorded and isinstance(state.get("pages"), dict):
                 _restore_page_job(directory, state)
+            elif recorded and state["status"] in ("done", "partial"):
+                # Committed. Records that list artifact digests must still match them.
+                if state.get("artifacts") is not None and not _artifacts_intact(directory, state):
+                    state.update(status="error", resumable=False, volumes=[],
+                                 error="The saved output is missing or changed. Convert the file again.")
             elif "output.md" in files:
-                if state.get("status") not in ("done", "partial"):
-                    state.update(status="done", percent=100,
-                                 warnings=["Recovered output. Check against the original."])
+                # No committed record (missing, damaged, or the job never finished): the
+                # Markdown alone proves nothing. Offer it for review only, named .partial.
+                state.update(status="error", unverified=True, resumable=False, volumes=[], artifacts=None,
+                             download_name=Path(state["filename"]).stem + ".partial.md", volumes_name=None,
+                             error="This job was not recorded as finished, so its output could not be "
+                                   "verified. Download it for review only, or convert the file again.")
             else:
                 state.update(status="error", resumable="checkpoint.json" in files)
                 state.setdefault("error", "Conversion interrupted. Re-upload to retry.")
@@ -533,9 +545,11 @@ def _run_conversion(job_id, input_path, output_path,
                      error=f"No page could be converted: pages {ranges(failed)} failed. Review the original.",
                      warnings=cost_info.get("warnings", []))
             return
-        _set_job(job_id, status="partial" if failed else "done", percent=100,
+        with open(output_path, "rb") as stream:
+            artifacts = {"output.md": _hash_stream(stream)}
+        _set_job(job_id, durable=True, status="partial" if failed else "done", percent=100,
                  message="Review failed pages" if failed else "Complete.",
-                 cost_info=cost_info, failed_pages=failed,
+                 cost_info=cost_info, failed_pages=failed, artifacts=artifacts,
                  warnings=cost_info.get("warnings", []))
     except Exception as exc:
         app.logger.error("Conversion failed (job=%s, type=%s)", job_id, type(exc).__name__)
@@ -819,7 +833,9 @@ def convert():
                         continue
             (job_dir / identity).touch()
         extra = {"pages": {"use_ocr": use_ocr, "split_pages": split_pages}} if paged else {}
-        _set_job(job_id, status="queued", filename=output_filename,
+        # The job record must reach disk before the job starts: without it a restart
+        # could not tell an unfinished job from a finished one.
+        _set_job(job_id, durable=True, status="queued", filename=output_filename,
                  input_name=filename, percent=0, current=0, total=1, message="Queued...",
                  provider=provider, model=model, **extra)
         if paged:
@@ -1162,6 +1178,13 @@ def get_logs():
 def download():
     job_id = request.args.get("job_id")
     state = _get_job(job_id)
+    if state and state.get("unverified") and request.args.get("review") == "1":
+        # Output whose job was never recorded as finished: for review only, always .partial.
+        stream = _open_artifact(TEMP_DIR / job_id, "output.md")
+        if stream is None:
+            return jsonify(error="Unknown output"), 404
+        return send_file(stream, download_name=Path(state["filename"]).stem + ".partial.md",
+                         as_attachment=True, mimetype="text/markdown")
     if not state or state["status"] not in {"done", "partial"}:
         return jsonify(error="Unknown output"), 404
     directory = TEMP_DIR / job_id

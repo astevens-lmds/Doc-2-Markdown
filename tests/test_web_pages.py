@@ -249,3 +249,59 @@ def test_web_all_pages_failed_is_a_failed_job(web, tmp_path, monkeypatch):
     folder = app.TEMP_DIR / job
     assert not (folder / "scans.pdf").exists() and not (folder / "output.md").exists()
     assert fresh_server_jobs()[job]["status"] == "error"
+
+
+def test_web_job_never_starts_without_its_record(web, tmp_path, monkeypatch):
+    allow(web, tmp_path)
+    pdf = record_pdf(tmp_path / "fax.pdf", 2)
+    real = app._save_job
+
+    def failing(state):
+        raise OSError("disk full")
+    monkeypatch.setattr(app, "_save_job", failing)
+    reply = by_path(web, pdf)
+    assert reply.status_code == 500
+    assert not app._JOBS and not app._CANCELS
+    assert not [p for p in app.TEMP_DIR.iterdir()]      # nothing staged, nothing running
+    monkeypatch.setattr(app, "_save_job", real)
+    assert settled(web, by_path(web, pdf).json["job_id"])["status"] == "done"
+
+
+def test_missing_or_damaged_job_record_never_becomes_done(web, tmp_path, monkeypatch):
+    allow(web, tmp_path)
+    scan_ocr(monkeypatch, "fax.pdf", {1: "Synthetic fax cover", 2: None})
+    pdf = record_pdf(tmp_path / "fax.pdf", 2, scans={1, 2})
+    job = by_path(web, pdf).json["job_id"]
+    state = settled(web, job)
+    assert state["status"] == "partial" and state["failed_pages"] == [2]
+    folder = app.TEMP_DIR / job
+    record = (folder / "job.json").read_text()
+
+    # A truncated record, then a missing one (as if killed before the terminal save).
+    for damage in (lambda: (folder / "job.json").write_text(record[:len(record) // 2]),
+                   lambda: (folder / "job.json").unlink()):
+        damage()
+        restarted = fresh_server_jobs()[job]
+        assert restarted["status"] == "error" and not restarted["resumable"], restarted
+        assert "could not be verified" in restarted["error"]
+        app._JOBS.clear()
+        app.restore_jobs()
+        assert web.get("/api/download?job_id=" + job).status_code == 404        # no ordinary download
+        assert web.get(f"/api/download?part=volumes&job_id={job}").status_code == 404
+        review = web.get(f"/api/download?review=1&job_id={job}")
+        assert review.status_code == 200
+        assert review.headers["Content-Disposition"].endswith(".partial.md")
+        assert "extraction failed" in review.data.decode()
+
+    # A legacy record that never reached a terminal state is not trusted either.
+    other = app.TEMP_DIR / ("b" * 32)
+    other.mkdir()
+    (other / "job.json").write_text('{"status": "queued", "filename": "notes.md"}')
+    (other / "output.md").write_text("half a conversion")
+    app._JOBS.clear()
+    app.restore_jobs()
+    assert app._JOBS["b" * 32]["status"] == "error" and app._JOBS["b" * 32]["unverified"]
+    assert web.get("/api/download?job_id=" + "b" * 32).status_code == 404
+    assert web.get("/api/download?review=1&job_id=" + "b" * 32).headers[
+        "Content-Disposition"].endswith("notes.partial.md")
+    assert web.get("/api/download?review=1&job_id=" + "0" * 32).status_code == 404   # unknown job
