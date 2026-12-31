@@ -380,13 +380,17 @@ def test_killed_worker_scrubs_plaintext_and_reports_crash(tmp_path, capfd):
     with session(tmp_path) as client:
         data = client.call("convert_document", path="sensitive.pdf", mode="force_ocr", wait_seconds=0)
         deadline = time.monotonic() + 10
-        while not list(private.rglob("sensitive.pdf")) and time.monotonic() < deadline:
+        # Kill during the reader pass, after both the MCP snapshot and the
+        # core's independent fingerprint copy exist.
+        def copies():
+            return list(private.rglob("sensitive.pdf")) + list((tmp_path / "tmp").rglob("sensitive.pdf"))
+        while len(copies()) < 2 and time.monotonic() < deadline:
             time.sleep(.01)
-        assert list(private.rglob("sensitive.pdf"))
+        assert len(copies()) == 2
         worker, = [p for p in psutil.Process(client.proc.pid).children() if "spawn_main" in " ".join(p.cmdline())]
         worker.kill()
         assert client.wait(data["job_id"])["status"] == "interrupted"
-        assert not list(private.rglob("sensitive.pdf"))
+        assert not copies()
         err = capfd.readouterr().err
         assert "WORKER_INTERRUPTED" in err and "sensitive.pdf" not in err
         assert client.call("inspect_document", path="sensitive.pdf")["page_count"] == 30

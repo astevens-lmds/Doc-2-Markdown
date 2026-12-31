@@ -65,6 +65,11 @@ def _snapshot_folder(private):
             folder = Path(tempfile.mkdtemp(dir=private))
             stack.enter_context(_directory_lock(folder))
             stack.callback(shutil.rmtree, folder)
+        # Only single-task spawned workers take snapshots. Keep the reader's
+        # fingerprint copy and Python OCR temporaries under the same lock so
+        # crash cleanup never needs to search a shared system temp directory.
+        stack.callback(setattr, tempfile, "tempdir", tempfile.tempdir)
+        tempfile.tempdir = str(folder)
         yield folder
 
 
