@@ -75,6 +75,7 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
         'output': None,
         'status': 'error',
         'error': None,
+        'warnings': [],
         'elapsed': 0,
     }
 
@@ -88,13 +89,12 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
         out_path = out_dir / (input_path.stem + OUTPUT_SUFFIX[output_format])
         _, _, metrics = converter.convert_file(
             input_path, out_path, output_format=output_format, use_ai=use_ai)
+        result["warnings"] = metrics.get("warnings", [])
         if metrics.get("failed_pages"):
             result.update(status="partial", output=str(out_path),
                           error=f"Check pages {metrics['failed_pages']}")
-            return result
-
-        result['output'] = str(out_path)
-        result['status'] = 'success'
+        else:
+            result.update(status="success", output=str(out_path))
 
     except Exception as e:
         result['error'] = str(e)
@@ -203,6 +203,10 @@ Examples:
             status = '✓' if r['status'] == 'success' else '✗'
             print(f"  {status} {f.name} ({r['elapsed']}s)"
                   + (f" - {r['error']}" if r['error'] else ""))
+
+    for result in results:
+        for warning in result["warnings"]:
+            print(f"Warning: {Path(result['input']).name}: {warning}", file=sys.stderr)
 
     # Summary
     success = sum(1 for r in results if r['status'] == 'success')

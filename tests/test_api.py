@@ -127,3 +127,14 @@ def test_partial_status(web, tmp_path, monkeypatch):
     assert state["status"] == "partial" and state["failed_pages"] == [2]
     assert state["provider"] == "local" and state["model"] == "sample"
     assert "digital record" in web.get("/api/download?job_id=" + state["job_id"]).text
+
+
+def test_blank_separator_web_rerun(web, tmp_path):
+    from .test_blank_pages import separator_pdf
+    path = tmp_path / "record.pdf"
+    separator_pdf(path)
+    ids = [submit(web, path.name, path.read_bytes()).json["job_id"] for _ in range(2)]
+    for job_id in ids:
+        state = finished(web, job_id)
+        assert state["status"] == "done" and state["cost_info"]["blank_pages"] == [2]
+        assert "extraction failed" not in web.get("/api/download?job_id=" + job_id).text

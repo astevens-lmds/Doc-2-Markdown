@@ -1121,10 +1121,16 @@ class DocumentConverter:
         # If very little text but has images, likely scanned
         return text_chars < 100 and image_count > 0
 
-    @staticmethod
-    def _needs_ocr(page):
+    def _page_kind(self, page):
         text = page.get_text().strip()
-        return not text or (len(text) < 50 and bool(page.get_images()))
+        if text:
+            return "scan" if len(text) < 50 and page.get_images() else "text"
+        if not page.get_bboxlog():
+            return "blank"
+        # Some scanners store a white raster on the reverse side. Only skip
+        # OCR for a uniformly white rendering. Faint marks still get OCR.
+        pix = page.get_pixmap(colorspace=self.fitz.csGRAY, alpha=False)
+        return "blank" if pix.is_unicolor and pix.pixel(0, 0) == (255,) else "scan"
 
     def convert_pdf_to_markdown(self, pdf_path, output_path=None, extract_images=False,
                                  detect_headers=True, progress_callback=None,
@@ -1159,8 +1165,11 @@ class DocumentConverter:
                     "Please provide an unprotected version of the file."
                 )
             _page_count = len(_test_doc)
-            needs_ocr = any(self._needs_ocr(page) for page in _test_doc)
-            _test_doc.close()
+            try:
+                kinds = [self._page_kind(page) for page in _test_doc]
+            finally:
+                _test_doc.close()
+            blank_pages = [n for n, kind in enumerate(kinds, 1) if kind == "blank"]
             
             if _page_count == 0:
                 raise ValueError(f"PDF has no pages: {pdf_path}")
@@ -1199,7 +1208,7 @@ class DocumentConverter:
         # need the per-page extraction loop further down.
         pymupdf4llm_result = None
         if (use_pymupdf4llm and HAS_PYMUPDF4LLM
-                and not needs_ocr and not use_tika and not use_vision and not use_ocr):
+                and "scan" not in kinds and not use_tika and not use_vision and not use_ocr):
             if progress_callback:
                 progress_callback(0, 1, "Using PyMuPDF4LLM (optimized for LLM/RAG)...")
 
@@ -1214,8 +1223,8 @@ class DocumentConverter:
 
             chunks = (pymupdf4llm_result or {}).get("chunks") or []
             if len(chunks) != _page_count or not all(
-                    isinstance(chunk, dict) and (chunk.get("text") or "").strip()
-                    for chunk in chunks):
+                    isinstance(chunk, dict) and (kind == "blank" or (chunk.get("text") or "").strip())
+                    for chunk, kind in zip(chunks, kinds)):
                 pymupdf4llm_result = None
 
         # Fallback to traditional extraction method
@@ -1270,7 +1279,7 @@ class DocumentConverter:
 
             page_text = ""
             number = page_num + 1
-            if not tika_content:
+            if not tika_content and kinds[page_num] != "blank":
                 if use_vision:
                     try:
                         result = ai_client.process_with_vision(self.page_to_base64(page), model=vision_model)
@@ -1282,12 +1291,22 @@ class DocumentConverter:
                     except Exception as error:
                         reason = str(error) if isinstance(error, ProviderError) else type(error).__name__
                         warnings.append(f"Page {number}: vision failed ({reason}). Trying local OCR.")
-                needs_scan = self._needs_ocr(page)
+                needs_scan = kinds[page_num] == "scan"
                 if not page_text and (use_vision or use_ocr or needs_scan):
                     if progress_callback:
                         progress_callback(number, total_pages, "Running local OCR...")
                     try:
-                        page_text = validated_text(self.ocr_page(page))
+                        page_text = self.ocr_page(page).strip()
+                        if not page_text and needs_scan and not page.get_text().strip():
+                            pix = page.get_pixmap(colorspace=self.fitz.csGRAY, alpha=False)
+                            if min(pix.samples) >= 245:
+                                blank_pages.append(number)
+                            elif use_vision:
+                                # Vision already failed and OCR could not recover the page.
+                                failed_pages.append(number)
+                                page_text = f"[Page {number} extraction failed. Review the original.]"
+                            else:
+                                warnings.append(f"Page {number}: no OCR text. Check visible content.")
                     except Exception as error:
                         warnings.append(f"Page {number}: local OCR failed ({type(error).__name__}).")
                         if needs_scan:
@@ -1333,7 +1352,12 @@ class DocumentConverter:
             markdown_content = tika_content or "\n\n---\n\n".join(all_text_parts)
 
         # Vision already produces Markdown. Preserve failed page markers verbatim.
-        if use_ai and not use_vision and not failed_pages:
+        if use_ai and failed_pages:
+            warnings.append(f"AI enhancement skipped for failed pages {failed_pages}."
+                            if use_vision else f"AI enhancement skipped because pages {failed_pages} failed.")
+        elif use_ai and len(blank_pages) == total_pages:
+            warnings.append("AI enhancement skipped because all pages are blank.")
+        elif use_ai and not use_vision:
             parts, total_input_tokens, total_output_tokens = self._run_ai_chunks(
                 self._split_text(markdown_content), ai_client, ai_model, custom_prompt,
                 check_cancel=check_cancel, progress_callback=progress_callback,
@@ -1377,6 +1401,7 @@ class DocumentConverter:
         cost_info = {
             'cost': cost,
             'failed_pages': failed_pages,
+            'blank_pages': sorted(blank_pages),
             'warnings': warnings,
             'input_tokens': total_input_tokens,
             'output_tokens': total_output_tokens
@@ -3775,7 +3800,7 @@ class PDFToMarkdownApp:
 
         # Check budget
         if use_ai and not self.check_budget():
-            self.safe_update(lambda: self.log(f"Budget limit reached for {filename}. Switching to local."))
+            self.safe_update(lambda: self.log(f"Budget limit reached for {filename}. AI enhancement skipped."))
             use_ai = False
             ai_client = None
 
