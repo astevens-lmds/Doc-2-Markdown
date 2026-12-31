@@ -1,4 +1,5 @@
 """Lab containment, redaction and gate (PR #9 review: blocking 2-5, medium 10)."""
+import hashlib
 import json
 import stat
 from pathlib import Path
@@ -214,3 +215,87 @@ def test_gate_fails_on_crashes_errors_and_unexpected_success(tmp_path, capsys):
         snap = tmp_path / f"ok-{expected}"
         assert run(capsys, "lab", "snapshot", samples, "--out", snap)[0] == 0
         assert run(capsys, "lab", "score", snap)[0] == 0, expected
+
+
+# --- PR #9 re-review, blocking 4: lab races ------------------------------------------
+
+SECRET = "OUTSIDE TEXT that must stay out of the snapshot"
+
+
+def outside_secret(tmp_path):
+    secret = tmp_path / "outside" / "note.txt"
+    secret.parent.mkdir(exist_ok=True)
+    secret.write_text(SECRET + "\n")
+    return secret
+
+
+def test_sample_swapped_for_a_link_during_the_run_is_refused(tmp_path):
+    secret = outside_secret(tmp_path)
+    samples = tmp_path / "samples"
+    note = build("note_txt", samples)
+
+    def swap(index, total, fid):
+        note.unlink()
+        note.symlink_to(secret)
+    out = lab_snapshot.snapshot(samples, tmp_path / "snap", progress=swap)
+    (entry,) = lab_snapshot.load(out)["files"].values()
+    assert entry["status"] == "error" and entry["error"] == "UNSAFE_SOURCE"
+    assert "OUTSIDE" not in all_text(out)
+
+
+def test_sample_folder_swapped_for_a_link_during_the_run_is_refused(tmp_path):
+    secret = outside_secret(tmp_path)
+    samples = tmp_path / "samples"
+    build("note_txt", samples / "sub")
+
+    def swap(index, total, fid):
+        (samples / "sub").rename(samples.parent / "sub-moved")
+        (samples / "sub").symlink_to(secret.parent, target_is_directory=True)
+    out = lab_snapshot.snapshot(samples, tmp_path / "snap", progress=swap)
+    (entry,) = lab_snapshot.load(out)["files"].values()
+    assert entry["status"] == "error" and entry["error"] == "UNSAFE_SOURCE"
+    assert "OUTSIDE" not in all_text(out)
+
+
+def test_outputs_folder_swapped_for_a_link_redirects_nothing(tmp_path):
+    samples = tmp_path / "samples"
+    build("note_txt", samples)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    out = tmp_path / "snap"
+
+    def swap(index, total, fid):
+        (out / "outputs").rename(out / "outputs-held")
+        (out / "outputs").symlink_to(elsewhere, target_is_directory=True)
+    lab_snapshot.snapshot(samples, out, progress=swap)
+    assert list(elsewhere.iterdir()) == []
+    assert [p.suffix for p in (out / "outputs-held").iterdir()] == [".md"]
+
+
+def test_hard_linked_samples_are_refused(tmp_path):
+    secret = outside_secret(tmp_path)
+    samples = tmp_path / "samples"
+    samples.mkdir()
+    (samples / "linked.txt").hardlink_to(secret)
+    out = lab_snapshot.snapshot(samples, tmp_path / "snap")
+    (entry,) = lab_snapshot.load(out)["files"].values()
+    assert entry["status"] == "error" and entry["error"] == "UNSAFE_SOURCE"
+    assert "OUTSIDE" not in all_text(out)
+
+
+def test_conversion_and_score_use_the_same_bytes(tmp_path, monkeypatch):
+    import doc2md.api
+    samples = tmp_path / "samples"
+    note = build("note_txt", samples)
+    original = note.read_bytes()
+    real_convert = doc2md.api.convert
+
+    def convert_then_edit(*args, **kwargs):
+        result = real_convert(*args, **kwargs)
+        note.write_text("Completely different words replacing the sample.\n")
+        return result
+    monkeypatch.setattr(doc2md.api, "convert", convert_then_edit)
+    out = lab_snapshot.snapshot(samples, tmp_path / "snap")
+    (entry,) = lab_snapshot.load(out)["files"].values()
+    assert entry["recall"] == 1.0
+    assert entry["source_sha256"] == hashlib.sha256(original).hexdigest()

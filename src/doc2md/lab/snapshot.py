@@ -12,9 +12,16 @@ Privacy rules:
   data folder), so confidential output cannot be committed by accident;
 * the snapshot folder is created 0700 and every file in it 0600, exclusively,
   never through a link; the label is one plain name;
-* samples and their ``.expect.json`` sidecars are read only from inside the
-  samples folder, never through a link; manifest IDs must be 12 lowercase hex
-  digits, so ``score`` reads only ``outputs/<id>.md`` inside each snapshot;
+* the samples folder and the snapshot folders are pinned by descriptor. Each
+  sample and its ``.expect.json`` sidecar is opened component by component
+  relative to the pinned samples folder, never through a link, and must be a
+  regular file with one link (``st_nlink == 1``); anything else is recorded as
+  ``UNSAFE_SOURCE``. Each sample is read once: conversion and scoring use a
+  private copy of exactly those bytes, whose SHA-256 is recorded;
+* outputs are created exclusively relative to the held ``outputs`` folder, so
+  swapping a folder for a link mid-run redirects nothing;
+* manifest IDs must be 12 lowercase hex digits, so ``score`` reads only
+  ``outputs/<id>.md`` inside each snapshot;
 * nothing is sent anywhere; conversions run with the default local options;
 * printed reports use opaque file IDs and, for expect.json failures, only the
   assertion type and index. File names and asserted text appear only with
@@ -28,8 +35,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -41,6 +50,12 @@ SNAPSHOT_FILE = "snapshot.json"
 _FILE_ID = re.compile(r"[0-9a-f]{12}")
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_DIRECTORY = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW
+
+
+class UnsafeSource(Exception):
+    """A sample (or folder on its path) is a link, not a regular file, or has
+    more than one hard link."""
 
 
 def default_lab_dir() -> Path:
@@ -109,13 +124,6 @@ def _new_private_dir(folder: Path) -> None:
     os.chmod(folder, 0o700)
 
 
-def write_private(path: Path, text: str) -> None:
-    """Create ``path`` exclusively (0600), refusing links."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        stream.write(text)
-
-
 def read_confined(path: Path, root: Path) -> str:
     """Read a regular file inside ``root``, never through a link."""
     path = Path(path)
@@ -128,19 +136,72 @@ def read_confined(path: Path, root: Path) -> str:
         return stream.read()
 
 
-def _sample_files(samples: Path, recursive: bool, extensions) -> list:
-    """Regular files under ``samples``; links (files or folders) are skipped."""
+def _require_dir_fds():
+    if not (hasattr(os, "O_DIRECTORY") and os.open in os.supports_dir_fd and os.mkdir in os.supports_dir_fd):
+        raise ValueError("The lab needs descriptor-relative file access (macOS or Linux).")
+
+
+def _sample_files(root_fd: int, recursive: bool, extensions) -> list:
+    """Relative paths, as tuples of names, of the regular files under the
+    pinned samples folder. Links (files or folders) are skipped; subfolders
+    are opened relative to their parent, never through a link."""
     found = []
-    for folder, dirs, names in os.walk(samples, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(folder, d)))
-        for name in names:
-            path = Path(folder) / name
-            if path.suffix.lower() in extensions and not path.is_symlink() and path.is_file() \
-                    and is_within(path, samples):
-                found.append(path)
-        if not recursive:
-            break
+
+    def walk(fd, prefix):
+        with os.scandir(fd) as entries:
+            entries = sorted(entries, key=lambda e: e.name)
+        for entry in entries:
+            if entry.is_symlink():
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                if not recursive:
+                    continue
+                try:
+                    sub = os.open(entry.name, _DIRECTORY, dir_fd=fd)
+                except OSError:
+                    continue
+                try:
+                    walk(sub, prefix + (entry.name,))
+                finally:
+                    os.close(sub)
+            elif entry.is_file(follow_symlinks=False) and Path(entry.name).suffix.lower() in extensions:
+                found.append(prefix + (entry.name,))
+    walk(root_fd, ())
     return sorted(found)
+
+
+def _read_at(root_fd: int, parts) -> bytes:
+    """Read ``parts`` (folders..., file) under the pinned folder once.
+
+    Every component is opened relative to its parent with ``O_NOFOLLOW``; the
+    file must be regular with a single hard link. Raises ``FileNotFoundError``
+    if it is absent and :class:`UnsafeSource` for anything else."""
+    opened = []
+    try:
+        fd = root_fd
+        for name in parts[:-1]:
+            fd = os.open(name, _DIRECTORY, dir_fd=fd)
+            opened.append(fd)
+        file_fd = os.open(parts[-1], os.O_RDONLY | _NOFOLLOW, dir_fd=fd)
+        with os.fdopen(file_fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise UnsafeSource(parts[-1])
+            return stream.read()
+    except FileNotFoundError:
+        raise
+    except OSError as error:  # ELOOP (a link), ENOTDIR (a folder became a file or link)
+        raise UnsafeSource(parts[-1]) from error
+    finally:
+        for fd in opened:
+            os.close(fd)
+
+
+def _write_at(dir_fd: int, name: str, text: str) -> None:
+    """Create ``name`` exclusively (0600) in the held folder, refusing links."""
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600, dir_fd=dir_fd)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(text)
 
 
 def file_id(relative: str) -> str:
@@ -199,23 +260,45 @@ def _signals(result, markdown, reference):
     }
 
 
-def _expect_for(path: Path, samples: Path):
-    """The sidecar ``<sample>.expect.json``, or None. Linked sidecars are refused."""
-    sidecar = path.with_name(path.name + ".expect.json")
-    if not sidecar.exists() and not sidecar.is_symlink():
-        return None
+def _expect_for(root_fd: int, parts):
+    """The sidecar ``<sample>.expect.json``, or None. Linked or multiply
+    linked sidecars are refused (``_unreadable``)."""
     try:
-        expect = json.loads(read_confined(sidecar, samples))
-    except (OSError, ValueError):
+        data = _read_at(root_fd, (*parts[:-1], parts[-1] + ".expect.json"))
+    except FileNotFoundError:
+        return None
+    except UnsafeSource:
+        return {"_unreadable": True}
+    try:
+        expect = json.loads(data.decode("utf-8"))
+    except ValueError:
         return {"_unreadable": True}
     return expect if isinstance(expect, dict) else {"_unreadable": True}
 
 
+def _pin_new_snapshot(out: Path):
+    """Create the snapshot folder and ``outputs`` and hold both by descriptor."""
+    make_private_dirs(out.parent)
+    _new_private_dir(out)
+    out_fd = os.open(out, _DIRECTORY)
+    try:
+        if os.listdir(out_fd):
+            raise ValueError(f"Snapshot folder is not empty: {out}")
+        os.fchmod(out_fd, 0o700)
+        os.mkdir("outputs", 0o700, dir_fd=out_fd)
+        outputs_fd = os.open("outputs", _DIRECTORY, dir_fd=out_fd)
+    except BaseException:
+        os.close(out_fd)
+        raise
+    return out_fd, outputs_fd
+
+
 def snapshot(samples, out=None, *, label=None, recursive=True, options=None, progress=None) -> Path:
     """Convert every sample under ``samples`` into a new snapshot folder."""
-    from ..api import SUPPORTED_EXTENSIONS, convert
+    from .. import api
     from ..errors import Doc2MdError
 
+    _require_dir_fds()
     samples = Path(samples).expanduser()
     if not samples.is_dir():
         raise ValueError(f"Samples folder not found: {samples}")
@@ -231,53 +314,82 @@ def snapshot(samples, out=None, *, label=None, recursive=True, options=None, pro
     ensure_private_location(out, samples)
     if out.is_symlink():
         raise ValueError(f"Snapshot folder must not be a link: {out}")
-    make_private_dirs(out.parent)
-    _new_private_dir(out)
-    os.mkdir(out / "outputs", 0o700)
+    root_fd = os.open(samples, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        out_fd, outputs_fd = _pin_new_snapshot(out)
+        try:
+            _snapshot_into(root_fd, out_fd, outputs_fd, api, Doc2MdError, label, stamp, recursive,
+                           options, progress)
+        finally:
+            os.close(outputs_fd)
+            os.close(out_fd)
+    finally:
+        os.close(root_fd)
+    return out
 
-    files = _sample_files(samples, recursive, SUPPORTED_EXTENSIONS)
+
+def _snapshot_into(root_fd, out_fd, outputs_fd, api, Doc2MdError, label, stamp, recursive, options,
+                   progress):
+    files = _sample_files(root_fd, recursive, api.SUPPORTED_EXTENSIONS)
     record = {"doc2md_snapshot": 1, "label": label, "created": stamp,
               "options": (options.to_dict() if options else None), "files": {}}
     from .. import __version__
     record["version"] = __version__
-    for index, path in enumerate(files, 1):
-        relative = path.relative_to(samples).as_posix()
-        fid = file_id(relative)
-        if progress:
-            progress(index, len(files), fid)
-        entry = {"name": relative}
-        started = time.monotonic()
-        expect = _expect_for(path, samples)
-        result = None
-        try:
-            result = convert(path, options)
-        except Doc2MdError as error:
-            entry.update(status="error", error=error.code,
-                         error_classes=[cls.__name__ for cls in type(error).__mro__],
-                         elapsed_s=round(time.monotonic() - started, 3))
-        except Exception as error:  # a crash is a finding, not a reason to stop
-            entry.update(status="crash", error=type(error).__name__,
-                         error_classes=[cls.__name__ for cls in type(error).__mro__],
-                         elapsed_s=round(time.monotonic() - started, 3))
-        reference = ""
-        if result is not None:
-            reference = reference_text(path)
-            entry.update(_signals(result, result.markdown, reference))
-            write_private(out / "outputs" / f"{fid}.md", result.markdown)
-        if expect is not None:
-            # Status and expected-error assertions hold on every outcome,
-            # including crashes and unexpected success.
-            details = expect_module.evaluate_outcome(
-                expect, outcome=entry["status"], error=entry.get("error"),
-                error_classes=entry.get("error_classes", ()),
-                markdown=result.markdown if result is not None else None,
-                statuses=entry.get("pages", ()), warnings=entry.get("warnings", ()),
-                method=entry.get("method"), reference=reference)
-            entry["expect_failures"] = [{"type": d["type"], "index": d["index"]} for d in details]
-            entry["expect_details"] = [d["detail"] for d in details]  # private: stays in the snapshot
-        record["files"][fid] = entry
-    write_private(out / SNAPSHOT_FILE, json.dumps(record, indent=2, ensure_ascii=False))
-    return out
+    work = Path(tempfile.mkdtemp(prefix="doc2md-lab-"))
+    try:
+        for index, parts in enumerate(files, 1):
+            relative = "/".join(parts)
+            fid = file_id(relative)
+            if progress:
+                progress(index, len(files), fid)
+            entry = {"name": relative}
+            started = time.monotonic()
+            expect = _expect_for(root_fd, parts)
+            result, reference = None, ""
+            try:
+                data = _read_at(root_fd, parts)
+            except (UnsafeSource, FileNotFoundError):
+                data = None
+                entry.update(status="error", error="UNSAFE_SOURCE",
+                             error_classes=["UnsafeSource"], elapsed_s=round(time.monotonic() - started, 3))
+            if data is not None:
+                entry["source_sha256"] = hashlib.sha256(data).hexdigest()
+                # Convert and score one private copy of exactly the bytes read.
+                folder = Path(tempfile.mkdtemp(dir=work))
+                copy = folder / parts[-1]
+                fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(data)
+                try:
+                    result = api.convert(copy, options)
+                except Doc2MdError as error:
+                    entry.update(status="error", error=error.code,
+                                 error_classes=[cls.__name__ for cls in type(error).__mro__],
+                                 elapsed_s=round(time.monotonic() - started, 3))
+                except Exception as error:  # a crash is a finding, not a reason to stop
+                    entry.update(status="crash", error=type(error).__name__,
+                                 error_classes=[cls.__name__ for cls in type(error).__mro__],
+                                 elapsed_s=round(time.monotonic() - started, 3))
+                if result is not None:
+                    reference = reference_text(copy)
+                    entry.update(_signals(result, result.markdown, reference))
+                    _write_at(outputs_fd, f"{fid}.md", result.markdown)
+                shutil.rmtree(folder, ignore_errors=True)
+            if expect is not None:
+                # Status and expected-error assertions hold on every outcome,
+                # including crashes and unexpected success.
+                details = expect_module.evaluate_outcome(
+                    expect, outcome=entry["status"], error=entry.get("error"),
+                    error_classes=entry.get("error_classes", ()),
+                    markdown=result.markdown if result is not None else None,
+                    statuses=entry.get("pages", ()), warnings=entry.get("warnings", ()),
+                    method=entry.get("method"), reference=reference)
+                entry["expect_failures"] = [{"type": d["type"], "index": d["index"]} for d in details]
+                entry["expect_details"] = [d["detail"] for d in details]  # private: stays in the snapshot
+            record["files"][fid] = entry
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    _write_at(out_fd, SNAPSHOT_FILE, json.dumps(record, indent=2, ensure_ascii=False))
 
 
 def load(snapshot_dir) -> dict:
