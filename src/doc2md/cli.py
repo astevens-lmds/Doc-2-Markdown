@@ -152,9 +152,13 @@ def cmd_inspect(args):
 
 
 def cmd_lab_fixtures(args):
-    from .lab import synthetic
-    out = Path(args.out)
-    paths = synthetic.build_all(out)
+    from .lab import snapshot, synthetic
+    out = Path(args.out).expanduser()
+    try:
+        snapshot.ensure_outside_repository(out)
+        paths = synthetic.write_fixtures(out)
+    except (OSError, ValueError) as error:
+        return _error(str(error))
     for name, path in paths.items():
         print(f"{name}: {path}")
     return EXIT_OK
@@ -168,7 +172,7 @@ def cmd_lab_snapshot(args):
     try:
         out = snapshot.snapshot(args.samples, args.out, label=args.label, recursive=not args.no_recursive,
                                 options=_options(args), progress=progress)
-    except ValueError as error:
+    except (OSError, ValueError) as error:
         return _error(str(error))
     summary = snapshot.summarise(snapshot.load(out))
     print(f"Snapshot written to {out}", file=sys.stderr)
@@ -194,16 +198,23 @@ def cmd_lab_score(args):
         report = snapshot.compare(args.snapshot, args.against, args.tolerance) if args.against else None
     except ValueError as error:
         return _error(str(error))
-    names = {fid: entry.get("name", fid) for fid, entry in record["files"].items()}
+    names = {fid: str(entry.get("name", fid)) for fid, entry in record["files"].items()}
     label = (lambda fid: names.get(fid, fid)) if args.show_names else (lambda fid: fid)
-    failing = {fid: e["expect_failures"] for fid, e in record["files"].items() if e.get("expect_failures")}
+    failing = {fid: e for fid, e in record["files"].items() if e.get("expect_failures")}
+
+    def problems(entry):
+        """Assertion type and index only, unless --show-names asks for the text."""
+        if args.show_names and isinstance(entry.get("expect_details"), list):
+            return [str(d) for d in entry["expect_details"]]
+        return [f"{f.get('type')}[{f.get('index')}]" if isinstance(f, dict) else "assertion"
+                for f in entry["expect_failures"]]
     if args.json:
         print(json.dumps({"summary": summary, "compare": report,
-                          "expect_failures": {label(k): v for k, v in failing.items()}}))
+                          "expect_failures": {label(k): problems(e) for k, e in failing.items()}}))
     else:
         print(_format_summary(summary))
-        for fid, problems in failing.items():
-            print(f"expect.json {label(fid)}: {'; '.join(problems)}")
+        for fid, entry in failing.items():
+            print(f"expect.json {label(fid)}: {'; '.join(problems(entry))}")
         if report:
             print(f"vs baseline: {len(report['same'])} same, {len(report['changed'])} changed, "
                   f"{len(report['new'])} new, {len(report['missing'])} missing, "
@@ -248,13 +259,13 @@ def build_parser():
 
     lab = sub.add_parser("lab", help="Golden-gate lab: synthetic fixtures and private-sample snapshots")
     labsub = lab.add_subparsers(dest="lab_command", required=True, metavar="LAB_COMMAND")
-    p = labsub.add_parser("fixtures", help="Write the synthetic fixtures into a folder")
-    p.add_argument("out")
+    p = labsub.add_parser("fixtures", help="Write the synthetic fixtures into a new folder")
+    p.add_argument("out", help="New folder outside any git repository (must not exist)")
     p.set_defaults(func=cmd_lab_fixtures)
     p = labsub.add_parser("snapshot", help="Convert private samples into a snapshot kept outside any repo")
     p.add_argument("samples", help="Folder of local sample documents (never committed)")
     p.add_argument("--out", help="Snapshot folder (default: a new folder in the user lab directory)")
-    p.add_argument("--label", help="Name prefix for the default snapshot folder")
+    p.add_argument("--label", help="Name prefix for the default snapshot folder (one plain name)")
     p.add_argument("--no-recursive", action="store_true", help="Do not scan subfolders")
     p.add_argument("--json", action="store_true")
     _add_conversion_options(p)
@@ -263,7 +274,8 @@ def build_parser():
     p.add_argument("snapshot")
     p.add_argument("--against", help="Baseline snapshot to compare with")
     p.add_argument("--tolerance", type=float, default=0.005, help="Allowed recall/order/dup change")
-    p.add_argument("--show-names", action="store_true", help="Print sample file names (local screen only)")
+    p.add_argument("--show-names", action="store_true",
+                   help="Print sample file names and asserted text (local screen only)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_lab_score)
     return parser

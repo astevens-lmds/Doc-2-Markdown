@@ -319,8 +319,35 @@ def build(fixture: Fixture, folder: Path) -> Path:
 
 
 def build_all(folder: Path) -> dict:
-    """Write every fixture into its own subfolder of ``folder``."""
+    """Write every fixture into its own subfolder of ``folder`` (tests)."""
     return {f.name: build(f, Path(folder) / f.name) for f in FIXTURES}
+
+
+def write_fixtures(folder: Path) -> dict:
+    """Write every fixture into a new folder that this call creates.
+
+    ``doc2md lab fixtures`` uses this. The folder must not exist yet (not even
+    as a link) and its parent must; it is created exclusively (0700), as is
+    each fixture subfolder, so nothing planted in advance can redirect a
+    builder's write. All checks run before any builder.
+    """
+    import os
+    folder = Path(folder).expanduser()
+    if folder.exists() or folder.is_symlink():
+        raise ValueError(f"Choose a new folder; {folder} already exists.")
+    if not folder.parent.is_dir():
+        raise ValueError(f"Parent folder not found: {folder.parent}")
+    os.mkdir(folder, 0o700)
+    paths = {}
+    for fixture in FIXTURES:
+        sub = folder / fixture.name
+        os.mkdir(sub, 0o700)
+        path = sub / fixture.filename
+        if path.exists() or path.is_symlink():  # cannot happen in a fresh folder
+            raise ValueError(f"Refusing to write over {path}")
+        fixture.build(path)
+        paths[fixture.name] = path
+    return paths
 
 
 class FakeOcr:

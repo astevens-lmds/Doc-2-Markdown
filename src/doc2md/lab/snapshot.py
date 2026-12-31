@@ -10,8 +10,15 @@ Privacy rules:
 
 * snapshots are written only outside any git repository (default: the user's
   data folder), so confidential output cannot be committed by accident;
+* the snapshot folder is created 0700 and every file in it 0600, exclusively,
+  never through a link; the label is one plain name;
+* samples and their ``.expect.json`` sidecars are read only from inside the
+  samples folder, never through a link; manifest IDs must be 12 lowercase hex
+  digits, so ``score`` reads only ``outputs/<id>.md`` inside each snapshot;
 * nothing is sent anywhere; conversions run with the default local options;
-* printed reports use opaque file IDs unless ``show_names`` is set.
+* printed reports use opaque file IDs and, for expect.json failures, only the
+  assertion type and index. File names and asserted text appear only with
+  ``show_names``; the full failure text stays in the private snapshot.
 """
 from __future__ import annotations
 
@@ -20,14 +27,20 @@ import difflib
 import hashlib
 import json
 import os
+import re
+import stat
 import sys
 import time
 from pathlib import Path
 
+from .._paths import is_within
 from . import expect as expect_module
 from . import score as scoring
 
 SNAPSHOT_FILE = "snapshot.json"
+_FILE_ID = re.compile(r"[0-9a-f]{12}")
+_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
 def default_lab_dir() -> Path:
@@ -49,14 +62,85 @@ def git_root(path: Path):
     return None
 
 
-def ensure_private_location(out: Path, samples: Path) -> None:
+def ensure_outside_repository(out: Path) -> None:
     root = git_root(out)
     if root is not None:
         raise ValueError(f"Lab output must be outside any git repository (found {root}). "
                          "Choose a folder elsewhere, for example the default lab folder.")
-    out_r, samples_r = Path(out).expanduser().resolve(), Path(samples).expanduser().resolve()
-    if out_r == samples_r or out_r.is_relative_to(samples_r) or samples_r.is_relative_to(out_r):
+
+
+def ensure_private_location(out: Path, samples: Path) -> None:
+    ensure_outside_repository(out)
+    # Identity, not spelling: Samples/out and samples/out are one folder on a
+    # case-insensitive volume.
+    if is_within(out, samples) or is_within(samples, out):
         raise ValueError("Keep lab output and the samples folder apart.")
+
+
+def check_label(label):
+    if label is None:
+        return "snapshot"
+    if not isinstance(label, str) or not _LABEL.fullmatch(label) or label in (".", ".."):
+        raise ValueError("Label must be one plain name: letters, digits, '.', '_' or '-'.")
+    return label
+
+
+def make_private_dirs(folder: Path) -> None:
+    """Create ``folder`` and any missing parents with mode 0700."""
+    folder = Path(folder)
+    missing = []
+    while not folder.exists() and not folder.is_symlink():
+        missing.append(folder)
+        folder = folder.parent
+    for item in reversed(missing):
+        os.mkdir(item, 0o700)
+
+
+def _new_private_dir(folder: Path) -> None:
+    """Create a fresh 0700 folder; an existing one must be an empty real folder."""
+    try:
+        os.mkdir(folder, 0o700)
+        return
+    except FileExistsError:
+        pass
+    info = os.lstat(folder)
+    if not stat.S_ISDIR(info.st_mode) or any(Path(folder).iterdir()):
+        raise ValueError(f"Snapshot folder is not empty: {folder}")
+    os.chmod(folder, 0o700)
+
+
+def write_private(path: Path, text: str) -> None:
+    """Create ``path`` exclusively (0600), refusing links."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(text)
+
+
+def read_confined(path: Path, root: Path) -> str:
+    """Read a regular file inside ``root``, never through a link."""
+    path = Path(path)
+    if path.is_symlink() or not is_within(path, root):
+        raise ValueError("Refusing a linked or outside file")
+    fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+    with os.fdopen(fd, "r", encoding="utf-8") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("Not a regular file")
+        return stream.read()
+
+
+def _sample_files(samples: Path, recursive: bool, extensions) -> list:
+    """Regular files under ``samples``; links (files or folders) are skipped."""
+    found = []
+    for folder, dirs, names in os.walk(samples, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(folder, d)))
+        for name in names:
+            path = Path(folder) / name
+            if path.suffix.lower() in extensions and not path.is_symlink() and path.is_file() \
+                    and is_within(path, samples):
+                found.append(path)
+        if not recursive:
+            break
+    return sorted(found)
 
 
 def file_id(relative: str) -> str:
@@ -115,6 +199,18 @@ def _signals(result, markdown, reference):
     }
 
 
+def _expect_for(path: Path, samples: Path):
+    """The sidecar ``<sample>.expect.json``, or None. Linked sidecars are refused."""
+    sidecar = path.with_name(path.name + ".expect.json")
+    if not sidecar.exists() and not sidecar.is_symlink():
+        return None
+    try:
+        expect = json.loads(read_confined(sidecar, samples))
+    except (OSError, ValueError):
+        return {"_unreadable": True}
+    return expect if isinstance(expect, dict) else {"_unreadable": True}
+
+
 def snapshot(samples, out=None, *, label=None, recursive=True, options=None, progress=None) -> Path:
     """Convert every sample under ``samples`` into a new snapshot folder."""
     from ..api import SUPPORTED_EXTENSIONS, convert
@@ -123,16 +219,23 @@ def snapshot(samples, out=None, *, label=None, recursive=True, options=None, pro
     samples = Path(samples).expanduser()
     if not samples.is_dir():
         raise ValueError(f"Samples folder not found: {samples}")
+    name = check_label(label)
     stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    out = Path(out).expanduser() if out else default_lab_dir() / f"{label or 'snapshot'}-{stamp}"
+    if out:
+        out = Path(out).expanduser()
+    else:
+        lab = default_lab_dir()
+        out = lab / f"{name}-{stamp}"
+        if not is_within(out, lab):
+            raise ValueError("Label must be one plain name")
     ensure_private_location(out, samples)
-    if out.exists() and any(out.iterdir()):
-        raise ValueError(f"Snapshot folder is not empty: {out}")
-    (out / "outputs").mkdir(parents=True, exist_ok=True)
-    os.chmod(out, 0o700)
+    if out.is_symlink():
+        raise ValueError(f"Snapshot folder must not be a link: {out}")
+    make_private_dirs(out.parent)
+    _new_private_dir(out)
+    os.mkdir(out / "outputs", 0o700)
 
-    candidates = samples.rglob("*") if recursive else samples.iterdir()
-    files = sorted(p for p in candidates if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS)
+    files = _sample_files(samples, recursive, SUPPORTED_EXTENSIONS)
     record = {"doc2md_snapshot": 1, "label": label, "created": stamp,
               "options": (options.to_dict() if options else None), "files": {}}
     from .. import __version__
@@ -144,34 +247,73 @@ def snapshot(samples, out=None, *, label=None, recursive=True, options=None, pro
             progress(index, len(files), fid)
         entry = {"name": relative}
         started = time.monotonic()
+        expect = _expect_for(path, samples)
+        result = None
         try:
             result = convert(path, options)
         except Doc2MdError as error:
-            entry.update(status="error", error=error.code, elapsed_s=round(time.monotonic() - started, 3))
+            entry.update(status="error", error=error.code,
+                         error_classes=[cls.__name__ for cls in type(error).__mro__],
+                         elapsed_s=round(time.monotonic() - started, 3))
         except Exception as error:  # a crash is a finding, not a reason to stop
             entry.update(status="crash", error=type(error).__name__,
+                         error_classes=[cls.__name__ for cls in type(error).__mro__],
                          elapsed_s=round(time.monotonic() - started, 3))
-        else:
+        reference = ""
+        if result is not None:
             reference = reference_text(path)
             entry.update(_signals(result, result.markdown, reference))
-            (out / "outputs" / f"{fid}.md").write_text(result.markdown, encoding="utf-8")
-            expect_file = path.with_name(path.name + ".expect.json")
-            if expect_file.is_file():
-                expect = json.loads(expect_file.read_text(encoding="utf-8"))
-                entry["expect_failures"] = expect_module.evaluate(
-                    expect, markdown=result.markdown, statuses=entry["pages"],
-                    warnings=entry["warnings"], status=result.status, method=result.method,
-                    reference=reference)
+            write_private(out / "outputs" / f"{fid}.md", result.markdown)
+        if expect is not None:
+            # Status and expected-error assertions hold on every outcome,
+            # including crashes and unexpected success.
+            details = expect_module.evaluate_outcome(
+                expect, outcome=entry["status"], error=entry.get("error"),
+                error_classes=entry.get("error_classes", ()),
+                markdown=result.markdown if result is not None else None,
+                statuses=entry.get("pages", ()), warnings=entry.get("warnings", ()),
+                method=entry.get("method"), reference=reference)
+            entry["expect_failures"] = [{"type": d["type"], "index": d["index"]} for d in details]
+            entry["expect_details"] = [d["detail"] for d in details]  # private: stays in the snapshot
         record["files"][fid] = entry
-    (out / SNAPSHOT_FILE).write_text(json.dumps(record, indent=2, ensure_ascii=False), encoding="utf-8")
+    write_private(out / SNAPSHOT_FILE, json.dumps(record, indent=2, ensure_ascii=False))
     return out
 
 
 def load(snapshot_dir) -> dict:
-    path = Path(snapshot_dir).expanduser() / SNAPSHOT_FILE
-    if not path.is_file():
+    """Read and validate ``snapshot.json``. IDs must be 12 lowercase hex digits."""
+    folder = Path(snapshot_dir).expanduser()
+    path = folder / SNAPSHOT_FILE
+    if path.is_symlink() or not path.is_file():
         raise ValueError(f"Not a doc2md snapshot: {snapshot_dir}")
-    return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        record = json.loads(read_confined(path, folder))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"Not a doc2md snapshot: {snapshot_dir}") from error
+    files = record.get("files") if isinstance(record, dict) else None
+    if not isinstance(files, dict) or record.get("doc2md_snapshot") != 1:
+        raise ValueError(f"Not a doc2md snapshot: {snapshot_dir}")
+    for fid, entry in files.items():
+        if not isinstance(fid, str) or not _FILE_ID.fullmatch(fid) or not isinstance(entry, dict):
+            raise ValueError(f"Invalid snapshot manifest: {snapshot_dir}")
+        failures = entry.get("expect_failures", [])
+        if not isinstance(failures, list):
+            raise ValueError(f"Invalid snapshot manifest: {snapshot_dir}")
+    return record
+
+
+def output_text(snapshot_dir, fid):
+    """``outputs/<fid>.md`` of a snapshot, or None. Never follows a link."""
+    if not _FILE_ID.fullmatch(fid):
+        raise ValueError("Invalid file ID")
+    outputs = Path(snapshot_dir).expanduser() / "outputs"
+    path = outputs / f"{fid}.md"
+    if outputs.is_symlink() or not path.is_file() or path.is_symlink():
+        return None
+    try:
+        return read_confined(path, outputs)
+    except (OSError, ValueError):
+        return None
 
 
 def _mean(values):
@@ -195,7 +337,7 @@ def summarise(record: dict) -> dict:
         "recall": _mean(f.get("recall") for f in converted),
         "order": _mean(f.get("order") for f in converted),
         "dup": _mean(f.get("dup") for f in converted),
-        "expect_failures": sum(len(f.get("expect_failures", [])) for f in converted),
+        "expect_failures": sum(len(f.get("expect_failures", [])) for f in files),
         "elapsed_s": round(sum(f.get("elapsed_s", 0) for f in files), 2),
     }
 
@@ -226,11 +368,9 @@ def compare(new_dir, old_dir, tolerance=0.005) -> dict:
             report["same"].append(fid)
         else:
             added = removed = 0
-            a_path = Path(old_dir).expanduser() / "outputs" / f"{fid}.md"
-            b_path = Path(new_dir).expanduser() / "outputs" / f"{fid}.md"
-            if a_path.is_file() and b_path.is_file():
-                for line in difflib.unified_diff(a_path.read_text(encoding="utf-8").splitlines(),
-                                                 b_path.read_text(encoding="utf-8").splitlines(),
+            a_text, b_text = output_text(old_dir, fid), output_text(new_dir, fid)
+            if a_text is not None and b_text is not None:
+                for line in difflib.unified_diff(a_text.splitlines(), b_text.splitlines(),
                                                  lineterm="", n=0):
                     if line.startswith("+") and not line.startswith("+++"):
                         added += 1

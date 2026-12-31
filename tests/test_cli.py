@@ -143,7 +143,9 @@ def test_lab_snapshot_score_and_gate(tmp_path, capsys):
     (samples / "summary.docx.expect.json").write_text(json.dumps({"contains": ["Not in the file"]}))
     assert run(capsys, "lab", "snapshot", str(samples), "--out", str(tmp_path / "c"))[0] == 0
     code, out, _ = run(capsys, "lab", "score", str(tmp_path / "c"))
-    assert code == 1 and "missing text" in out
+    assert code == 1 and "contains[0]" in out and "Not in the file" not in out
+    code, out, _ = run(capsys, "lab", "score", str(tmp_path / "c"), "--show-names")
+    assert code == 1 and "missing text 'Not in the file'" in out
 
 
 def test_lab_refuses_repo_and_sample_folders(tmp_path, capsys):
