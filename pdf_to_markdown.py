@@ -911,31 +911,13 @@ class DocumentConverter:
         return '\n'.join(md_lines)
 
     def ocr_page(self, page, dpi=300):
-        """Perform OCR on a page image."""
-        if not HAS_TESSERACT:
-            return ""
-
-        try:
-            # Render page to image
-            pix = page.get_pixmap(dpi=dpi)
-
-            # Save to temp file
-            with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
-                temp_path = f.name
-                pix.save(temp_path)
-
-            # OCR
-            _Image = get_pil_image()
-            _pytesseract = get_pytesseract()
-            img = _Image.open(temp_path)
-            text = _pytesseract.image_to_string(img)
-
-            # Cleanup
-            os.unlink(temp_path)
-
-            return text
-        except Exception as e:
-            return f"[OCR Error: {str(e)}]"
+        """Render in memory and bound the local Tesseract process."""
+        engine = get_pytesseract()
+        if not engine:
+            raise RuntimeError("Tesseract OCR is unavailable")
+        pix = page.get_pixmap(dpi=dpi, colorspace=self.fitz.csRGB, alpha=False)
+        with get_pil_image().frombytes("RGB", (pix.width, pix.height), pix.samples) as image:
+            return engine.image_to_string(image, timeout=60)
 
     def page_to_base64(self, page, dpi=150):
         """Convert page to base64 encoded image."""
@@ -985,6 +967,7 @@ class DocumentConverter:
             # Build extraction options
             extract_options = {
                 "page_chunks": page_chunks,
+                "use_ocr": False,
                 "write_images": extract_images,
                 "embed_images": embed_images,
                 "dpi": image_dpi,
@@ -1006,10 +989,9 @@ class DocumentConverter:
                 # Each chunk has: text, metadata (page, images, tables, etc.)
                 markdown_parts = []
                 all_images = []
-                for chunk in result:
+                for page_num, chunk in enumerate(result):
                     if isinstance(chunk, dict):
                         text = chunk.get('text', '')
-                        page_num = chunk.get('metadata', {}).get('page', 0)
                         images = chunk.get('images', [])
                         # Add page marker for citation support
                         markdown_parts.append(f"[[PAGE_START: {page_num + 1}]]\n\n{text}")
@@ -1130,6 +1112,11 @@ class DocumentConverter:
         # If very little text but has images, likely scanned
         return text_chars < 100 and image_count > 0
 
+    @staticmethod
+    def _needs_ocr(page):
+        text = page.get_text().strip()
+        return not text or (len(text) < 50 and bool(page.get_images()))
+
     def convert_pdf_to_markdown(self, pdf_path, output_path=None, extract_images=False,
                                  detect_headers=True, progress_callback=None,
                                  use_ai=False, ai_client=None, ai_model=None,
@@ -1163,6 +1150,7 @@ class DocumentConverter:
                     "Please provide an unprotected version of the file."
                 )
             _page_count = len(_test_doc)
+            needs_ocr = any(self._needs_ocr(page) for page in _test_doc)
             _test_doc.close()
             
             if _page_count == 0:
@@ -1202,7 +1190,7 @@ class DocumentConverter:
         # need the per-page extraction loop further down.
         pymupdf4llm_result = None
         if (use_pymupdf4llm and HAS_PYMUPDF4LLM
-                and not use_tika and not use_vision and not use_ocr):
+                and not needs_ocr and not use_tika and not use_vision and not use_ocr):
             if progress_callback:
                 progress_callback(0, 1, "Using PyMuPDF4LLM (optimized for LLM/RAG)...")
 
@@ -1215,93 +1203,11 @@ class DocumentConverter:
                 progress_callback=progress_callback
             )
 
-            # Reject empty extractions from scanned PDFs — pymupdf4llm
-            # returns just page markers in that case, and feeding that to
-            # the AI enhancer surfaces "[NO READABLE TEXT EXTRACTED]" as the
-            # final output. Fall through to the traditional path so OCR /
-            # vision can take over.
-            if pymupdf4llm_result and pymupdf4llm_result.get('markdown'):
-                _raw = pymupdf4llm_result['markdown']
-                _stripped = re.sub(r'\[\[PAGE_START:[^\]]+\]\]', '', _raw)
-                _stripped = re.sub(r'-{3,}', '', _stripped).strip()
-                if len(_stripped) < 50 and self.is_scanned_pdf(pdf_path):
-                    if progress_callback:
-                        progress_callback(
-                            0, 1,
-                            "PyMuPDF4LLM extracted no text — scanned PDF detected, falling back to OCR/vision...")
-                    pymupdf4llm_result = None
-
-            if pymupdf4llm_result and pymupdf4llm_result.get('markdown'):
-                # PyMuPDF4LLM successful - use its output
-                raw_markdown = pymupdf4llm_result['markdown']
-
-                # Extract metadata for header
-                metadata = None
-                if include_metadata:
-                    metadata = self.extract_metadata(pdf_path)
-
-                # Skip to AI enhancement if requested
-                doc = self.fitz.open(str(pdf_path))
-                total_pages = len(doc)
-                doc.close()
-
-                # Jump to AI enhancement section
-                if use_ai and ai_client and ai_model:
-                    if progress_callback:
-                        progress_callback(total_pages, total_pages, "AI enhancing...")
-
-                    def _swap_marker_for_hint(content, original_chunk):
-                        # If AI judged the chunk unreadable, swap the
-                        # literal marker for an actionable hint instead of
-                        # writing "[NO READABLE TEXT EXTRACTED]" to the
-                        # output file.
-                        if "[NO READABLE TEXT EXTRACTED]" in content:
-                            return ("[This page appears to be scanned/image-based. "
-                                    "Enable Force OCR or switch to a vision-capable "
-                                    "model to extract the text.]")
-                        return content
-
-                    try:
-                        chunks = self._split_text(raw_markdown, max_chars=12000)
-                        enhanced_parts, total_input_tokens, total_output_tokens = \
-                            self._run_ai_chunks(
-                                chunks, ai_client, ai_model, custom_prompt,
-                                check_cancel=check_cancel,
-                                progress_callback=progress_callback,
-                                total_pages=total_pages,
-                                checkpoint_dir=checkpoint_dir,
-                                post_process=_swap_marker_for_hint)
-
-                        markdown_content = "\n\n".join(enhanced_parts)
-                        cost_info['input_tokens'] = total_input_tokens
-                        cost_info['output_tokens'] = total_output_tokens
-                    except Exception as e:
-                        markdown_content = raw_markdown
-                        raise Exception(f"AI enhancement failed: {str(e)}")
-                else:
-                    markdown_content = raw_markdown
-
-                # Add metadata header
-                if metadata and include_metadata:
-                    meta_lines = ["---"]
-                    if metadata.get('title'):
-                        meta_lines.append(f"title: {metadata['title']}")
-                    if metadata.get('author'):
-                        meta_lines.append(f"author: {metadata['author']}")
-                    if metadata.get('creation_date'):
-                        meta_lines.append(f"date: {metadata['creation_date']}")
-                    if metadata.get('page_count'):
-                        meta_lines.append(f"pages: {metadata['page_count']}")
-                    meta_lines.append(f"extraction_method: pymupdf4llm")
-                    meta_lines.append("---\n")
-                    markdown_content = "\n".join(meta_lines) + "\n" + markdown_content
-
-                # Write output
-                final_path = Path(output_path) if output_path else pdf_path.with_suffix('.md')
-                if _publish:
-                    publish_output(pdf_path, final_path, markdown_content)
-
-                return markdown_content, str(final_path), cost_info
+            chunks = (pymupdf4llm_result or {}).get("chunks") or []
+            if len(chunks) != _page_count or not all(
+                    isinstance(chunk, dict) and (chunk.get("text") or "").strip()
+                    for chunk in chunks):
+                pymupdf4llm_result = None
 
         # Fallback to traditional extraction method
         doc = self.fitz.open(str(pdf_path))
@@ -1314,7 +1220,7 @@ class DocumentConverter:
 
         # Extract tables
         tables_by_page = {}
-        if use_tables:
+        if use_tables and not pymupdf4llm_result:
             if use_tabula and HAS_TABULA:
                 if progress_callback:
                     progress_callback(0, total_pages, "Detecting tables with Tabula...")
@@ -1324,14 +1230,9 @@ class DocumentConverter:
                     progress_callback(0, total_pages, "Detecting tables...")
                 tables_by_page = self.extract_tables_pdfplumber(pdf_path, progress_callback, check_cancel)
 
-        # Check if OCR is needed
-        if use_ocr and self.is_scanned_pdf(pdf_path):
-            if progress_callback:
-                progress_callback(0, total_pages, "Scanned PDF detected, using OCR...")
-
         # Create images directory if extracting images
         images_dir = None
-        if extract_images:
+        if extract_images and not pymupdf4llm_result:
             images_dir = output_path.parent / f"{output_path.stem}_images"
             images_dir.mkdir(exist_ok=True)
 
@@ -1340,6 +1241,8 @@ class DocumentConverter:
         total_input_tokens = 0
         total_output_tokens = 0
 
+        failed_pages = []
+        warnings = []
         # Tika Logic
         tika_content = None
         if use_tika:
@@ -1348,6 +1251,8 @@ class DocumentConverter:
             tika_content = self.extract_text_tika(pdf_path)
 
         for page_num, page in enumerate(doc):
+            if pymupdf4llm_result:
+                break
             if check_cancel and check_cancel():
                 doc.close()
                 raise Exception("Conversion cancelled")
@@ -1356,40 +1261,35 @@ class DocumentConverter:
                 progress_callback(page_num + 1, total_pages, "Extracting text...")
 
             page_text = ""
-            if tika_content:
-                pass  # Skip page-level extraction if using Tika
-            
-            # Use vision model for complex pages
-            elif use_vision and ai_client and vision_model:
-                try:
+            number = page_num + 1
+            if not tika_content:
+                if use_vision:
+                    try:
+                        result = ai_client.process_with_vision(self.page_to_base64(page), model=vision_model)
+                        page_text = validated_text(result["content"])
+                        total_input_tokens += result.get("input_tokens", 0)
+                        total_output_tokens += result.get("output_tokens", 0)
+                    except PermissionError:
+                        raise
+                    except Exception as error:
+                        reason = str(error) if isinstance(error, ProviderError) else type(error).__name__
+                        warnings.append(f"Page {number}: vision failed ({reason}). Trying local OCR.")
+                needs_scan = self._needs_ocr(page)
+                if not page_text and (use_vision or use_ocr or needs_scan):
                     if progress_callback:
-                        progress_callback(page_num + 1, total_pages, "Vision processing...")
-
-                    img_base64 = self.page_to_base64(page)
-                    result = ai_client.process_with_vision(img_base64, model=vision_model)
-                    page_text = result['content']
-                    total_input_tokens += result['input_tokens']
-                    total_output_tokens += result['output_tokens']
-                except Exception:
-                    page_text = self.extract_text_from_page(page)
-
-            # Use OCR for scanned pages
-            elif use_ocr and HAS_TESSERACT:
-                text = page.get_text()
-                if len(text.strip()) < 50:  # Likely scanned
-                    if progress_callback:
-                        progress_callback(page_num + 1, total_pages, "OCR processing...")
-                    page_text = self.ocr_page(page)
-                else:
-                    if detect_headers and not use_ai:
-                        page_text = self.detect_headers(page)
-                    else:
-                        page_text = self.extract_text_from_page(page)
-            else:
-                if detect_headers and not use_ai:
-                    page_text = self.detect_headers(page)
-                else:
-                    page_text = self.extract_text_from_page(page)
+                        progress_callback(number, total_pages, "Running local OCR...")
+                    try:
+                        page_text = validated_text(self.ocr_page(page))
+                    except Exception as error:
+                        warnings.append(f"Page {number}: local OCR failed ({type(error).__name__}).")
+                        if needs_scan:
+                            failed_pages.append(number)
+                            page_text = f"[Page {number} extraction failed. Review the original.]\n{page.get_text()}"
+                if not page_text:
+                    page_text = (self.detect_headers(page) if detect_headers and not use_ai
+                                 else self.extract_text_from_page(page))
+                    if not page_text.strip():
+                        page_text = page.get_text()
 
             # Insert tables from pdfplumber
             if page_num in tables_by_page:
@@ -1419,61 +1319,18 @@ class DocumentConverter:
 
         doc.close()
 
-        # Combine extracted text
-        if tika_content:
-            raw_markdown = tika_content
+        if pymupdf4llm_result:
+            markdown_content = pymupdf4llm_result["markdown"]
         else:
-            raw_markdown = "\n\n---\n\n".join(all_text_parts)
+            markdown_content = tika_content or "\n\n---\n\n".join(all_text_parts)
 
-        # Check if we have meaningful text content
-        text_content = raw_markdown.replace("---", "").strip()
-        has_meaningful_text = len(text_content) > 100  # At least 100 chars of real content
-
-        # AI Enhancement
-        if use_ai and ai_client and ai_model:
-            if progress_callback:
-                progress_callback(total_pages, total_pages, "AI enhancing...")
-
-            try:
-                # If no meaningful text and vision is available, suggest using vision mode
-                if not has_meaningful_text:
-                    if progress_callback:
-                        progress_callback(total_pages, total_pages, "Low text detected, processing...")
-
-                chunks = self._split_text(raw_markdown, max_chars=12000)
-
-                def _handle_no_readable_marker(content, original_chunk):
-                    if "[NO READABLE TEXT EXTRACTED]" in content:
-                        if has_meaningful_text:
-                            return original_chunk
-                        return "[This page appears to be scanned/image-based. Enable OCR or Vision AI for better results.]"
-                    return content
-
-                enhanced_parts, chunk_input_tokens, chunk_output_tokens = \
-                    self._run_ai_chunks(
-                        chunks, ai_client, ai_model, custom_prompt,
-                        check_cancel=check_cancel,
-                        progress_callback=progress_callback,
-                        total_pages=total_pages,
-                        checkpoint_dir=checkpoint_dir,
-                        post_process=_handle_no_readable_marker)
-                total_input_tokens += chunk_input_tokens
-                total_output_tokens += chunk_output_tokens
-
-                markdown_content = "\n\n".join(enhanced_parts)
-
-                # Final check - if AI produced garbage, use raw text
-                if "Markdown Formatting Example" in markdown_content or "Table of Contents" in markdown_content[:500]:
-                    if has_meaningful_text:
-                        markdown_content = raw_markdown
-                    else:
-                        markdown_content = "[Document appears to be scanned/image-based. Enable OCR or Vision AI mode for text extraction.]"
-
-            except Exception as e:
-                markdown_content = raw_markdown
-                raise Exception(f"AI enhancement failed: {str(e)}")
-        else:
-            markdown_content = raw_markdown
+        # Vision already produces Markdown. Preserve failed page markers verbatim.
+        if use_ai and not use_vision and not failed_pages:
+            parts, total_input_tokens, total_output_tokens = self._run_ai_chunks(
+                self._split_text(markdown_content), ai_client, ai_model, custom_prompt,
+                check_cancel=check_cancel, progress_callback=progress_callback,
+                total_pages=total_pages, checkpoint_dir=checkpoint_dir)
+            markdown_content = "\n\n".join(parts)
 
         # Add metadata header
         if metadata and include_metadata:
@@ -1485,6 +1342,8 @@ class DocumentConverter:
             if metadata['creation_date']:
                 meta_lines.append(f"date: {metadata['creation_date']}")
             meta_lines.append(f"pages: {metadata['page_count']}")
+            if pymupdf4llm_result:
+                meta_lines.append("extraction_method: pymupdf4llm")
             meta_lines.append(f"source: {pdf_path.name}")
             meta_lines.append("---\n")
             markdown_content = "\n".join(meta_lines) + "\n" + markdown_content
@@ -1509,12 +1368,16 @@ class DocumentConverter:
 
         cost_info = {
             'cost': cost,
+            'failed_pages': failed_pages,
+            'warnings': warnings,
             'input_tokens': total_input_tokens,
             'output_tokens': total_output_tokens
         }
 
         # Save to file
         if _publish:
+            if failed_pages and output_path.exists():
+                raise ValueError("Incomplete conversion. Existing output preserved.")
             publish_output(pdf_path, output_path, markdown_content)
 
         return markdown_content, output_path, cost_info
@@ -1804,29 +1667,14 @@ class DocumentConverter:
             total_input_tokens = 0
             total_output_tokens = 0
 
-            # AI Enhancement
-            if use_ai and ai_client and ai_model:
-                if progress_callback:
-                    progress_callback(100, 100, "AI enhancing EPUB...")
-
-                try:
-                    chunks = self._split_text(raw_content, max_chars=12000)
-                    enhanced_parts = []
-
-                    for i, chunk in enumerate(chunks):
-                        if progress_callback:
-                            progress_callback(100, 100, f"AI chunk {i+1}/{len(chunks)}...")
-
-                        result = ai_client.enhance_markdown(chunk, model=ai_model, custom_prompt=custom_prompt)
-                        enhanced_parts.append(result['content'])
-                        total_input_tokens += result['input_tokens']
-                        total_output_tokens += result['output_tokens']
-
-                    final_content = "\n\n".join(enhanced_parts)
-                except Exception as e:
-                    # Fallback to raw content on AI failure
-                    final_content = raw_content
-                    raise Exception(f"AI enhancement failed: {str(e)}")
+            if use_ai:
+                if not ai_client or not ai_model or isinstance(ai_client, DatalabClient):
+                    raise ValueError("Select a text model for EPUB")
+                parts, total_input_tokens, total_output_tokens = self._run_ai_chunks(
+                    self._split_text(raw_content), ai_client, ai_model, custom_prompt,
+                    check_cancel=kwargs.get("check_cancel"), progress_callback=progress_callback,
+                    checkpoint_dir=kwargs.get("checkpoint_dir"))
+                final_content = "\n\n".join(parts)
 
             # Content retention check
             word_count = len(final_content.split())
@@ -1842,6 +1690,8 @@ class DocumentConverter:
             }
 
         except Exception as e:
+            if isinstance(e, (ProviderError, PermissionError)):
+                raise
             raise Exception(f"EPUB conversion failed: {str(e)}")
 
     def _parse_epub_html_bs4(self, html_content: str, footnotes: dict, image_refs: list) -> str:
@@ -2181,11 +2031,9 @@ class DocumentConverter:
         input_tokens = 0
         output_tokens = 0
 
-        # Hash the input chunks so re-uploading the same file with different
-        # settings (e.g., OCR toggled) invalidates a stale checkpoint even
-        # when the chunk count happens to match.
-        input_hash = hashlib.sha256(
-            "\0".join(chunks).encode('utf-8')).hexdigest()
+        identity = [__version__, type(ai_client).__name__, str(getattr(ai_client, "base_url", "")),
+                    ai_model, custom_prompt or DEFAULT_PROMPT, chunks]
+        input_hash = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
         checkpoint_file = None
         if checkpoint_dir:
@@ -2196,18 +2044,17 @@ class DocumentConverter:
                 try:
                     state = json.loads(
                         checkpoint_file.read_text(encoding='utf-8'))
-                    if (state.get('input_hash') == input_hash
-                            and state.get('total_chunks') == len(chunks)):
-                        resume_from = state.get('chunk_index', 0)
-                        input_tokens = state.get('input_tokens', 0)
-                        output_tokens = state.get('output_tokens', 0)
-                        partial = state.get('partial', '')
-                        if resume_from > 0 and partial:
-                            enhanced_parts.append(partial)
-                    else:
-                        # Stale checkpoint — discard
-                        checkpoint_file.unlink()
-                except (json.JSONDecodeError, OSError):
+                    parts = state.get("parts", [])
+                    if (state.get("input_hash") == input_hash and
+                            state.get("total_chunks") == len(chunks) and
+                            isinstance(parts, list) and 0 < len(parts) <= len(chunks) and
+                            state.get("chunk_index") == len(parts) and
+                            all(isinstance(part, str) and part.strip() for part in parts)):
+                        enhanced_parts = parts
+                        resume_from = len(parts)
+                        input_tokens = state.get("input_tokens", 0)
+                        output_tokens = state.get("output_tokens", 0)
+                except (json.JSONDecodeError, OSError, AttributeError):
                     resume_from = 0
 
         for i, chunk in enumerate(chunks):
@@ -2224,17 +2071,10 @@ class DocumentConverter:
 
             result = ai_client.enhance_markdown(
                 chunk, model=ai_model, custom_prompt=custom_prompt)
-            content = result.get('content')
-            # Reasoning models (Kimi K2 Thinking, DeepSeek-R1, o1, etc.)
-            # sometimes return choices[0].message.content = null when the
-            # actual output is in reasoning_content/tool_calls/refusal.
-            # Joining None blows up `"\n\n".join(...)` — coerce to "" and
-            # let post_process decide what to substitute.
-            if content is None:
-                content = result.get('reasoning_content') or ''
+            content = validated_text(result.get("content"))
             if post_process:
-                content = post_process(content, chunk)
-            enhanced_parts.append(content if content is not None else '')
+                content = validated_text(post_process(content, chunk))
+            enhanced_parts.append(content)
             input_tokens += result['input_tokens']
             output_tokens += result['output_tokens']
 
@@ -2245,7 +2085,7 @@ class DocumentConverter:
                     'total_chunks': len(chunks),
                     'input_tokens': input_tokens,
                     'output_tokens': output_tokens,
-                    'partial': "\n\n".join(enhanced_parts),
+                    'parts': enhanced_parts,
                 })
                 tmp = checkpoint_file.with_suffix('.json.tmp')
                 tmp.write_text(payload, encoding='utf-8')
@@ -2254,28 +2094,7 @@ class DocumentConverter:
         return enhanced_parts, input_tokens, output_tokens
 
     def _split_text(self, text, max_chars=12000):
-        """Split text into chunks for processing."""
-        if len(text) <= max_chars:
-            return [text]
-
-        chunks = []
-        current_chunk = ""
-        pages = text.split("\n\n---\n\n")
-
-        for page in pages:
-            if len(current_chunk) + len(page) < max_chars:
-                if current_chunk:
-                    current_chunk += "\n\n---\n\n"
-                current_chunk += page
-            else:
-                if current_chunk:
-                    chunks.append(current_chunk)
-                current_chunk = page
-
-        if current_chunk:
-            chunks.append(current_chunk)
-
-        return chunks if chunks else [text]
+        return list(split_text(text, max_chars))
 
 
 class ExportManager:

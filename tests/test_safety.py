@@ -143,3 +143,31 @@ def test_nested_parallel_exports_and_collisions(tmp_path, monkeypatch):
     (root / "a/same.eml").touch()
     assert batch_convert.main() == 1
     assert (out / "a/same.md").read_text() == "a"
+
+
+def test_vision_fallback_and_partial(tmp_path, monkeypatch):
+    path = tmp_path / "source.pdf"
+    make_pdf(path, ["scan", "scan"])
+    client = Mock()
+    client.process_with_vision.side_effect = TimeoutError
+    converter = core.DocumentConverter()
+    ocr = Mock(side_effect=["recovered", ""])
+    monkeypatch.setattr(converter, "ocr_page", ocr)
+    text, _, info = converter.convert_file(path, use_vision=True, vision_model="vision",
+                                            ai_client=client, use_ai=True)
+    assert "recovered" in text and "Page 2 extraction failed" in text
+    assert info["failed_pages"] == [2] and "vision failed" in info["warnings"][0]
+    assert ocr.call_count == 2
+    client.enhance_markdown.assert_not_called()
+
+
+@pytest.mark.parametrize("fast", [True, False])
+def test_table_of_contents_retained(tmp_path, fast):
+    path = tmp_path / "source.pdf"
+    make_pdf(path, ["text"])
+    client = Mock()
+    client.enhance_markdown.return_value = dict(content="Table of Contents", input_tokens=5, output_tokens=3)
+    client.calculate_cost.return_value = 1
+    text, _, info = core.DocumentConverter().convert_file(
+        path, use_ai=True, ai_client=client, ai_model="example", use_pymupdf4llm=fast)
+    assert "Table of Contents" in text and info["cost"] == 1

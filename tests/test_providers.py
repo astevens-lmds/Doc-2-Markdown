@@ -92,3 +92,22 @@ def test_datalab_poll(transport, tmp_path, monkeypatch):
                              response({}, 503), response({"status": "complete", "markdown": "ok"})]
     assert client.process_document(path)["content"] == "ok"
     assert [c.args[0] for c in transport.call_args_list] == ["POST", "POST", "GET", "GET"]
+
+
+@pytest.mark.parametrize("bad", [chat("partial", "length"), chat(" "), chat(None),
+                                  chat("[NO READABLE TEXT EXTRACTED]")])
+def test_checkpoint_only_after_complete_chunk(tmp_path, transport, bad):
+    converter = core.DocumentConverter()
+    client = core.LocalClient()
+    chunks = ["first", "x" * 20000 + "tail"]
+    transport.side_effect = [response(chat("first")), response(chat("second")), response(bad)]
+    with pytest.raises(core.ProviderError):
+        converter._run_ai_chunks(chunks, client, "model", checkpoint_dir=tmp_path)
+    manifest = json.loads((tmp_path / "checkpoint.json").read_text())
+    assert manifest["chunk_index"] == 1 and manifest["parts"] == ["first"]
+    assert "tail" in transport.call_args.kwargs["json"]["messages"][0]["content"]
+    transport.side_effect = [response(chat("new")) for _ in range(3)]
+    parts, _, _ = converter._run_ai_chunks(chunks, client, "changed", checkpoint_dir=tmp_path)
+    assert parts[0] == "new"
+    split = converter._split_text(chunks[1])
+    assert "".join(split) == chunks[1] and max(map(len, split)) <= 12000
