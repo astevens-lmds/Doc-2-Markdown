@@ -123,6 +123,13 @@ class PathPolicy:
                 return root
         raise PathDenied()
 
+    def authorize_stored(self, path, *, write=False):
+        # No filesystem content is read here. During exclusive publication the
+        # destination can temporarily share its inode with a private stage.
+        if path.resolve() != path:
+            raise PathDenied()
+        self._root(path, write)
+
     def check(self, value, *, write=False, directory=False, missing=False):
         try:
             path = Path(value)

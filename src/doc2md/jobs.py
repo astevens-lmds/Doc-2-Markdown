@@ -1,0 +1,266 @@
+"""Durable MCP queue and isolated spawned workers. No document bytes in futures or logs."""
+import asyncio
+import ipaddress
+import json
+import logging
+import multiprocessing
+import os
+import sqlite3
+import sys
+import time
+import uuid
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+from contextlib import contextmanager
+from pathlib import Path
+
+from .errors import Cancelled, Doc2MdError, InvalidOptions
+from .security import private_dir, private_file
+
+ACTIVE = ("queued", "running")
+RESUMABLE = ("cancelled", "interrupted", "error")
+
+
+class JobNotFound(Doc2MdError):
+    code = "JOB_NOT_FOUND"
+
+
+def error_code(exc):
+    if isinstance(exc, Doc2MdError):
+        return exc.code
+    if isinstance(exc, FileExistsError):
+        return "OUTPUT_EXISTS"
+    return "CONVERSION_FAILED"
+
+
+class JobStore:
+    def __init__(self, data_root):
+        self.folder = private_dir(Path(data_root) / ".doc2md-mcp")
+        self.db = self.folder / "jobs.sqlite3"
+        os.close(private_file(self.db))
+        with self.connect() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS jobs(
+                    id TEXT PRIMARY KEY, spec TEXT, status TEXT, owner INTEGER,
+                    started REAL, updated REAL, current INTEGER DEFAULT 0, total INTEGER DEFAULT 1,
+                    cancel INTEGER DEFAULT 0, error TEXT);
+                CREATE TABLE IF NOT EXISTS files(
+                    job TEXT, idx INTEGER, result TEXT, markdown TEXT, checkpoint TEXT,
+                    PRIMARY KEY(job, idx));
+            """)
+            # Multiple stdio sessions may be active. Never steal a live session's jobs.
+            for row in db.execute("SELECT id,owner FROM jobs WHERE status IN ('running','queued')"):
+                try:
+                    os.kill(row["owner"], 0)
+                except ProcessLookupError:
+                    db.execute("""UPDATE jobs SET status='interrupted',updated=?
+                                  WHERE id=? AND owner=? AND status IN ('running','queued')""",
+                               (time.time(), row["id"], row["owner"]))
+
+    @contextmanager
+    def connect(self):
+        db = sqlite3.connect(self.db, timeout=10)
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def create(self, spec):
+        job_id = uuid.uuid4().hex
+        now = time.time()
+        with self.connect() as db:
+            db.execute("""INSERT INTO jobs(id,spec,status,owner,started,updated,total)
+                          VALUES(?,?,'queued',?,?,?,?)""",
+                       (job_id, json.dumps(spec), os.getpid(), now, now, len(spec["items"])))
+        return job_id
+
+    def row(self, job_id, policy=None):
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not row:
+            raise JobNotFound()
+        row = dict(row)
+        spec = row["spec"] = json.loads(row["spec"])
+        if policy:
+            # Jobs are not bearer tokens. Reauthorize even when reading a cached result.
+            for item in spec["items"]:
+                for key in ("source", "target"):
+                    if item.get(key):
+                        path = Path(item[key])
+                        policy.authorize_stored(path, write=key == "target")
+            if spec.get("folder"):
+                policy.check(spec["folder"], directory=True, missing=True)
+                policy.check(spec["output_dir"], directory=True, write=True)
+        return row
+
+    def ids(self, status=None):
+        with self.connect() as db:
+            return [r[0] for r in db.execute(
+                "SELECT id FROM jobs WHERE (? IS NULL OR status=?) ORDER BY updated DESC",
+                (status, status))]
+
+    def resume(self, job_id):
+        with self.connect() as db:
+            changed = db.execute("""UPDATE jobs SET status='queued',owner=?,cancel=0,error=NULL,updated=?
+                                    WHERE id=? AND status IN ('cancelled','interrupted','error')""",
+                                 (os.getpid(), time.time(), job_id))
+            if not changed.rowcount:
+                raise InvalidOptions()
+
+    def cancel(self, job_id):
+        with self.connect() as db:
+            db.execute("""UPDATE jobs SET cancel=1,updated=? WHERE id=? AND status IN ('queued','running')""",
+                       (time.time(), job_id))
+
+    def cancelled(self, job_id):
+        with self.connect() as db:
+            return bool(db.execute("SELECT cancel FROM jobs WHERE id=?", (job_id,)).fetchone()[0])
+
+    def update(self, job_id, status, current=0, total=1, error=None):
+        with self.connect() as db:
+            db.execute("""UPDATE jobs SET status=?,current=?,total=?,updated=?,error=?
+                          WHERE id=? AND status IN ('queued','running')""",
+                       (status, current, total, time.time(), error, job_id))
+
+    def results(self, job_id):
+        with self.connect() as db:
+            return {row[0]: json.loads(row[1]) for row in db.execute(
+                "SELECT idx,result FROM files WHERE job=? AND result IS NOT NULL ORDER BY idx", (job_id,))}
+
+    def complete(self, job_id, idx, result, markdown):
+        with self.connect() as db:
+            db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?,NULL)",
+                       (job_id, idx, json.dumps(result), markdown))
+
+    def markdown(self, job_id, idx):
+        with self.connect() as db:
+            row = db.execute("SELECT markdown FROM files WHERE job=? AND idx=?", (job_id, idx)).fetchone()
+            if not row or row[0] is None:
+                raise JobNotFound()
+            return row[0]
+
+
+class Checkpoint:
+    def __init__(self, store, job_id, idx):
+        self.store, self.key = store, (job_id, idx)
+
+    def load(self):
+        with self.store.connect() as db:
+            row = db.execute("SELECT checkpoint FROM files WHERE job=? AND idx=?", self.key).fetchone()
+            return json.loads(row[0]) if row and row[0] else None
+
+    def save(self, state):
+        with self.store.connect() as db:
+            db.execute("INSERT OR REPLACE INTO files(job,idx,checkpoint) VALUES(?,?,?)",
+                       (*self.key, json.dumps(state)))
+
+
+class JobToken:
+    def __init__(self, store, job_id):
+        self.store, self.job_id = store, job_id
+
+    @property
+    def cancelled(self):
+        return self.store.cancelled(self.job_id)
+
+    def raise_if_cancelled(self):
+        if self.cancelled:
+            raise Cancelled()
+
+
+def _run(store, job_id, policy, egress):
+    from .mcp_documents import convert_one
+    token = JobToken(store, job_id)
+    try:
+        spec = store.row(job_id, policy)["spec"]
+        completed = store.results(job_id)
+        total = len(spec["items"])
+        errors = []
+        for idx, item in enumerate(spec["items"]):
+            token.raise_if_cancelled()
+            if idx in completed and completed[idx]["status"] != "error":
+                continue
+            store.update(job_id, "running", idx, total)
+
+            def progress(event):
+                if not spec.get("folder"):
+                    store.update(job_id, "running", event.current, event.total)
+
+            try:
+                if item.get("skip"):
+                    result, markdown = {"status": "skipped"}, None
+                else:
+                    result, markdown = convert_one(policy, egress, spec, item, token, progress,
+                                                   Checkpoint(store, job_id, idx))
+            except Cancelled:
+                raise
+            except Exception as exc:
+                errors.append(error_code(exc))
+                result, markdown = {"status": "error", "error_code": errors[-1]}, None
+            store.complete(job_id, idx, result, markdown)
+        store.update(job_id, "error" if errors else "done", total, total, errors[0] if errors else None)
+    except Cancelled:
+        store.update(job_id, "cancelled")
+    except Exception as exc:
+        store.update(job_id, "error", error=error_code(exc))
+
+
+def _local_network(event, args):
+    if event in ("socket.connect", "socket.sendto", "socket.getaddrinfo", "socket.gethostbyname"):
+        address = args[0] if event.startswith("socket.get") else args[-1]
+        if isinstance(address, tuple):
+            address = address[0]
+        try:
+            if ipaddress.ip_address(address).is_loopback:
+                return
+        except ValueError:
+            pass
+        raise PermissionError("External network disabled")
+
+
+def _worker():
+    # Discard native-library diagnostics too. They can contain document fragments.
+    with open(os.devnull, "wb") as sink:
+        os.dup2(sink.fileno(), 1)
+        os.dup2(sink.fileno(), 2)
+    logging.disable(logging.CRITICAL)
+    os.umask(0o077)
+    sys.addaudithook(_local_network)
+
+
+class Runner:
+    """Bound work across conversions and PDF utilities. Workers persist results themselves."""
+    def __init__(self, store, egress, limits):
+        self.store, self.egress, self.limits = store, egress, limits
+        self.pool = self._new_pool()
+
+    def _new_pool(self):
+        return ProcessPoolExecutor(max_workers=self.limits.max_workers, initializer=_worker,
+                                   mp_context=multiprocessing.get_context("spawn"))
+
+    def _submit(self, func, *args):
+        try:
+            return self.pool.submit(func, *args)
+        except BrokenProcessPool:
+            self.pool.shutdown(wait=False)
+            self.pool = self._new_pool()
+            return self.pool.submit(func, *args)
+
+    async def call(self, func, *args):
+        return await asyncio.wrap_future(self._submit(func, *args))
+
+    def start(self, policy, spec=None, job_id=None):
+        if job_id:
+            self.store.row(job_id, policy)
+            self.store.resume(job_id)
+        else:
+            job_id = self.store.create(spec)
+
+        def finished(future):
+            if future.cancelled() or future.exception():
+                self.store.update(job_id, "interrupted")
+
+        self._submit(_run, self.store, job_id, policy, self.egress).add_done_callback(finished)
+        return job_id
