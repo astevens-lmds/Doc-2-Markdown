@@ -4,6 +4,7 @@
   "options": {},
   "error": null,
   "status": "partial",
+  "method": "pymupdf",
   "pages": [
     "failed"
   ],

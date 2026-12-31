@@ -96,3 +96,32 @@ def test_golden_legacy_api(name, tmp_path, monkeypatch):
     assert golden.exists(), f"Missing golden output for {name}"
     assert data == golden.read_bytes(), f"Golden output changed for {name}"
     check_expectation(expect, markdown, statuses, metrics, fixture.reference)
+
+
+@pytest.mark.parametrize("name", [f.name for f in synthetic.FIXTURES])
+def test_golden_core_api(name, tmp_path, monkeypatch):
+    """doc2md.convert() returns the same bytes, statuses and warnings, and writes nothing."""
+    import doc2md
+
+    fixture = synthetic.BY_NAME[name]
+    expect = json.loads((CASES / name / "expect.json").read_text())
+    monkeypatch.setattr(core.DocumentConverter, "ocr_page", synthetic.FakeOcr())
+    source = synthetic.build(fixture, tmp_path / "in")
+    before = sorted(tmp_path.rglob("*"))
+    options = doc2md.ConvertOptions.from_legacy(**fixture.options)
+    if expect.get("error"):
+        with pytest.raises(doc2md.Doc2MdError) as caught:
+            doc2md.convert(source, options)
+        assert expect["error"] in [cls.__name__ for cls in type(caught.value).__mro__]
+        assert type(caught.value).__name__ == expect.get("core_error", type(caught.value).__name__)
+        assert sorted(tmp_path.rglob("*")) == before
+        return
+    result = doc2md.convert(source, options)
+    assert sorted(tmp_path.rglob("*")) == before
+    assert result.markdown.encode("utf-8") == (CASES / name / "output.md").read_bytes()
+    statuses = [page.status for page in result.pages]
+    metrics = {"warnings": list(result.warnings)}
+    check_expectation(expect, result.markdown, statuses, metrics, fixture.reference)
+    assert result.status == expect["status"]
+    assert result.method == expect["method"]
+    assert result.source.sha256 and result.source.size_bytes == source.stat().st_size

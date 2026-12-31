@@ -1,0 +1,102 @@
+"""Typed conversion options. Defaults reproduce v2.4.3 output exactly."""
+from __future__ import annotations
+
+from dataclasses import dataclass, fields
+from pathlib import Path
+from typing import Literal, Optional
+
+TableEngine = Literal["auto", "pdfplumber", "tabula", "off"]
+TABLE_ENGINES = ("auto", "pdfplumber", "tabula", "off")
+LOCAL_URL = "http://127.0.0.1:11434/v1"  # same value as doc2md.config.LOCAL_URL
+
+
+@dataclass(frozen=True)
+class AiOptions:
+    """Optional AI cleanup or vision transcription.
+
+    The default provider is the loopback-only ``local`` server (Ollama, LM
+    Studio and similar). Cloud providers raise :class:`doc2md.CloudDisabled`
+    unless ``DOC2MD_ALLOW_CLOUD=1`` is set, which nothing in doc2md does.
+    """
+
+    model: str
+    provider: str = "local"
+    base_url: str = LOCAL_URL
+    vision: bool = False          # send page images (PDF only) instead of text
+    prompt: Optional[str] = None  # custom prompt; must contain "{text}"
+    api_key: str = ""             # cloud providers only
+
+    def __repr__(self):  # never print a key
+        key = "set" if self.api_key else ""
+        return (f"AiOptions(model={self.model!r}, provider={self.provider!r}, "
+                f"base_url={self.base_url!r}, vision={self.vision}, api_key={key!r})")
+
+
+@dataclass(frozen=True)
+class ConvertOptions:
+    """Options for :func:`doc2md.convert`.
+
+    ``force_ocr``      OCR every PDF page (scanned pages are OCR'd regardless).
+    ``tables``         PDF table detection on the per-page path.
+    ``fast_path``      Use PyMuPDF4LLM when every page has a usable text layer.
+    ``use_tika``       Local Apache Tika text extraction (needs the [java] extra).
+    ``detect_headers`` Infer headings from font sizes on the per-page path.
+    ``include_metadata`` Prepend YAML front matter (title, pages, source...).
+    ``wrap_xml``       Wrap the output in ``<document name="...">``.
+    ``ai``             Optional :class:`AiOptions`.
+    ``checkpoint_dir`` Where AI chunk checkpoints go. The only option that
+                       makes the core write anything, and only when ``ai`` is set.
+    """
+
+    force_ocr: bool = False
+    tables: TableEngine = "auto"
+    fast_path: bool = True
+    use_tika: bool = False
+    detect_headers: bool = True
+    include_metadata: bool = True
+    wrap_xml: bool = False
+    ai: Optional[AiOptions] = None
+    checkpoint_dir: Optional[Path] = None
+
+    def __post_init__(self):
+        if self.tables not in TABLE_ENGINES:
+            raise ValueError(f"tables must be one of {', '.join(TABLE_ENGINES)}")
+
+    def legacy_kwargs(self) -> dict:
+        """Keyword arguments for ``DocumentConverter.convert_to_markdown``."""
+        kwargs = {
+            "use_ocr": self.force_ocr,
+            "use_tables": self.tables != "off",
+            "use_tabula": self.tables == "tabula",
+            "use_pymupdf4llm": self.fast_path,
+            "use_tika": self.use_tika,
+            "detect_headers": self.detect_headers,
+            "include_metadata": self.include_metadata,
+            "wrap_xml": self.wrap_xml,
+        }
+        if self.checkpoint_dir is not None:
+            kwargs["checkpoint_dir"] = Path(self.checkpoint_dir)
+        return kwargs
+
+    @classmethod
+    def from_legacy(cls, **kwargs) -> "ConvertOptions":
+        """Build options from v2 ``convert_file`` keyword arguments."""
+        mapping = {"use_ocr": "force_ocr", "use_pymupdf4llm": "fast_path", "use_tika": "use_tika",
+                   "detect_headers": "detect_headers", "include_metadata": "include_metadata",
+                   "wrap_xml": "wrap_xml", "checkpoint_dir": "checkpoint_dir"}
+        values = {}
+        use_tables, use_tabula = kwargs.pop("use_tables", True), kwargs.pop("use_tabula", False)
+        values["tables"] = "off" if not use_tables else "tabula" if use_tabula else "auto"
+        for key, value in kwargs.items():
+            if key not in mapping:
+                raise TypeError(f"Unsupported legacy option: {key}")
+            values[mapping[key]] = value
+        return cls(**values)
+
+    def to_dict(self) -> dict:
+        data = {f.name: getattr(self, f.name) for f in fields(self)}
+        data["ai"] = None if self.ai is None else {
+            "model": self.ai.model, "provider": self.ai.provider, "base_url": self.ai.base_url,
+            "vision": self.ai.vision, "custom_prompt": self.ai.prompt is not None}
+        data["checkpoint_dir"] = str(self.checkpoint_dir) if self.checkpoint_dir else None
+        return data

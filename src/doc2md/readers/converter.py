@@ -30,9 +30,12 @@ class DocumentConverter(PdfReader, DocxReader, TextReader, EmailReader, EbookRea
         """Estimate locally. Loading a cold tokenizer can download its vocabulary."""
         return (len(text) + 3) // 4
 
-    def convert_file(self, input_path, output_path=None, wrap_xml=False, output_format="markdown",
-                     *, unique_output=False, **kwargs):
-        """Dispatch conversion based on file extension."""
+    def convert_to_markdown(self, input_path, output_path=None, wrap_xml=False, **kwargs):
+        """Dispatch conversion based on file extension and return ``(content, cost_info)``.
+
+        Writes nothing. ``output_path`` only names the images folder when a PDF
+        is converted with ``extract_images=True``.
+        """
         path = Path(input_path)
         ext = path.suffix.lower()
         
@@ -65,10 +68,17 @@ class DocumentConverter(PdfReader, DocxReader, TextReader, EmailReader, EbookRea
             filename = path.name
             content = f'<document name="{filename}">\n{content}\n</document>'
             
-        final_path = Path(output_path) if output_path else path.with_suffix(".md")
         if not cost_info.get("output_tokens"):
             cost_info["output_tokens"] = self.count_tokens(content)
             cost_info["estimated_tokens"] = True
+        return content, cost_info
+
+    def convert_file(self, input_path, output_path=None, wrap_xml=False, output_format="markdown",
+                     *, unique_output=False, **kwargs):
+        """Convert, then publish the result without replacing existing files."""
+        path = Path(input_path)
+        content, cost_info = self.convert_to_markdown(input_path, output_path, wrap_xml, **kwargs)
+        final_path = Path(output_path) if output_path else path.with_suffix(".md")
         if not unique_output and cost_info.get("failed_pages") and final_path.exists():
             raise ValueError("Incomplete conversion. Existing output preserved.")
         final_path = publish_output(path, final_path, content, output_format, unique=unique_output)

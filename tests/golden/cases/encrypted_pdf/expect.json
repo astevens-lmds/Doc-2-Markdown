@@ -2,5 +2,6 @@
   "fixture": "encrypted_pdf",
   "source": "sealed.pdf",
   "options": {},
-  "error": "PermissionError"
+  "error": "PermissionError",
+  "core_error": "EncryptedDocument"
 }

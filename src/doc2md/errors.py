@@ -55,3 +55,7 @@ class ProviderHTTPError(ProviderError):
         self.status = status
         super().__init__(f"{provider} rejected the request (HTTP {status})")
 
+
+
+class InvalidOptions(Doc2MdError, ValueError):
+    code = "INVALID_OPTIONS"

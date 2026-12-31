@@ -489,6 +489,7 @@ class PdfReader:
                 content = ai_client.process_document(pdf_path, force_ocr=use_ocr)["content"]
                 if _publish:
                     publish_output(pdf_path, output_path, content)
+                cost_info.update(method='datalab', page_count=_page_count)
                 return content, str(output_path), cost_info
 
         # Try PyMuPDF4LLM first (2025 best practice for LLM/RAG).
@@ -696,6 +697,9 @@ class PdfReader:
 
         cost_info = {
             'cost': cost,
+            'method': ('pymupdf4llm' if pymupdf4llm_result else 'tika' if tika_content
+                       else 'vision' if use_vision else 'pymupdf'),
+            'page_count': total_pages,
             'failed_pages': failed_pages,
             'blank_pages': sorted(blank_pages),
             'warnings': warnings,

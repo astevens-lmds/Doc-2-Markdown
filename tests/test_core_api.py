@@ -1,0 +1,196 @@
+"""Contract tests for the doc2md core API (Phase 1)."""
+import json
+import socket
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+import doc2md
+import pdf_to_markdown as core
+from doc2md import options as options_module
+from .golden import synthetic
+
+
+@pytest.fixture
+def fake_ocr(monkeypatch):
+    fake = synthetic.FakeOcr()
+    monkeypatch.setattr(core.DocumentConverter, "ocr_page", fake)
+    return fake
+
+
+def build(name, folder):
+    return synthetic.build(synthetic.BY_NAME[name], folder)
+
+
+def test_every_format_returns_a_typed_result_and_writes_nothing(tmp_path, monkeypatch, fake_ocr):
+    sources = [build(f.name, tmp_path / "in" / f.name) for f in synthetic.FIXTURES
+               if f.name != "encrypted_pdf"]
+    work = tmp_path / "cwd"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    before = sorted(tmp_path.rglob("*"))
+    for source in sources:
+        result = doc2md.convert(source)
+        assert isinstance(result, doc2md.ConversionResult)
+        assert result.markdown.strip() and result.method
+        assert result.source.name == source.name
+        json.dumps(result.to_dict())
+        if source.suffix == ".pdf":
+            assert [p.number for p in result.pages] == list(range(1, result.source.page_count + 1))
+            assert {p.status for p in result.pages} <= {"ok", "blank", "failed"}
+        else:
+            assert result.pages == ()
+    assert sorted(tmp_path.rglob("*")) == before
+
+
+def test_page_statuses_and_partial(tmp_path, fake_ocr):
+    blank = doc2md.convert(build("blank_page_pdf", tmp_path / "a"))
+    assert [p.status for p in blank.pages] == ["ok", "blank", "ok"] and blank.status == "ok"
+    assert blank.blank_pages == [2]
+    failed = doc2md.convert(build("failed_ocr_pdf", tmp_path / "b"))
+    assert failed.status == "partial" and failed.failed_pages == [1]
+    assert failed.warnings == ("Page 1: local OCR failed (TimeoutError).",)
+
+
+@pytest.mark.parametrize("content, error, legacy", [
+    (b"This is not a PDF at all", doc2md.CorruptDocument, ValueError),
+    (b"", doc2md.CorruptDocument, ValueError),
+])
+def test_corrupt_documents(tmp_path, content, error, legacy):
+    path = tmp_path / "broken.pdf"
+    path.write_bytes(content)
+    with pytest.raises(error) as caught:
+        doc2md.convert(path)
+    assert isinstance(caught.value, legacy) and caught.value.code == "CORRUPT"
+
+
+def test_typed_errors(tmp_path):
+    with pytest.raises(doc2md.DocumentNotFound):
+        doc2md.convert(tmp_path / "missing.pdf")
+    (tmp_path / "data.xyz").write_text("x")
+    with pytest.raises(doc2md.UnsupportedFormat):
+        doc2md.convert(tmp_path / "data.xyz")
+    sealed = build("encrypted_pdf", tmp_path / "e")
+    with pytest.raises(doc2md.EncryptedDocument) as caught:
+        doc2md.convert(sealed)
+    assert isinstance(caught.value, PermissionError)
+    note = build("note_txt", tmp_path / "t")
+    with pytest.raises(doc2md.InvalidOptions):
+        doc2md.convert(note, doc2md.ConvertOptions(ai=doc2md.AiOptions(model="m")))
+    with pytest.raises(ValueError):
+        doc2md.ConvertOptions(tables="camelot")
+
+
+def test_missing_dependency(tmp_path, monkeypatch):
+    path = build("tables_docx", tmp_path)
+    monkeypatch.setattr(core, "get_docx", Mock(return_value=None))
+    with pytest.raises(doc2md.MissingDependency) as caught:
+        doc2md.convert(path)
+    assert isinstance(caught.value, ImportError)
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic", "google", "openrouter", "datalab"])
+def test_cloud_providers_stay_disabled(tmp_path, monkeypatch, provider):
+    monkeypatch.delenv("DOC2MD_ALLOW_CLOUD", raising=False)
+    connect = Mock(side_effect=AssertionError("no sockets"))
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    path = build("text_pdf", tmp_path)
+    ai = doc2md.AiOptions(model="any", provider=provider, api_key="synthetic-key")
+    assert "synthetic-key" not in repr(ai)
+    with pytest.raises(doc2md.CloudDisabled) as caught:
+        doc2md.convert(path, doc2md.ConvertOptions(ai=ai))
+    assert isinstance(caught.value, PermissionError)
+    connect.assert_not_called()
+
+
+def test_local_ai_uses_loopback_client(tmp_path, monkeypatch):
+    """The loopback 'local' provider still works through convert()."""
+    monkeypatch.setattr(core, "verify_local_model", Mock())
+    seen = []
+
+    def complete(self, prompt, model, image=None):
+        seen.append((self.base_url, model))
+        return {"content": "cleaned record", "input_tokens": 7, "output_tokens": 2}
+
+    monkeypatch.setattr(core.OpenRouterClient, "_complete", complete)
+    path = build("text_pdf", tmp_path)
+    result = doc2md.convert(path, doc2md.ConvertOptions(ai=doc2md.AiOptions(model="llama-local")))
+    assert "cleaned record" in result.markdown
+    assert seen == [("http://127.0.0.1:11434/v1/chat/completions", "llama-local")]
+    assert result.usage.provider == "local" and result.usage.input_tokens == 7
+
+
+def test_local_cloud_models_rejected(tmp_path):
+    path = build("text_pdf", tmp_path)
+    with pytest.raises(doc2md.ProviderError):
+        doc2md.convert(path, doc2md.ConvertOptions(ai=doc2md.AiOptions(model="gpt-oss:120b-cloud")))
+
+
+def test_progress_and_cancellation(tmp_path, fake_ocr):
+    path = build("mixed_pdf", tmp_path)
+    events = []
+    doc2md.convert(path, progress=events.append)
+    assert events and all(isinstance(e, doc2md.ProgressEvent) for e in events)
+    assert events[-1].message == "Done" and events[-1].fraction == 1.0
+
+    token = doc2md.CancelToken()
+    token.cancel()
+    with pytest.raises(doc2md.Cancelled):
+        doc2md.convert(path, cancel=token)
+
+    token = doc2md.CancelToken()
+    calls = len(fake_ocr.calls)
+    with pytest.raises(doc2md.Cancelled):
+        doc2md.convert(path, progress=lambda event: token.cancel(), cancel=token)
+    assert len(fake_ocr.calls) == calls  # stopped before the scanned page
+
+    with pytest.raises(doc2md.Cancelled):
+        doc2md.convert(path, cancel=doc2md.CancelToken(timeout=1e-9))
+
+
+def test_options_mapping():
+    assert doc2md.ConvertOptions().legacy_kwargs() == {
+        "use_ocr": False, "use_tables": True, "use_tabula": False, "use_pymupdf4llm": True,
+        "use_tika": False, "detect_headers": True, "include_metadata": True, "wrap_xml": False}
+    assert doc2md.ConvertOptions.from_legacy(use_tables=True, use_tabula=True).tables == "tabula"
+    assert doc2md.ConvertOptions.from_legacy(use_tables=False).tables == "off"
+    assert options_module.LOCAL_URL == core.LOCAL_URL
+    with pytest.raises(TypeError):
+        doc2md.ConvertOptions.from_legacy(use_vision=True)
+
+
+def test_inspect(tmp_path):
+    report = doc2md.inspect(build("mixed_pdf", tmp_path / "m"))
+    assert [p.kind for p in report.pages] == ["text", "scan", "text"] and report.scanned_pages == [2]
+    assert report.source.page_count == 3
+    report = doc2md.inspect(build("blank_page_pdf", tmp_path / "b"))
+    assert [p.kind for p in report.pages] == ["text", "blank", "text"]
+    assert doc2md.inspect(build("encrypted_pdf", tmp_path / "e")).encrypted
+    assert not doc2md.inspect(build("note_txt", tmp_path / "t")).pages
+    json.dumps(report.to_dict())
+
+
+def test_import_is_light():
+    """`import doc2md` must stay fast and load no heavy engine (MCP startup budget)."""
+    heavy = ["pymupdf", "fitz", "pymupdf4llm", "chromadb", "torch", "tika", "tabula", "tkinter",
+             "numpy", "requests", "docx", "extract_msg", "ebooklib", "pdfplumber", "doc2md.rag"]
+    code = ("import sys, time; t = time.perf_counter(); import doc2md; "
+            "elapsed = time.perf_counter() - t; "
+            f"loaded = [m for m in {heavy!r} if m in sys.modules]; "
+            "print(elapsed); print(','.join(loaded))")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                         cwd=Path(__file__).parents[1]).stdout.splitlines()
+    assert float(out[0]) < 1.5
+    assert out[1] == ""
+
+
+def test_legacy_shims_import_without_heavy_modules():
+    code = ("import sys; import pdf_to_markdown, rag_module as _r; "
+            "print(','.join(m for m in ('chromadb','torch','tkinter','pymupdf4llm') if m in sys.modules))")
+    # rag_module deliberately imports the RAG stack; check pdf_to_markdown alone too.
+    out = subprocess.run([sys.executable, "-c", code.replace(", rag_module as _r", "")],
+                         capture_output=True, text=True, check=True, cwd=Path(__file__).parents[1])
+    assert out.stdout.strip() == ""

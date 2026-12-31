@@ -4,6 +4,7 @@
   "options": {},
   "error": null,
   "status": "ok",
+  "method": "python-docx",
   "pages": [],
   "warnings": [],
   "structure": {
