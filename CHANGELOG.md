@@ -5,6 +5,11 @@ All notable changes to PDF-MD Converter will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.4] - 2026-12-31 — Disable ONNX Runtime telemetry
+
+- PDF conversion loads ONNX Runtime through PyMuPDF's layout engine (and ChromaDB loads it for RAG). On macOS, ONNX Runtime 1.32 enables Microsoft 1DS telemetry by default: it wrote a device ID and an event database under `~/Library/Application Support/Microsoft/DeveloperTools/.onnxruntime/` and attempted outbound HTTPS. No document content was observed in the recorded event, but this breaks the local-only rule.
+- `ORT_DISABLE_TELEMETRY=1` is now set unconditionally before any import in `pdf_to_markdown.py`, `app.py`, `batch_convert.py` and `rag_module.py`, and exported by `start_mac.sh` and the Dockerfile. Verified under a macOS no-network sandbox with a fresh HOME and TMPDIR: no telemetry files are created. Existing machines may keep a stale `deviceid` and database in that folder; they can be deleted.
+
 ## [2.4.3] - 2026-12-31 — Phase 0.1 review fixes
 
 - Batch conversion writes to `<input_dir>/markdown/` by default, skips existing targets and records elapsed time for partial results. Final publication protects files created during conversion. Desktop reruns use numbered names and web uploads have separate job folders.

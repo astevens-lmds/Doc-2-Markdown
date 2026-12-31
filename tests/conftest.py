@@ -1,4 +1,6 @@
 """Isolate application data and deny external DNS and sockets, including at collection."""
+import os
+os.environ["ORT_DISABLE_TELEMETRY"] = "1"
 import ipaddress
 import socket
 import tempfile
