@@ -346,6 +346,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const modelSelect = document.getElementById('setting-model');
     const localUrl = document.getElementById('local-url');
     const localModel = document.getElementById('local-model');
+    const localAcknowledged = document.getElementById('local-acknowledged');
+    localUrl.addEventListener('input', () => { localAcknowledged.checked = false; });
     const localVision = document.getElementById('local-vision');
     const saveButton = document.getElementById('btn-save-settings');
     const keyInputs = [...document.querySelectorAll('[id^="setting-key-"]')];
@@ -391,6 +393,7 @@ document.addEventListener('DOMContentLoaded', () => {
             localUrl.value = data.local_base_url;
             localModel.value = data.local_model;
             localVision.checked = data.local_vision;
+            localAcknowledged.checked = data.local_acknowledged;
             for (const input of keyInputs) {
                 input.value = '';
                 input.placeholder = data.api_keys[input.id.slice(12)] ? 'Saved · leave blank to keep' : 'No key saved';
@@ -412,6 +415,7 @@ document.addEventListener('DOMContentLoaded', () => {
             local_base_url: localUrl.value.trim(),
             local_model: localModel.value.trim(),
             local_vision: localVision.checked,
+            local_acknowledged: localAcknowledged.checked,
         };
         saving = true;
         saveButton.disabled = providerSelect.disabled = true;

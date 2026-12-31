@@ -40,6 +40,7 @@ def chat(content="accepted", reason="stop"):
 
 
 def test_local_transport(transport, monkeypatch):
+    monkeypatch.setattr(core, "verify_local_model", Mock())
     monkeypatch.setenv("HTTP_PROXY", "http://external.invalid")
     transport.side_effect = [requests.Timeout(), response({}, 503), response(chat())]
     client = core.LocalClient()
@@ -96,7 +97,8 @@ def test_datalab_poll(transport, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("bad", [chat("partial", "length"), chat(" "), chat(None),
                                   chat("[NO READABLE TEXT EXTRACTED]")])
-def test_checkpoint_only_after_complete_chunk(tmp_path, transport, bad):
+def test_checkpoint_only_after_complete_chunk(tmp_path, transport, bad, monkeypatch):
+    monkeypatch.setattr(core, "verify_local_model", Mock())
     converter = core.DocumentConverter()
     client = core.LocalClient()
     chunks = ["first", "x" * 20000 + "tail"]
@@ -121,6 +123,9 @@ def test_local_http_without_proxy_or_redirects(monkeypatch):
     class Stub(BaseHTTPRequestHandler):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/api/show":
+                self.send_error(404)
+                return
             seen.append((self.path, self.headers.get("Authorization"), body))
             if len(seen) == 2:
                 self.send_response(307)
@@ -174,3 +179,21 @@ def test_datalab_timeout_does_not_duplicate_upload(tmp_path, monkeypatch, transp
     with pytest.raises(core.ProviderError, match="upload interrupted"):
         core.DatalabClient("test").process_document(path)
     assert transport.call_count == 2
+
+
+@pytest.mark.parametrize("model", ["test-cloud", "test:CLOUD", "test-CLOUD:latest", "test:42-cloud "])
+def test_cloud_tags_never_reach_local_transport(model, transport):
+    transport.return_value = response(chat())
+    with pytest.raises(core.ProviderError):
+        core.LocalClient().enhance_markdown("synthetic", model)
+    transport.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [404, 405, 307, 503, 200])
+def test_ollama_lookup_fails_closed(transport, status):
+    transport.return_value = response({}, status)
+    with pytest.raises(core.ProviderError):
+        core.LocalClient().enhance_markdown("synthetic", "example")
+    assert transport.call_count == 1
+    assert transport.call_args.args[1] == "http://127.0.0.1:11434/api/show"
+    assert transport.call_args.kwargs["json"] == {"model": "example"}

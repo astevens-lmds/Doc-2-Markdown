@@ -16,7 +16,7 @@ from pathlib import Path
 from werkzeug.utils import secure_filename
 from pdf_to_markdown import (
     ClientFactory, DocumentConverter, ProviderError, PROVIDERS, check_dependencies,
-    cloud_allowed, load_config, load_usage, local_url, provider_json, provider_models,
+    cloud_allowed, cloud_model, load_config, load_usage, local_url, provider_json, provider_models,
     save_config,
 )
 
@@ -118,7 +118,8 @@ def get_status():
 
 
 def _public_config(config):
-    fields = ("active_provider", "default_model", "local_base_url", "local_model", "local_vision")
+    fields = ("active_provider", "default_model", "local_base_url", "local_model", "local_vision",
+              "local_acknowledged")
     public = {key: config[key] for key in fields}
     public["api_keys"] = {p: bool(config["api_keys"].get(p, "").strip())
                           for p in PROVIDERS if p != "local"}
@@ -142,8 +143,9 @@ def config_api():
         if not isinstance(keys, dict) or any(
                 p == "local" or not _available(p) or not isinstance(k, str) for p, k in keys.items()):
             return jsonify(error="Invalid provider key"), 400
-        if any(type(v) is not (bool if k == "local_vision" else str) for k, v in changes.items()):
+        if any(type(v) is not (bool if k in ("local_vision", "local_acknowledged") else str) for k, v in changes.items()):
             return jsonify(error="Invalid settings"), 400
+        old_endpoint = config["local_base_url"]
         config.update(changes)
         config["api_keys"].update({p: k.strip() for p, k in keys.items()})
         config.pop("openrouter_api_key", None)
@@ -154,6 +156,8 @@ def config_api():
             config["local_base_url"] = local_url(config["local_base_url"])
         except (ValueError, OSError):
             return jsonify(error="Enter a loopback HTTP endpoint"), 400
+        if config["local_base_url"] != old_endpoint and "local_acknowledged" not in changes:
+            config["local_acknowledged"] = False
         config["local_model"] = config["local_model"].strip()
         if provider == "local":
             if "default_model" in changes and "local_model" not in changes:
@@ -161,6 +165,8 @@ def config_api():
             config["default_model"] = config["local_model"]
         elif config["default_model"] not in _models_for_provider(provider, config):
             return jsonify(error="Choose a model for the selected provider"), 400
+        if cloud_model(config["local_model"]):
+            return jsonify(error="Cloud models are disabled. Enter an installed local model ID."), 400
         save_config(config)
         return jsonify(status="success", config=_public_config(config))
 
@@ -291,6 +297,8 @@ def convert():
         if provider != "local" and not api_key:
             return jsonify(error="Set a key for this provider"), 400
         if provider == "local":
+            if config["local_acknowledged"] is not True:
+                return jsonify(error="Confirm the local runtime in Settings before using AI."), 400
             try:
                 config["local_base_url"] = local_url(config["local_base_url"])
             except (ValueError, OSError):

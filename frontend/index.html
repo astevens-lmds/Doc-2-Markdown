@@ -110,7 +110,8 @@
                         <label for="local-model">Installed model ID</label>
                         <input id="local-model" type="text" placeholder="Enter the exact ID from your local server">
                         <label><input type="checkbox" id="local-vision"> This model accepts images</label>
-                        <p class="form-hint">Use a local inference server with remote forwarding disabled.</p>
+                        <label><input type="checkbox" id="local-acknowledged"> I have verified that this endpoint runs models on this computer with remote forwarding disabled.</label>
+                        <p class="form-hint">Required for local AI. A loopback proxy or tunnel can send documents off this computer undetected. Never use one.</p>
                     </div>
                     {% if cloud %}
                     <div class="form-group" id="group-datalab">

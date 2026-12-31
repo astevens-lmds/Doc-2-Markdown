@@ -119,7 +119,9 @@ def test_validate_before_queuing(web, monkeypatch):
 def test_partial_status(web, tmp_path, monkeypatch):
     make_pdf(tmp_path / "sample.pdf", ["text", "scan"])
     monkeypatch.setattr(app.converter, "ocr_page", lambda page: "")
-    assert web.post("/api/config", json={"local_model": "sample", "local_vision": True}).status_code == 200
+    monkeypatch.setattr(core, "verify_local_model", Mock())
+    assert web.post("/api/config", json={"local_model": "sample", "local_vision": True,
+                                         "local_acknowledged": True}).status_code == 200
     monkeypatch.setattr(core.LocalClient, "process_with_vision", Mock(side_effect=TimeoutError))
     result = submit(web, "sample.pdf", (tmp_path / "sample.pdf").read_bytes(),
                     provider="local", model="sample", use_ai="true", use_ocr="true")
@@ -138,3 +140,57 @@ def test_blank_separator_web_rerun(web, tmp_path):
         state = finished(web, job_id)
         assert state["status"] == "done" and state["cost_info"]["blank_pages"] == [2]
         assert "extraction failed" not in web.get("/api/download?job_id=" + job_id).text
+
+
+def test_local_acknowledgement_and_cloud_tags(web, monkeypatch):
+    for model in ("test-cloud", "test:Cloud", "test-cloud:latest"):
+        assert web.post("/api/config", json={"local_model": model}).status_code == 400
+    assert web.post("/api/config", json={"local_model": "sample"}).status_code == 200
+    assert web.get("/api/models").json["models"] == {}
+    assert submit(web, "test.pdf", provider="local", model="sample", use_ai="true").status_code == 400
+    assert web.post("/api/config", json={"local_acknowledged": True}).status_code == 200
+    assert web.get("/api/config").json["local_acknowledged"] is True
+    change = web.post("/api/config", json={"local_base_url": "http://127.0.0.1:1234/v1"})
+    assert change.json["config"]["local_acknowledged"] is False
+
+
+def test_ollama_show_before_picker_and_inference(web):
+    import json
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+    seen = []
+    metadata = {"details": {"family": "sample"}}
+
+    class Stub(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.append((self.path, body))
+            self.send_response(200)
+            self.end_headers()
+            result = metadata if self.path == "/api/show" else {
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+            self.wfile.write(json.dumps(result).encode())
+
+    with HTTPServer(("127.0.0.1", 0), Stub) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/v1"
+            assert web.post("/api/config", json={"local_base_url": url, "local_model": "sample",
+                                                  "local_acknowledged": True}).status_code == 200
+            assert "sample" in web.get("/api/models").json["models"]
+            client = core.LocalClient(url)
+            assert client.enhance_markdown("synthetic", "sample")["content"] == "ok"
+            for details in ({"remote_host": "external.invalid"}, {"remote_model": "other"},
+                            {"details": {"cloud": True}}, {"details": {"remote_host": "external.invalid"}}):
+                metadata.update(details)
+                seen.clear()
+                assert not web.get("/api/models").json["models"]
+                assert submit(web, "test.pdf", provider="local", model="sample", use_ai="true").status_code == 400
+                with pytest.raises(core.ProviderError):
+                    client.process_with_vision("synthetic-image", "sample")
+                assert seen and all(call == ("/api/show", {"model": "sample"}) for call in seen)
+                metadata.clear()
+        finally:
+            server.shutdown()
+            worker.join()

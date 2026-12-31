@@ -273,6 +273,7 @@ def load_config():
         "local_base_url": LOCAL_URL,
         "local_model": "",
         "local_vision": False,
+        "local_acknowledged": False,
         
         # New provider structure
         "active_provider": "local",
@@ -423,8 +424,14 @@ PROVIDER_MODELS = {
 def provider_models(provider, config):
     if provider == "local":
         model = config["local_model"]
+        if not model or config.get("local_acknowledged") is not True:
+            return {}
+        try:
+            verify_local_model(config["local_base_url"], model)
+        except (ProviderError, ValueError, OSError):
+            return {}
         return {model: {"name": model, "input": 0, "output": 0,
-                        "vision": config["local_vision"]}} if model else {}
+                        "vision": config["local_vision"]}}
     return PROVIDER_MODELS.get(provider, {}) if cloud_allowed() else {}
 
 
@@ -459,6 +466,12 @@ class ProviderError(RuntimeError):
     """Safe for display. Never include request URLs, bodies, or credentials."""
 
 
+class ProviderHTTPError(ProviderError):
+    def __init__(self, provider, status):
+        self.status = status
+        super().__init__(f"{provider} rejected the request (HTTP {status})")
+
+
 def provider_json(provider, url, *, method="POST", attempts=3, deadline=None, **kwargs):
     """One transport policy for chat, vision, catalog and OCR operations."""
     deadline = deadline or time.monotonic() + 150
@@ -484,7 +497,7 @@ def provider_json(provider, url, *, method="POST", attempts=3, deadline=None, **
                         return payload
                     reason = f"HTTP {status}"
                     if ("files" in kwargs and status != 429) or status not in (408, 429, 500, 502, 503, 504):
-                        raise ProviderError(f"{provider} rejected the request ({reason})")
+                        raise ProviderHTTPError(provider, status)
                     retry = response.headers.get("Retry-After", "")
                     if retry.isdigit():
                         delay = max(delay, int(retry))
@@ -579,13 +592,57 @@ class OpenAIClient(OpenRouterClient):
     provider = "openai"
 
 
+def cloud_model(model):
+    return bool(re.search(r"[-:]cloud(?::|$)", model.strip(), re.I))
+
+
+def _remote_details(value):
+    if isinstance(value, list):
+        return any(_remote_details(item) for item in value)
+    if not isinstance(value, dict):
+        return False
+    for key, item in value.items():
+        if key.lower() in {"remote_host", "remote_model", "remote", "cloud", "is_cloud"} and item:
+            return True
+        if _remote_details(item):
+            return True
+    return False
+
+
+def verify_local_model(base_url, model):
+    """Probe Ollama on any loopback port, sending only the model ID."""
+    if not model.strip() or cloud_model(model):
+        raise ProviderError("Choose an installed local model. Cloud models are disabled.")
+    endpoint = urlsplit(local_url(base_url))
+    show = urlunsplit((endpoint.scheme, endpoint.netloc, "/api/show", "", ""))
+    try:
+        info = provider_json("local", show, json={"model": model}, attempts=1,
+                             deadline=time.monotonic() + 5)
+    except ProviderHTTPError as error:
+        # Other OpenAI-compatible runtimes have no Ollama API. Require a
+        # successful model lookup on Ollama's standard port in all cases.
+        if endpoint.port != 11434 and error.status in (404, 405):
+            return
+        raise
+    if _remote_details(info):
+        raise ProviderError("This model uses remote inference. Select a local model.")
+    if not any(info.get(key) for key in ("details", "model_info", "modelfile", "capabilities")):
+        raise ProviderError("Cannot verify the installed local model.")
+
+
 class LocalClient(OpenAIClient):
     provider = "local"
 
     def __init__(self, base_url=LOCAL_URL):
-        self.base_url = local_url(base_url) + "/chat/completions"
+        self.endpoint = local_url(base_url)
+        self.base_url = self.endpoint + "/chat/completions"
         self.api_key = None
         self.models = {}
+
+    def _complete(self, prompt, model, image=None):
+        # Recheck at inference time. A model alias can change after selection.
+        verify_local_model(self.endpoint, model)
+        return super()._complete(prompt, model, image)
 
 
 class AnthropicClient(OpenRouterClient):
@@ -2493,7 +2550,8 @@ class PDFToMarkdownApp:
         provider = self.config["active_provider"]
         ttk.Label(model_frame, text=f"{provider} model:").grid(row=0, column=0, sticky="w", padx=5)
         models = provider_models(provider, self.config)
-        self.model_var = tk.StringVar(value=self.config["default_model"])
+        selected = self.config["default_model"]
+        self.model_var = tk.StringVar(value=selected if selected in models else "")
         model_combo = ttk.Combobox(model_frame, textvariable=self.model_var, state="readonly",
                                    width=45, values=list(models))
         model_combo.grid(row=0, column=1, sticky="w", padx=5)

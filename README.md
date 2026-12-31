@@ -9,7 +9,9 @@
 
 AI starts off. Ordinary conversion and local OCR require no provider, key or network connection. Install Tesseract for scans. A partial result lists unreadable PDF pages for review. Keep the originals.
 
-For optional AI, run a trusted local inference server with remote forwarding disabled. In Settings enter its OpenAI-compatible base URL (for example `http://127.0.0.1:11434/v1`), the exact installed model ID and whether that model accepts images. Save, then enable AI on the Convert screen. The app accepts only loopback addresses, bypasses environment proxies and rejects redirects. It cannot control what an independently installed server does with its input.
+For optional AI, run a trusted local inference server with remote forwarding disabled. In Settings enter its OpenAI-compatible base URL (for example `http://127.0.0.1:11434/v1`), the exact installed model ID and whether that model accepts images. Confirm in Settings that the runtime processes everything on this computer, save, then enable AI on the Convert screen. Changing the URL clears that confirmation. The app accepts only loopback addresses, bypasses environment proxies and rejects redirects. It rejects cloud-tagged names and checks Ollama’s `/api/show` metadata before listing a configured model and again before sending text or images. Ollama on port 11434 must answer this check. Other ports can host compatible servers without that API.
+
+**A loopback address cannot prove local processing.** The app cannot detect a proxy, SSH tunnel or runtime that forwards requests while claiming to be local. Never connect one. If you cannot verify the runtime, leave AI off.
 
 AI enhancement supports PDF and EPUB. Force OCR is PDF-only. With AI off, it uses local Tesseract. With AI on, it sends page images to the selected vision model and falls back to Tesseract if vision fails. Check the destination before selecting a file.
 
