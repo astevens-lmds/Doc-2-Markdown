@@ -390,18 +390,20 @@ def restore_jobs():
                 state["filename"] = f"recovered-{directory.name[:8]}.md"
             if recorded and isinstance(state.get("pages"), dict):
                 _restore_page_job(directory, state)
-            elif recorded and state["status"] in ("done", "partial"):
-                # Committed. Records that list artifact digests must still match them.
-                if state.get("artifacts") is not None and not _artifacts_intact(directory, state):
-                    state.update(status="error", resumable=False, volumes=[],
-                                 error="The saved output is missing or changed. Convert the file again.")
+            elif recorded and state["status"] in ("done", "partial") and _artifacts_intact(directory, state):
+                pass   # committed, and every artifact matches the digest its record lists
+            elif recorded and state["status"] in ("done", "partial") and isinstance(state.get("artifacts"), dict):
+                state.update(status="error", resumable=False, volumes=[],
+                             error="The saved output is missing or changed. Convert the file again.")
             elif "output.md" in files:
-                # No committed record (missing, damaged, or the job never finished): the
-                # Markdown alone proves nothing. Offer it for review only, named .partial.
+                # No committed record with digests (missing, damaged, a legacy record without
+                # artifact digests, or the job never finished): the Markdown alone proves
+                # nothing. Offer it for review only, named .partial.
                 state.update(status="error", unverified=True, resumable=False, volumes=[], artifacts=None,
                              download_name=Path(state["filename"]).stem + ".partial.md", volumes_name=None,
-                             error="This job was not recorded as finished, so its output could not be "
-                                   "verified. Download it for review only, or convert the file again.")
+                             error="This job's record does not show that it finished with this output, so "
+                                   "its output could not be verified. Download it for review only, or "
+                                   "convert the file again.")
             else:
                 state.update(status="error", resumable="checkpoint.json" in files)
                 state.setdefault("error", "Conversion interrupted. Re-upload to retry.")
@@ -1191,15 +1193,20 @@ def download():
     directory = TEMP_DIR / job_id
     volumes = request.args.get("part") == "volumes"
     artifact = "volumes.zip" if volumes else "output.md"
+    # Served only as the exact bytes the terminal job record lists for this artifact.
+    # A record without that digest (legacy, damaged, or an archive it does not list)
+    # proves nothing: withheld here (unverified Markdown has the review-only route above).
+    artifacts = state.get("artifacts")
+    expected = artifacts.get(artifact) if isinstance(artifacts, dict) else None
+    if not isinstance(expected, str):
+        return jsonify(error="Unknown output"), 404
     stream = _open_artifact(directory, artifact)
     if stream is None:
         return jsonify(error="Unknown output"), 404
-    expected = (state.get("artifacts") or {}).get(artifact)
-    if expected is not None:
-        if _hash_stream(stream) != expected:
-            stream.close()
-            return jsonify(error="The saved output changed. Convert the file again."), 409
-        stream.seek(0)
+    if _hash_stream(stream) != expected:
+        stream.close()
+        return jsonify(error="The saved output changed. Convert the file again."), 409
+    stream.seek(0)
     stem = Path(state["filename"]).stem + (".partial" if state["status"] == "partial" else "")
     name = (state.get("volumes_name") or stem + ".volumes.zip") if volumes else (
         state.get("download_name") or stem + ".md")

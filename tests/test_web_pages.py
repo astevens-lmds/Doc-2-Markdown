@@ -1,5 +1,6 @@
 """Web app on the page-window engine: path input, volumes, cancel and resume."""
 import io
+import json
 import os
 import time
 import zipfile
@@ -305,3 +306,64 @@ def test_missing_or_damaged_job_record_never_becomes_done(web, tmp_path, monkeyp
     assert web.get("/api/download?review=1&job_id=" + "b" * 32).headers[
         "Content-Disposition"].endswith("notes.partial.md")
     assert web.get("/api/download?review=1&job_id=" + "0" * 32).status_code == 404   # unknown job
+
+
+# -- PR #12 review 3, blocker 4: ordinary downloads need the artifact's recorded digest ----
+
+def _restart(web):
+    app._JOBS.clear()
+    app.restore_jobs()
+
+
+def test_legacy_or_bare_done_records_never_serve_as_done(web, tmp_path):
+    """A text job whose record predates artifact digests, with its Markdown truncated, came
+    back Done and served as history.md. So did a bare {"status": "done"}."""
+    job = submit(web, "history.txt", ("Synthetic history line.\n" * 1000).encode()).json["job_id"]
+    assert finished(web, job)["status"] == "done"
+    folder = app.TEMP_DIR / job
+    record = json.loads((folder / "job.json").read_text())
+    assert "output.md" in record["artifacts"]            # this version records digests
+    del record["artifacts"]                              # ...a legacy record does not
+    (folder / "job.json").write_text(json.dumps(record))
+    with open(folder / "output.md", "r+b") as stream:
+        stream.truncate(58)
+    restarted = fresh_server_jobs()[job]
+    assert restarted["status"] == "error" and "could not be verified" in restarted["error"], restarted
+    _restart(web)
+    assert app._JOBS[job]["unverified"]
+    assert web.get("/api/download?job_id=" + job).status_code == 404
+    review = web.get(f"/api/download?review=1&job_id={job}")
+    assert review.status_code == 200 and review.headers["Content-Disposition"].endswith("history.partial.md")
+    assert len(review.data) == 58
+
+    bare = app.TEMP_DIR / ("c" * 32)
+    bare.mkdir()
+    (bare / "job.json").write_text('{"status": "done"}')
+    (bare / "output.md").write_text("a fragment")
+    _restart(web)
+    state = app._JOBS["c" * 32]
+    assert state["status"] == "error" and state["unverified"]
+    assert web.get("/api/download?job_id=" + "c" * 32).status_code == 404
+    assert web.get("/api/download?review=1&job_id=" + "c" * 32).headers[
+        "Content-Disposition"].endswith(".partial.md")
+
+
+def test_an_archive_the_record_does_not_list_is_withheld(web, tmp_path):
+    """Valid Markdown proof but no ZIP entry: a planted volumes.zip was served."""
+    allow(web, tmp_path)
+    pdf = record_pdf(tmp_path / "record.pdf", 4)
+    job = by_path(web, pdf).json["job_id"]          # no split: the record lists output.md only
+    assert settled(web, job)["status"] == "done"
+    stopped(job)
+    folder = app.TEMP_DIR / job
+    (folder / "volumes.zip").write_bytes(b"PK\x03\x04 planted fragment")
+    assert web.get(f"/api/download?part=volumes&job_id={job}").status_code == 404
+    assert web.get("/api/download?job_id=" + job).status_code == 200
+    _restart(web)                                   # after a restart, too
+    assert app._JOBS[job]["status"] == "done"
+    assert web.get(f"/api/download?part=volumes&job_id={job}").status_code == 404
+
+    # A live record that lost its digest for an artifact never serves it either.
+    with app._JOBS_LOCK:
+        app._JOBS[job]["artifacts"] = {}
+    assert web.get("/api/download?job_id=" + job).status_code == 404
