@@ -4,7 +4,7 @@ A comprehensive desktop application to convert PDF files to Markdown format.
 Features: AI enhancement, OCR, table detection, multiple export formats, drag & drop.
 """
 
-__version__ = "2.4.2"
+__version__ = "2.4.3"
 __version_date__ = "2026-12-31"
 
 import threading
@@ -273,6 +273,8 @@ def load_config():
         "local_base_url": LOCAL_URL,
         "local_model": "",
         "local_vision": False,
+        "local_acknowledged": False,
+        "retention_days": 7,
         
         # New provider structure
         "active_provider": "local",
@@ -423,8 +425,14 @@ PROVIDER_MODELS = {
 def provider_models(provider, config):
     if provider == "local":
         model = config["local_model"]
+        if not model or config.get("local_acknowledged") is not True:
+            return {}
+        try:
+            verify_local_model(config["local_base_url"], model)
+        except (ProviderError, ValueError, OSError):
+            return {}
         return {model: {"name": model, "input": 0, "output": 0,
-                        "vision": config["local_vision"]}} if model else {}
+                        "vision": config["local_vision"]}}
     return PROVIDER_MODELS.get(provider, {}) if cloud_allowed() else {}
 
 
@@ -459,6 +467,12 @@ class ProviderError(RuntimeError):
     """Safe for display. Never include request URLs, bodies, or credentials."""
 
 
+class ProviderHTTPError(ProviderError):
+    def __init__(self, provider, status):
+        self.status = status
+        super().__init__(f"{provider} rejected the request (HTTP {status})")
+
+
 def provider_json(provider, url, *, method="POST", attempts=3, deadline=None, **kwargs):
     """One transport policy for chat, vision, catalog and OCR operations."""
     deadline = deadline or time.monotonic() + 150
@@ -484,7 +498,7 @@ def provider_json(provider, url, *, method="POST", attempts=3, deadline=None, **
                         return payload
                     reason = f"HTTP {status}"
                     if ("files" in kwargs and status != 429) or status not in (408, 429, 500, 502, 503, 504):
-                        raise ProviderError(f"{provider} rejected the request ({reason})")
+                        raise ProviderHTTPError(provider, status)
                     retry = response.headers.get("Retry-After", "")
                     if retry.isdigit():
                         delay = max(delay, int(retry))
@@ -579,13 +593,67 @@ class OpenAIClient(OpenRouterClient):
     provider = "openai"
 
 
+def cloud_model(model):
+    return bool(re.search(r"[-:]cloud(?::|$)", model.strip(), re.I))
+
+
+def _remote_details(value):
+    if isinstance(value, str):
+        return value.strip().lower() in {"cloud", "remote"}
+    if isinstance(value, list):
+        return any(_remote_details(item) for item in value)
+    if not isinstance(value, dict):
+        return False
+    for key, item in value.items():
+        name = key.lower()
+        if name in {"remote_host", "remote_model", "remote", "cloud", "is_cloud"} and item:
+            return True
+        # A model built FROM a cloud model may only name its cloud parent.
+        if name in {"parent_model", "from", "model"} and isinstance(item, str) and cloud_model(item):
+            return True
+        if name == "modelfile" and isinstance(item, str) and any(
+                cloud_model(line.split(None, 1)[1]) for line in item.splitlines()
+                if line.strip().upper().startswith("FROM ") and len(line.split(None, 1)) == 2):
+            return True
+        if _remote_details(item):
+            return True
+    return False
+
+
+def verify_local_model(base_url, model):
+    """Probe Ollama on any loopback port, sending only the model ID."""
+    if not model.strip() or cloud_model(model):
+        raise ProviderError("Choose an installed local model. Cloud models are disabled.")
+    endpoint = urlsplit(local_url(base_url))
+    show = urlunsplit((endpoint.scheme, endpoint.netloc, "/api/show", "", ""))
+    try:
+        info = provider_json("local", show, json={"model": model}, attempts=1,
+                             deadline=time.monotonic() + 5)
+    except ProviderHTTPError as error:
+        # Other OpenAI-compatible runtimes have no Ollama API. Require a
+        # successful model lookup on Ollama's standard port in all cases.
+        if endpoint.port != 11434 and error.status in (404, 405):
+            return
+        raise
+    if _remote_details(info):
+        raise ProviderError("This model uses remote inference. Select a local model.")
+    if not any(info.get(key) for key in ("details", "model_info", "modelfile", "capabilities")):
+        raise ProviderError("Cannot verify the installed local model.")
+
+
 class LocalClient(OpenAIClient):
     provider = "local"
 
     def __init__(self, base_url=LOCAL_URL):
-        self.base_url = local_url(base_url) + "/chat/completions"
+        self.endpoint = local_url(base_url)
+        self.base_url = self.endpoint + "/chat/completions"
         self.api_key = None
         self.models = {}
+
+    def _complete(self, prompt, model, image=None):
+        # Recheck at inference time. A model alias can change after selection.
+        verify_local_model(self.endpoint, model)
+        return super()._complete(prompt, model, image)
 
 
 class AnthropicClient(OpenRouterClient):
@@ -675,8 +743,25 @@ class ClientFactory:
 
 
 
-def publish_output(source, target, content, output_format="markdown"):
-    """Validate and replace only a completed file on the destination filesystem."""
+def numbered_paths(target):
+    yield target
+    number = 2
+    while True:
+        yield target.with_name(f"{target.stem} ({number}){target.suffix}")
+        number += 1
+
+
+def new_images_directory(output_path):
+    for folder in numbered_paths(output_path.with_name(output_path.stem + "_images")):
+        try:
+            folder.mkdir(parents=True)
+            return folder
+        except FileExistsError:
+            continue
+
+
+def publish_output(source, target, content, output_format="markdown", *, overwrite=False, unique=False):
+    """Publish a complete file atomically, refusing collisions by default."""
     source, target = Path(source), Path(target)
     if source.resolve() == target.resolve() or (target.exists() and source.samefile(target)):
         raise ValueError("Input and output refer to the same file")
@@ -695,7 +780,45 @@ def publish_output(source, target, content, output_format="markdown"):
         if not staged.stat().st_size or (output_format != "docx" and
                                        not staged.read_text(encoding="utf-8").strip()):
             raise ValueError("Export produced an empty file")
-        os.replace(staged, target)
+        if overwrite:
+            os.replace(staged, target)
+            return target
+        # A preflight existence check alone races concurrent writers.
+        for candidate in numbered_paths(target):
+            try:
+                _create_exclusive(staged, candidate)
+                return candidate
+            except FileExistsError:
+                if not unique:
+                    raise
+
+
+def _create_exclusive(staged, candidate):
+    """Publish staged at candidate without ever replacing an existing file.
+
+    Prefer a hard link (atomic). Filesystems such as exFAT, FAT32 and some SMB
+    shares refuse links; there, copy into a file opened with O_EXCL instead.
+    """
+    try:
+        os.link(staged, candidate)
+        return
+    except FileExistsError:
+        raise
+    except OSError:
+        pass  # links unsupported here: fall back to an exclusive create
+    with open(candidate, "xb") as out:
+        try:
+            with open(staged, "rb") as src:
+                shutil.copyfileobj(src, out)
+            out.flush()
+            os.fsync(out.fileno())
+        except BaseException:
+            out.close()
+            try:
+                os.unlink(candidate)
+            except OSError:
+                pass
+            raise
 
 
 class DocumentConverter:
@@ -731,7 +854,7 @@ class DocumentConverter:
             'page_count': page_count
         }
 
-    def extract_tables_pdfplumber(self, pdf_path, progress_callback=None, check_cancel=None):
+    def extract_tables_pdfplumber(self, pdf_path, progress_callback=None, check_cancel=None, warnings=None):
         """Extract tables using pdfplumber with optimized parameters (2025 best practices).
 
         Uses tuned table detection settings for higher accuracy:
@@ -797,9 +920,9 @@ class DocumentConverter:
                                 valid_tables.append(table)
                         if valid_tables:
                             tables_by_page[page_num] = valid_tables
-        except Exception as e:
-            print(f"Table extraction warning: {e}")
-            pass
+        except Exception:
+            if warnings is not None:
+                warnings.append("PDF table extraction stopped early. Check the original tables.")
         return tables_by_page
 
     def extract_text_tika(self, pdf_path):
@@ -818,7 +941,7 @@ class DocumentConverter:
             raise ValueError("Local Tika returned no text")
         return re.sub(r'\n{3,}', '\n\n', parsed["content"]).strip()
 
-    def extract_tables_tabula(self, pdf_path, total_pages, progress_callback=None, check_cancel=None):
+    def extract_tables_tabula(self, pdf_path, total_pages, progress_callback=None, check_cancel=None, warnings=None):
         """Extract tables using Tabula-py."""
         if not HAS_TABULA:
             return {}
@@ -855,11 +978,11 @@ class DocumentConverter:
                         if page_tables:
                             tables_by_page[page_num - 1] = page_tables
                 except Exception:
-                    continue
-                    
-        except Exception as e:
-            print(f"Tabula extraction warning: {e}")
-            pass
+                    if warnings is not None:
+                        warnings.append(f"Page {page_num}: Tabula could not extract tables.")
+        except Exception:
+            if warnings is not None:
+                warnings.append("Tabula table extraction stopped early. Check the original tables.")
         return tables_by_page
 
     def table_to_markdown(self, table):
@@ -941,8 +1064,7 @@ class DocumentConverter:
             images_dir = None
 
             if extract_images and output_path:
-                images_dir = Path(output_path).parent / f"{Path(output_path).stem}_images"
-                images_dir.mkdir(exist_ok=True)
+                images_dir = new_images_directory(Path(output_path))
 
             if progress_callback:
                 progress_callback(0, 1, "Extracting with PyMuPDF4LLM...")
@@ -1095,10 +1217,24 @@ class DocumentConverter:
         # If very little text but has images, likely scanned
         return text_chars < 100 and image_count > 0
 
-    @staticmethod
-    def _needs_ocr(page):
+    def _page_kind(self, page):
         text = page.get_text().strip()
-        return not text or (len(text) < 50 and bool(page.get_images()))
+        if text:
+            return "scan" if len(text) < 50 and page.get_images() else "text"
+        if not page.get_bboxlog():
+            return "blank"
+        # Some scanners store a white raster on the reverse side. Only skip
+        # OCR for a uniformly white rendering. Faint marks still get OCR.
+        pix = page.get_pixmap(colorspace=self.fitz.csGRAY, alpha=False)
+        if pix.is_unicolor and pix.pixel(0, 0) == (255,):
+            return "blank"
+        return "faint" if min(pix.samples) >= 245 else "scan"
+
+    def _try_ocr(self, page):
+        try:
+            return self.ocr_page(page).strip(), None
+        except Exception as error:
+            return "", type(error).__name__
 
     def convert_pdf_to_markdown(self, pdf_path, output_path=None, extract_images=False,
                                  detect_headers=True, progress_callback=None,
@@ -1133,8 +1269,10 @@ class DocumentConverter:
                     "Please provide an unprotected version of the file."
                 )
             _page_count = len(_test_doc)
-            needs_ocr = any(self._needs_ocr(page) for page in _test_doc)
-            _test_doc.close()
+            try:
+                kinds = [self._page_kind(page) for page in _test_doc]
+            finally:
+                _test_doc.close()
             
             if _page_count == 0:
                 raise ValueError(f"PDF has no pages: {pdf_path}")
@@ -1172,8 +1310,18 @@ class DocumentConverter:
         # Skipped when the caller asked for OCR/vision/tika — those paths
         # need the per-page extraction loop further down.
         pymupdf4llm_result = None
-        if (use_pymupdf4llm and HAS_PYMUPDF4LLM
-                and not needs_ocr and not use_tika and not use_vision and not use_ocr):
+        automatic = use_pymupdf4llm and HAS_PYMUPDF4LLM and not (use_tika or use_vision or use_ocr)
+        preflight_ocr = {}
+        if automatic and "faint" in kinds and "scan" not in kinds:
+            # Confirm possible blank backs before choosing the document extractor.
+            # Keep any text or error so a nonblank page never needs a second OCR pass.
+            with self.fitz.open(str(pdf_path)) as probe:
+                for i, kind in enumerate(kinds):
+                    if kind == "faint":
+                        preflight_ocr[i] = self._try_ocr(probe[i])
+                        kinds[i] = "blank" if preflight_ocr[i] == ("", None) else "scan"
+        blank_pages = [n for n, kind in enumerate(kinds, 1) if kind == "blank"]
+        if automatic and "scan" not in kinds:
             if progress_callback:
                 progress_callback(0, 1, "Using PyMuPDF4LLM (optimized for LLM/RAG)...")
 
@@ -1188,8 +1336,8 @@ class DocumentConverter:
 
             chunks = (pymupdf4llm_result or {}).get("chunks") or []
             if len(chunks) != _page_count or not all(
-                    isinstance(chunk, dict) and (chunk.get("text") or "").strip()
-                    for chunk in chunks):
+                    isinstance(chunk, dict) and (kind == "blank" or (chunk.get("text") or "").strip())
+                    for chunk, kind in zip(chunks, kinds)):
                 pymupdf4llm_result = None
 
         # Fallback to traditional extraction method
@@ -1202,22 +1350,24 @@ class DocumentConverter:
             metadata = self.extract_metadata(pdf_path)
 
         # Extract tables
+        warnings = []
         tables_by_page = {}
         if use_tables and not pymupdf4llm_result:
             if use_tabula and HAS_TABULA:
                 if progress_callback:
                     progress_callback(0, total_pages, "Detecting tables with Tabula...")
-                tables_by_page = self.extract_tables_tabula(pdf_path, total_pages, progress_callback, check_cancel)
+                tables_by_page = self.extract_tables_tabula(
+                    pdf_path, total_pages, progress_callback, check_cancel, warnings)
             elif HAS_PDFPLUMBER:
                 if progress_callback:
                     progress_callback(0, total_pages, "Detecting tables...")
-                tables_by_page = self.extract_tables_pdfplumber(pdf_path, progress_callback, check_cancel)
+                tables_by_page = self.extract_tables_pdfplumber(
+                    pdf_path, progress_callback, check_cancel, warnings)
 
         # Create images directory if extracting images
         images_dir = None
         if extract_images and not pymupdf4llm_result:
-            images_dir = output_path.parent / f"{output_path.stem}_images"
-            images_dir.mkdir(exist_ok=True)
+            images_dir = new_images_directory(output_path)
 
         # Extract text from all pages
         all_text_parts = []
@@ -1225,13 +1375,14 @@ class DocumentConverter:
         total_output_tokens = 0
 
         failed_pages = []
-        warnings = []
         # Tika Logic
         tika_content = None
         if use_tika:
             if progress_callback:
                 progress_callback(0, total_pages, "Extracting text with Tika...")
             tika_content = self.extract_text_tika(pdf_path)
+            if use_vision:
+                warnings.append("Vision AI skipped because Tika supplied the document text.")
 
         for page_num, page in enumerate(doc):
             if pymupdf4llm_result:
@@ -1245,7 +1396,7 @@ class DocumentConverter:
 
             page_text = ""
             number = page_num + 1
-            if not tika_content:
+            if not tika_content and kinds[page_num] != "blank":
                 if use_vision:
                     try:
                         result = ai_client.process_with_vision(self.page_to_base64(page), model=vision_model)
@@ -1257,17 +1408,21 @@ class DocumentConverter:
                     except Exception as error:
                         reason = str(error) if isinstance(error, ProviderError) else type(error).__name__
                         warnings.append(f"Page {number}: vision failed ({reason}). Trying local OCR.")
-                needs_scan = self._needs_ocr(page)
+                needs_scan = kinds[page_num] in ("scan", "faint")
                 if not page_text and (use_vision or use_ocr or needs_scan):
                     if progress_callback:
                         progress_callback(number, total_pages, "Running local OCR...")
-                    try:
-                        page_text = validated_text(self.ocr_page(page))
-                    except Exception as error:
-                        warnings.append(f"Page {number}: local OCR failed ({type(error).__name__}).")
-                        if needs_scan:
+                    page_text, error = preflight_ocr.get(page_num) or self._try_ocr(page)
+                    if error:
+                        warnings.append(f"Page {number}: local OCR failed ({error}).")
+                    if not page_text and needs_scan:
+                        if not error and kinds[page_num] == "faint":
+                            blank_pages.append(number)
+                        elif error or (use_vision and not page.get_text().strip()):
                             failed_pages.append(number)
                             page_text = f"[Page {number} extraction failed. Review the original.]\n{page.get_text()}"
+                        elif not page.get_text().strip():
+                            warnings.append(f"Page {number}: no OCR text. Check visible content.")
                 if not page_text:
                     page_text = (self.detect_headers(page) if detect_headers and not use_ai
                                  else self.extract_text_from_page(page))
@@ -1295,10 +1450,10 @@ class DocumentConverter:
                         image_ext = base_image["ext"]
                         image_filename = f"page{page_num + 1}_img{img_idx + 1}.{image_ext}"
                         image_path = images_dir / image_filename
-                        with open(image_path, "wb") as img_file:
+                        with open(image_path, "xb") as img_file:
                             img_file.write(image_bytes)
                     except Exception:
-                        pass
+                        warnings.append(f"Page {number}: could not extract image {img_idx + 1}.")
 
         doc.close()
 
@@ -1308,7 +1463,12 @@ class DocumentConverter:
             markdown_content = tika_content or "\n\n---\n\n".join(all_text_parts)
 
         # Vision already produces Markdown. Preserve failed page markers verbatim.
-        if use_ai and not use_vision and not failed_pages:
+        if use_ai and failed_pages:
+            warnings.append(f"AI enhancement skipped for failed pages {failed_pages}."
+                            if use_vision else f"AI enhancement skipped because pages {failed_pages} failed.")
+        elif use_ai and len(blank_pages) == total_pages:
+            warnings.append("AI enhancement skipped because all pages are blank.")
+        elif use_ai and not use_vision:
             parts, total_input_tokens, total_output_tokens = self._run_ai_chunks(
                 self._split_text(markdown_content), ai_client, ai_model, custom_prompt,
                 check_cancel=check_cancel, progress_callback=progress_callback,
@@ -1352,6 +1512,7 @@ class DocumentConverter:
         cost_info = {
             'cost': cost,
             'failed_pages': failed_pages,
+            'blank_pages': sorted(blank_pages),
             'warnings': warnings,
             'input_tokens': total_input_tokens,
             'output_tokens': total_output_tokens
@@ -1385,7 +1546,24 @@ class DocumentConverter:
             if meta:
                 content.append("---\n" + "\n".join(meta) + "\n---\n")
 
-            for para in doc.paragraphs:
+            from docx.table import Table
+
+            def cell_text(cell):
+                # Keep nested rows inside the parent cell instead of losing them.
+                parts = []
+                for block in cell.iter_inner_content():
+                    if isinstance(block, Table):
+                        parts.extend(" / ".join(cell_text(c) for c in row.cells) for row in block.rows)
+                    else:
+                        parts.append(block.text.strip().replace("|", r"\|"))
+                return "<br>".join(part for part in parts if part)
+
+            for para in doc.iter_inner_content():
+                if isinstance(para, Table):
+                    rows = [[""] * row.grid_cols_before + [cell_text(c) for c in row.cells]
+                            + [""] * row.grid_cols_after for row in para.rows]
+                    content.append(self.table_to_markdown(rows))
+                    continue
                 text = para.text.strip()
                 if not text:
                     continue
@@ -1407,11 +1585,6 @@ class DocumentConverter:
                 else:
                     content.append(text)
 
-            # Handle tables (naive approach: append them at the end or inline? 
-            # DOCX structure is complex, this extracts tables separately or we need to iterate elements in order.
-            # python-docx doesn't easily give document order of all elements mixed.
-            # Simplified: just append text for now. Detailed reconstruction is complex.)
-            
             return "\n\n".join(content), {'input_tokens': 0, 'output_tokens': 0}
 
         except Exception as e:
@@ -1505,6 +1678,7 @@ class DocumentConverter:
             book = epub_module.read_epub(epub_path)
             content = []
             toc_content = []
+            warnings = []
             footnotes = {}
             image_refs = []
 
@@ -1579,7 +1753,7 @@ class DocumentConverter:
                     toc_content.append("\n---\n")
                     content.append('\n'.join(toc_content))
             except Exception:
-                pass  # TOC extraction failed, continue without it
+                warnings.append("EPUB table of contents could not be read.")
 
             # ================================================================
             # CONTENT EXTRACTION WITH ENHANCED PARSING
@@ -1589,24 +1763,29 @@ class DocumentConverter:
 
             # Get items in spine order for correct sequence
             spine_items = []
-            for item_id, linear in book.spine:
+            for position, (item_id, linear) in enumerate(book.spine, 1):
                 item = book.get_item_with_id(item_id)
                 if item:
-                    spine_items.append(item)
+                    spine_items.append((position, item))
+                else:
+                    warnings.append(f"EPUB item {position} is missing. Check the original.")
 
             # Fallback to all items if spine is empty
             if not spine_items:
-                spine_items = list(book.get_items_of_type(ebooklib.ITEM_DOCUMENT))
+                spine_items = enumerate(book.get_items_of_type(ebooklib.ITEM_DOCUMENT), 1)
 
-            for item in spine_items:
+            readable = 0
+            for position, item in spine_items:
                 if item.get_type() == ebooklib.ITEM_DOCUMENT:
                     items_found += 1
                     try:
                         # Get HTML content
+                        raw = item.get_content()
                         try:
-                            html_content = item.get_content().decode('utf-8')
+                            html_content = raw.decode('utf-8')
                         except UnicodeDecodeError:
-                            html_content = item.get_content().decode('utf-8', errors='ignore')
+                            html_content = raw.decode('utf-8', errors='replace')
+                            warnings.append(f"EPUB item {position}: invalid characters were replaced.")
 
                         # Use BeautifulSoup if available (more robust)
                         if HAS_BS4:
@@ -1619,10 +1798,11 @@ class DocumentConverter:
                             if re.match(r'^#\s+', text) or len(text) > 500:
                                 chapter_num += 1
                             content.append(text)
-
-                    except Exception as item_error:
-                        print(f"Warning: Failed to process EPUB item: {str(item_error)}")
-                        continue
+                            readable += 1
+                        else:
+                            warnings.append(f"EPUB item {position} contains no readable text.")
+                    except Exception:
+                        warnings.append(f"EPUB item {position} could not be read. Check the original.")
 
             # ================================================================
             # FOOTNOTES SECTION
@@ -1636,7 +1816,7 @@ class DocumentConverter:
             if items_found == 0:
                 raise Exception("No document items found in EPUB file")
 
-            if len(content) <= 2:  # Only metadata, no actual content
+            if not readable:
                 raise Exception("No readable content extracted from EPUB file")
 
             raw_content = "\n\n".join(content)
@@ -1660,6 +1840,7 @@ class DocumentConverter:
                 'input_tokens': total_input_tokens,
                 'output_tokens': total_output_tokens,
                 'chapters': chapter_num,
+                'warnings': warnings,
                 'word_count': word_count,
                 'has_toc': bool(toc_content),
                 'footnotes_count': len(footnotes),
@@ -1948,7 +2129,8 @@ class DocumentConverter:
             if tempdir:
                 shutil.rmtree(tempdir, ignore_errors=True)
 
-    def convert_file(self, input_path, output_path=None, wrap_xml=False, output_format="markdown", **kwargs):
+    def convert_file(self, input_path, output_path=None, wrap_xml=False, output_format="markdown",
+                     *, unique_output=False, **kwargs):
         """Dispatch conversion based on file extension."""
         path = Path(input_path)
         ext = path.suffix.lower()
@@ -1986,9 +2168,9 @@ class DocumentConverter:
         if not cost_info.get("output_tokens"):
             cost_info["output_tokens"] = self.count_tokens(content)
             cost_info["estimated_tokens"] = True
-        if cost_info.get("failed_pages") and final_path.exists():
+        if not unique_output and cost_info.get("failed_pages") and final_path.exists():
             raise ValueError("Incomplete conversion. Existing output preserved.")
-        publish_output(path, final_path, content, output_format)
+        final_path = publish_output(path, final_path, content, output_format, unique=unique_output)
         return content, final_path, cost_info
 
     def _run_ai_chunks(self, chunks, ai_client, ai_model, custom_prompt=None,
@@ -2232,9 +2414,7 @@ class MasterIndexGenerator:
         index_content.insert(2, f"**Total Project Tokens:** {total_tokens}\n---\n")
 
         output_file = folder / "master_index.md"
-        publish_output(folder, output_file, "\n".join(index_content))
-            
-        return output_file
+        return publish_output(folder, output_file, "\n".join(index_content), unique=True)
 
 
 class PDFToMarkdownApp:
@@ -2268,6 +2448,7 @@ class PDFToMarkdownApp:
         self.is_paused = False
         self.cancel_requested = False
         self.last_output_folder = None
+        self.latest_outputs = {}
         self.conversion_queue = queue.Queue()
         self.preview_content = ""
 
@@ -2443,7 +2624,8 @@ class PDFToMarkdownApp:
         provider = self.config["active_provider"]
         ttk.Label(model_frame, text=f"{provider} model:").grid(row=0, column=0, sticky="w", padx=5)
         models = provider_models(provider, self.config)
-        self.model_var = tk.StringVar(value=self.config["default_model"])
+        selected = self.config["default_model"]
+        self.model_var = tk.StringVar(value=selected if selected in models else "")
         model_combo = ttk.Combobox(model_frame, textvariable=self.model_var, state="readonly",
                                    width=45, values=list(models))
         model_combo.grid(row=0, column=1, sticky="w", padx=5)
@@ -3116,7 +3298,7 @@ class PDFToMarkdownApp:
         pdf_path = values[0]
 
         # Check if output already exists
-        output_path = Path(self.get_output_path(pdf_path))
+        output_path = self.latest_outputs.get(pdf_path) or Path(self.get_output_path(pdf_path))
         if output_path.exists():
             with open(output_path, 'r', encoding='utf-8') as f:
                 content = f.read()
@@ -3134,7 +3316,7 @@ class PDFToMarkdownApp:
             
         values = self.file_tree.item(selected[0])['values']
         pdf_path = values[0]
-        output_path = Path(self.get_output_path(pdf_path))
+        output_path = self.latest_outputs.get(pdf_path) or Path(self.get_output_path(pdf_path))
         
         if output_path.exists():
             try:
@@ -3229,7 +3411,7 @@ class PDFToMarkdownApp:
 
             final_content = "\n\n---\n\n".join(merged_content)
 
-            publish_output(pdf_path, output_file, final_content)
+            output_file = publish_output(pdf_path, output_file, final_content, unique=True)
 
             self.log(f"Merged {len(items)} files to: {output_file}")
             self.last_output_folder = str(Path(output_file).parent)
@@ -3750,7 +3932,7 @@ class PDFToMarkdownApp:
 
         # Check budget
         if use_ai and not self.check_budget():
-            self.safe_update(lambda: self.log(f"Budget limit reached for {filename}. Switching to local."))
+            self.safe_update(lambda: self.log(f"Budget limit reached for {filename}. AI enhancement skipped."))
             use_ai = False
             ai_client = None
 
@@ -3770,7 +3952,7 @@ class PDFToMarkdownApp:
 
              md_content, out_path, cost_info = self.converter.convert_file(
                     input_path,
-                    output_path=output_path, output_format=self.output_format.get(),
+                    output_path=output_path, output_format=self.output_format.get(), unique_output=True,
                     extract_images=self.extract_images.get(),
                     detect_headers=True,
                     progress_callback=progress_cb,
@@ -3788,6 +3970,7 @@ class PDFToMarkdownApp:
                     use_tika=self.config.get("use_tika", False),
                     use_tabula=self.config.get("use_tabula", False)
                 )
+             self.latest_outputs[input_path] = out_path
              for warning in cost_info.get("warnings", []):
                  self.safe_update(lambda warning=warning: self.log(warning))
              if cost_info.get("failed_pages"):
@@ -3807,7 +3990,7 @@ class PDFToMarkdownApp:
                  self.safe_update(lambda: self.track_usage(cost, cost_info.get('input_tokens',0) + cost_info.get('output_tokens',0)))
              
              self.safe_update(lambda: self.update_item_status(item, "Done", f"${cost:.4f}", f"{cost_info.get('input_tokens',0)+cost_info.get('output_tokens',0)}"))
-             self.safe_update(lambda: self.log(f"Converted: {filename}"))
+             self.safe_update(lambda: self.log(f"Converted: {filename} → {out_path.name}"))
              return True, cost
 
         except Exception as e:

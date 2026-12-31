@@ -61,7 +61,7 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
 
     Args:
         input_path: Path to the input file.
-        output_dir: Directory for output files. Defaults to same directory as input.
+        output_dir: Directory for output files. Defaults to the markdown subfolder.
         output_format: One of 'markdown', 'html', 'txt'.
         use_ai: Whether to use AI enhancement.
 
@@ -75,6 +75,7 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
         'output': None,
         'status': 'error',
         'error': None,
+        'warnings': [],
         'elapsed': 0,
     }
 
@@ -82,19 +83,18 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
         converter = DocumentConverter()
 
         # Determine output path
-        out_dir = Path(output_dir) if output_dir else input_path.parent
+        out_dir = Path(output_dir) if output_dir else input_path.parent / "markdown"
         out_dir.mkdir(parents=True, exist_ok=True)
 
         out_path = out_dir / (input_path.stem + OUTPUT_SUFFIX[output_format])
         _, _, metrics = converter.convert_file(
             input_path, out_path, output_format=output_format, use_ai=use_ai)
+        result["warnings"] = metrics.get("warnings", [])
         if metrics.get("failed_pages"):
             result.update(status="partial", output=str(out_path),
                           error=f"Check pages {metrics['failed_pages']}")
-            return result
-
-        result['output'] = str(out_path)
-        result['status'] = 'success'
+        else:
+            result.update(status="success", output=str(out_path))
 
     except Exception as e:
         result['error'] = str(e)
@@ -118,7 +118,7 @@ Examples:
     )
 
     parser.add_argument('input_dir', help='Directory containing documents to convert')
-    parser.add_argument('--output', '-o', help='Output directory (default: same as input)')
+    parser.add_argument('--output', '-o', help='Output directory (default: <input_dir>/markdown)')
     parser.add_argument('--format', '-f', choices=['markdown', 'html', 'txt'],
                         default='markdown', help='Output format (default: markdown)')
     parser.add_argument('--recursive', '-r', action='store_true',
@@ -138,22 +138,23 @@ Examples:
     extensions = args.extensions if args.extensions else None
     files = find_convertible_files(args.input_dir, extensions=extensions, recursive=args.recursive)
 
+    output_root = Path(args.output) if args.output else Path(args.input_dir) / "markdown"
+    root = Path(args.input_dir).resolve()
+    resolved_output = output_root.resolve()
+    if resolved_output == root:
+        parser.error("Choose an output directory separate from the input")
+    if resolved_output.is_relative_to(root):
+        files = [f for f in files if not f.resolve().is_relative_to(resolved_output)]
+
     if not files:
         print(f"No convertible files found in: {args.input_dir}")
         return 0
 
     print(f"Found {len(files)} file(s) to convert")
 
-    if args.dry_run:
-        for f in files:
-            print(f"  {f}")
-        return 0
-
     def destination(source):
-        if not args.output:
-            return source.parent
-        folder = Path(args.output) / source.relative_to(args.input_dir).parent
-        if not folder.resolve().is_relative_to(Path(args.output).resolve()):
+        folder = output_root / source.relative_to(args.input_dir).parent
+        if not folder.resolve().is_relative_to(resolved_output):
             parser.error("Output directory escapes the requested destination")
         return folder
 
@@ -161,6 +162,7 @@ Examples:
     # collisions on the default macOS filesystem and links to other inputs.
     inputs = {(f.stat().st_dev, f.stat().st_ino) for f in files}
     targets = set()
+    planned = []
     for source in files:
         target = destination(source) / (source.stem + OUTPUT_SUFFIX[args.format])
         key = str(target.resolve()).casefold()
@@ -168,6 +170,17 @@ Examples:
             print(f"Conflicting output: {target}", file=sys.stderr)
             return 1
         targets.add(key)
+        if target.exists() or target.is_symlink():
+            print(f"Skipping existing output: {target}")
+        elif args.dry_run:
+            print(f"  {source} → {target}")
+        else:
+            planned.append(source)
+
+    if args.dry_run:
+        return 0
+    skipped = len(files) - len(planned)
+    files = planned
 
     # Convert
     results = []
@@ -191,12 +204,16 @@ Examples:
             print(f"  {status} {f.name} ({r['elapsed']}s)"
                   + (f" - {r['error']}" if r['error'] else ""))
 
+    for result in results:
+        for warning in result["warnings"]:
+            print(f"Warning: {Path(result['input']).name}: {warning}", file=sys.stderr)
+
     # Summary
     success = sum(1 for r in results if r['status'] == 'success')
     failed = len(results) - success
     total_time = sum(r['elapsed'] for r in results)
 
-    print(f"\nDone: {success} succeeded, {failed} failed, {total_time:.1f}s total")
+    print(f"\nDone: {success} succeeded, {failed} failed, {skipped} skipped, {total_time:.1f}s total")
     return 0 if failed == 0 else 1
 
 

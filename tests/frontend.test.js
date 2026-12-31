@@ -29,6 +29,7 @@ test('AI submit waits for the current model list and resets on settings save', a
     const response = data => ({ok: true, json: async () => data});
     function fetch(url, options) {
         assert.equal(options.headers['X-Session-Token'], 'session');
+        if (url === '/api/jobs') return response([]);
         if (url === '/api/status') return response({status: 'online'});
         if (url === '/api/config') return response({active_provider: 'local', local_model: 'new',
             local_base_url: 'http://127.0.0.1:11434/v1', api_keys: {}});
@@ -57,6 +58,9 @@ test('AI submit waits for the current model list and resets on settings save', a
     assert.equal(file.disabled, false);
     get('setting-provider').value = 'local';
     get('local-model').value = 'new';
+    get('local-acknowledged').checked = true;
+    get('local-url').listeners.input();
+    assert.equal(get('local-acknowledged').checked, false);
     await get('btn-save-settings').listeners.click();
     assert.equal(model.value, '');
     assert.equal(file.disabled, true);
@@ -68,4 +72,56 @@ test('AI submit waits for the current model list and resets on settings save', a
     requests[3]({...catalog('google', 'other'), active_provider: 'local'});
     await unavailable;
     assert.equal(file.disabled, true);
+});
+
+test('history loads without content and supports preview, delete and delete all', async () => {
+    class Element {
+        constructor() {
+            this.classList = {add() {}, remove() {}, toggle() {}};
+            this.listeners = {};
+            this.children = [];
+            this.style = {};
+            this.selectors = {};
+        }
+        addEventListener(name, fn) { this.listeners[name] = fn; }
+        querySelector(selector) {
+            if (selector === '.job-card-preview') return this.children.find(c => c.className === 'job-card-preview');
+            return this.selectors[selector] ||= new Element();
+        }
+        remove() { this.removed = true; }
+        prepend(child) { this.children.unshift(child); }
+        appendChild(child) { this.children.push(child); }
+        setAttribute() {}
+        replaceChildren() {}
+    }
+    const root = new Element();
+    const get = id => root.querySelector(id);
+    const document = {
+        getElementById: get, querySelectorAll: () => [], querySelector: get,
+        createElement: () => new Element(), addEventListener: (_, callback) => callback(),
+    };
+    const requests = [];
+    const jobs = ['first', 'second'].map(id => ({job_id: id, status: 'done', filename: id + '.md'}));
+    const fetch = async (url, options) => {
+        requests.push([url, options.method]);
+        return {ok: true, text: async () => 'synthetic preview',
+            json: async () => options.method === 'DELETE' ? {deleted: ['first']} :
+                url === '/api/jobs' ? jobs : {status: 'online'}};
+    };
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../frontend/app.js'), 'utf8'),
+        {document, fetch, confirm: () => true, setTimeout() {}});
+    await new Promise(setImmediate);
+    const [card, older] = get('jobs-container').children;
+    const actions = card.querySelector('.job-card-actions').children;
+    assert.deepEqual(actions.map(btn => btn.textContent), ['Download', 'Preview', 'Delete']);
+    assert.equal(requests.some(([url]) => url.startsWith('/api/download')), false);
+    await actions[1].listeners.click();
+    assert.equal(card.querySelector('.job-card-preview').textContent, 'synthetic preview');
+    assert.equal(requests.at(-1)[0], '/api/download?job_id=second');
+    await actions[2].listeners.click();
+    assert.deepEqual(requests.at(-1), ['/api/jobs/second', 'DELETE']);
+    assert.equal(card.removed, true);
+    await get('delete-all-jobs').listeners.click();
+    assert.deepEqual(requests.at(-1), ['/api/jobs', 'DELETE']);
+    assert.equal(older.removed, true);
 });

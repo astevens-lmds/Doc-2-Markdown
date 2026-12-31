@@ -234,11 +234,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function startOne(file) {
         const card = createJobCard(file);
-        const fill = card.querySelector('.progress-bar-fill');
-        const statusEl = card.querySelector('.job-card-status');
-        const messageEl = card.querySelector('.job-card-message');
-        const actionsEl = card.querySelector('.job-card-actions');
-
         const formData = new FormData();
         formData.append('file', file);
         formData.append('use_ai', useAiToggle.checked);
@@ -262,16 +257,61 @@ document.addEventListener('DOMContentLoaded', () => {
                     renderError(card, data.error || 'Failed to start conversion');
                     return;
                 }
-                pollJob(data.job_id, card, fill, statusEl, messageEl, actionsEl);
+                pollJob(data.job_id, card);
             })
             .catch(err => renderError(card, err.message));
     }
 
-    async function pollJob(jobId, card, fill, statusEl, messageEl, actionsEl) {
+    const cards = new Map();
+    function removeCard(id) {
+        cards.get(id)?.remove();
+        cards.delete(id);
+    }
+
+    function addDeleteButton(actions, id) {
+        const button = document.createElement('button');
+        button.className = 'btn';
+        button.textContent = 'Delete';
+        button.addEventListener('click', async () => {
+            if (!confirm('Permanently delete this job and its saved files?')) return;
+            try {
+                await api('/api/jobs/' + encodeURIComponent(id), {method: 'DELETE'});
+                removeCard(id);
+            } catch (error) { showToast(error.message); }
+        });
+        actions.appendChild(button);
+    }
+
+    document.getElementById('delete-all-jobs').addEventListener('click', async () => {
+        if (!confirm('Permanently delete all finished jobs, including results and interrupted checkpoints?')) return;
         try {
-            const state = await (await api('/api/convert/status/' + encodeURIComponent(jobId))).json();
+            const result = await (await api('/api/jobs', {method: 'DELETE'})).json();
+            result.deleted.forEach(removeCard);
+        } catch (error) { showToast(error.message); }
+    });
+
+    api('/api/jobs').then(response => response.json()).then(jobs => {
+        for (const job of jobs) {
+            if (cards.has(job.job_id)) continue;
+            const card = createJobCard({name: job.input_name || job.filename});
+            pollJob(job.job_id, card, job);
+        }
+    }).catch(error => showToast(error.message));
+
+    async function pollJob(jobId, card, savedState) {
+        cards.set(jobId, card);
+        const fill = card.querySelector('.progress-bar-fill');
+        const statusEl = card.querySelector('.job-card-status');
+        const messageEl = card.querySelector('.job-card-message');
+        const actionsEl = card.querySelector('.job-card-actions');
+        try {
+            const state = savedState || await (await api('/api/convert/status/' + encodeURIComponent(jobId))).json();
             const effective = state.model ? state.provider + ' / ' + state.model : 'Local';
-            if (state.status === 'error') return renderError(card, effective + ' · ' + state.error);
+            if (state.status === 'error') {
+                addDeleteButton(actionsEl, jobId);
+                return renderError(card, effective + ' · ' + state.error +
+                    (state.resumable ? ' Re-upload the same file to resume.' : ''));
+            }
             fill.style.width = (state.percent || 0) + '%';
             statusEl.textContent = (state.percent || 0) + '%';
             messageEl.textContent = state.message;
@@ -284,9 +324,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 const tokens = (info.estimated_tokens ? 'Approx. ' : '') + (info.output_tokens || 0).toLocaleString();
                 messageEl.textContent = [effective, tokens + ' output tokens',
                     info.cost ? '$' + info.cost.toFixed(4) : '', ...(state.warnings || [])].filter(Boolean).join(' · ');
-                return renderDownload(actionsEl, card, state);
+                renderDownload(actionsEl, card, state);
+                return addDeleteButton(actionsEl, jobId);
             }
-            setTimeout(() => pollJob(jobId, card, fill, statusEl, messageEl, actionsEl), 700);
+            setTimeout(() => pollJob(jobId, card), 700);
         } catch (error) { renderError(card, error.message); }
     }
 
@@ -312,7 +353,7 @@ document.addEventListener('DOMContentLoaded', () => {
         toggle.style.background = 'rgba(255,255,255,0.08)';
         toggle.style.color = 'var(--text-main)';
         toggle.textContent = 'Preview';
-        toggle.addEventListener('click', () => {
+        toggle.addEventListener('click', async () => {
             let pre = card.querySelector('.job-card-preview');
             if (pre) {
                 pre.remove();
@@ -320,7 +361,15 @@ document.addEventListener('DOMContentLoaded', () => {
             } else {
                 pre = document.createElement('div');
                 pre.className = 'job-card-preview';
-                pre.textContent = state.markdown || '(no content)';
+                toggle.disabled = true;
+                try {
+                    const result = await api('/api/download?job_id=' + encodeURIComponent(state.job_id));
+                    pre.textContent = await result.text();
+                } catch (error) {
+                    return showToast(error.message);
+                } finally {
+                    toggle.disabled = false;
+                }
                 card.appendChild(pre);
                 toggle.textContent = 'Hide preview';
             }
@@ -346,6 +395,9 @@ document.addEventListener('DOMContentLoaded', () => {
     const modelSelect = document.getElementById('setting-model');
     const localUrl = document.getElementById('local-url');
     const localModel = document.getElementById('local-model');
+    const retentionDays = document.getElementById('retention-days');
+    const localAcknowledged = document.getElementById('local-acknowledged');
+    localUrl.addEventListener('input', () => { localAcknowledged.checked = false; });
     const localVision = document.getElementById('local-vision');
     const saveButton = document.getElementById('btn-save-settings');
     const keyInputs = [...document.querySelectorAll('[id^="setting-key-"]')];
@@ -391,6 +443,8 @@ document.addEventListener('DOMContentLoaded', () => {
             localUrl.value = data.local_base_url;
             localModel.value = data.local_model;
             localVision.checked = data.local_vision;
+            localAcknowledged.checked = data.local_acknowledged;
+            retentionDays.value = data.retention_days;
             for (const input of keyInputs) {
                 input.value = '';
                 input.placeholder = data.api_keys[input.id.slice(12)] ? 'Saved · leave blank to keep' : 'No key saved';
@@ -412,6 +466,8 @@ document.addEventListener('DOMContentLoaded', () => {
             local_base_url: localUrl.value.trim(),
             local_model: localModel.value.trim(),
             local_vision: localVision.checked,
+            local_acknowledged: localAcknowledged.checked,
+            retention_days: Number(retentionDays.value),
         };
         saving = true;
         saveButton.disabled = providerSelect.disabled = true;

@@ -3,13 +3,15 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**Version 2.4.2 · Internal firm use only.** Convert PDF, DOCX, TXT, MSG, EML, EPUB and MOBI documents to Markdown on this computer.
+**Version 2.4.3 · Internal firm use only.** Convert PDF, DOCX, TXT, MSG, EML, EPUB and MOBI documents to Markdown on this computer.
 
 ## Local processing
 
 AI starts off. Ordinary conversion and local OCR require no provider, key or network connection. Install Tesseract for scans. A partial result lists unreadable PDF pages for review. Keep the originals.
 
-For optional AI, run a trusted local inference server with remote forwarding disabled. In Settings enter its OpenAI-compatible base URL (for example `http://127.0.0.1:11434/v1`), the exact installed model ID and whether that model accepts images. Save, then enable AI on the Convert screen. The app accepts only loopback addresses, bypasses environment proxies and rejects redirects. It cannot control what an independently installed server does with its input.
+For optional AI, run a trusted local inference server with remote forwarding disabled. In Settings enter its OpenAI-compatible base URL (for example `http://127.0.0.1:11434/v1`), the exact installed model ID and whether that model accepts images. Confirm in Settings that the runtime processes everything on this computer, save, then enable AI on the Convert screen. Changing the URL clears that confirmation. The app accepts only loopback addresses, bypasses environment proxies and rejects redirects. It rejects cloud-tagged names and checks Ollama’s `/api/show` metadata before listing a configured model and again before sending text or images. Ollama on port 11434 must answer this check. Other ports can host compatible servers without that API.
+
+**A loopback address cannot prove local processing.** The app cannot detect a proxy, SSH tunnel or runtime that forwards requests while claiming to be local. Never connect one. If you cannot verify the runtime, leave AI off.
 
 AI enhancement supports PDF and EPUB. Force OCR is PDF-only. With AI off, it uses local Tesseract. With AI on, it sends page images to the selected vision model and falls back to Tesseract if vision fails. Check the destination before selecting a file.
 
@@ -38,7 +40,7 @@ Direct launches store settings, logs and jobs in the source directory unless `DO
 python pdf_to_markdown.py
 ```
 
-This launches the desktop GUI where you can drag & drop files or browse to select them.
+Drag files into the desktop app or browse to select them. Configure the local endpoint, model and acknowledgement in web Settings before launching the desktop app. Desktop reruns create numbered files such as `report (2).md` unless **Skip Existing** is selected.
 
 ### Batch Processing (CLI)
 
@@ -46,14 +48,14 @@ This launches the desktop GUI where you can drag & drop files or browse to selec
 python batch_convert.py ./pdfs --recursive --output ./markdown --workers 4
 ```
 
-Convert an entire directory of documents in parallel.
+Without `--output`, results go under `<input_dir>/markdown/`. Recursive conversion preserves relative folders and ignores the output tree. Existing destinations are skipped with a message. Conflicting planned names and aliases to input files stop the batch before conversion. Use `--dry-run` to inspect the plan. Safe publication requires a destination filesystem that supports hard links.
 
 ### Supported Input Formats
 
 | Format | Extension | Notes |
 |--------|-----------|-------|
 | PDF | `.pdf` | Native text + OCR for scanned |
-| Word | `.docx` | Extracts paragraphs and headings |
+| Word | `.docx` | Preserves paragraphs, headings and tables |
 | Plain Text | `.txt` | Direct conversion |
 | Email | `.msg`, `.eml` | Extracts headers and message body |
 | eBook | `.epub`, `.mobi` | Chapter-aware conversion |
@@ -184,9 +186,11 @@ DOC2MD_PORT=8080 ./start_mac.sh
 
 ### Resuming an Interrupted Conversion
 
-The web app gives each upload a new job ID and an isolated folder under `jobs/`. Re-uploading the same document can reuse completed text-enhancement chunks if the input, model, endpoint, prompt and converter version match. Vision and whole-PDF processing do not resume. Outputs and interrupted checkpoints can contain document content and remain on disk until removed.
+The web app gives each upload a new job ID and an isolated folder under `jobs/`. Re-uploading the same document can reuse completed text-enhancement chunks if the input, model, endpoint, prompt and converter version match. Vision and whole-PDF processing do not resume. Outputs and interrupted checkpoints contain document content. The web app restores job history at startup and removes jobs older than seven days by default. Change the retention period in Settings (1–365 days). Download results you want to keep. Delete a job or choose **Delete all finished jobs** to remove saved results and checkpoints immediately. Active jobs and downloaded copies are unaffected. Older outputs without saved metadata appear with a recovered filename.
 
-The served page supplies a per-launch token through a meta element. API clients must send it in the `X-Session-Token` header for protected routes. `POST /api/convert` returns a queued job ID. Poll `GET /api/convert/status/<job_id>` and download complete or partial results with `GET /api/download?job_id=<job_id>`. `GET /api/jobs` lists checkpoints. `DELETE /api/jobs/<job_id>` removes an inactive job and its files.
+Use a private, single-user computer. Anyone with access to the loopback server can load the page and obtain the session token, including another local OS user.
+
+The served page supplies a per-launch token through a meta element. API clients must send it in the `X-Session-Token` header for protected routes. `POST /api/convert` returns a queued job ID. Poll `GET /api/convert/status/<job_id>` and download complete or partial results with `GET /api/download?job_id=<job_id>`. `GET /api/jobs` lists current and retained jobs without their document text. `DELETE /api/jobs/<job_id>` removes an inactive job and its files. `DELETE /api/jobs` removes all inactive jobs.
 
 ### Docker Usage
 
