@@ -10,7 +10,7 @@ from pathlib import Path
 from . import AiOptions, ConvertOptions, SUPPORTED_EXTENSIONS, batch, convert, inspect
 from ._paths import is_within, same_folder
 from .errors import CloudDisabled, CorruptDocument, EncryptedDocument, InvalidOptions, UnsupportedFormat
-from .export import ExportRecord, file_identity, publish_output, publish_volumes
+from .export import ExportRecord, file_identity, publish_output, publish_volumes, verify_volume_set
 from .results import ranges
 from .screen import screen
 from .security import LimitExceeded, PathDenied, opaque, untrusted
@@ -94,7 +94,11 @@ def examine(policy, egress, tool, args):
         if tool == "read_markdown":
             if path.suffix.lower() not in (".md", ".markdown"):
                 raise UnsupportedFormat()
-            return window(copy.read_text("utf-8"), source_id, args)
+            data = window(copy.read_text("utf-8"), source_id, args)
+            volume_set = _volume_set(policy, path)
+            if volume_set is not None:
+                data["volume_set"] = volume_set
+            return data
         if tool == "inspect_document":
             if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
                 raise UnsupportedFormat()
@@ -125,6 +129,22 @@ def examine(policy, egress, tool, args):
                 raise LimitExceeded()
             return dict(width=image.width, height=image.height, source_id=source_id,
                         trust="untrusted", png=base64.b64encode(data).decode("ascii"))
+
+
+def _volume_set(policy, path):
+    """Digest check of the split export ``path`` belongs to (None if it is not a volume or index)."""
+    from .export import _index_for
+    index = _index_for(path)
+    if index is None:
+        return None
+    try:
+        policy.check(index)
+    except PathDenied:
+        return dict(state="unverified", count=0, problems=["index not readable here"])
+    found = verify_volume_set(path)
+    if found["state"] == "none":
+        return None
+    return dict(state=found["state"], count=found["count"], problems=found["problems"][:20])
 
 
 def _target(policy, value, overwrite):
