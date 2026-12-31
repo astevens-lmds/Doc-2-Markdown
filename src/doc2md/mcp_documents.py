@@ -320,7 +320,7 @@ def _publish(policy, spec, item, result):
 
 def convert_one(policy, egress, spec, item, token, progress, checkpoint):
     from .engine import Execution
-    from .engine.slots import SlotPool
+    from .engine.slots import shared_slots
     source = Path(item["source"])
     ai = None
     if spec["mode"] == "local_ai":
@@ -342,7 +342,7 @@ def convert_one(policy, egress, spec, item, token, progress, checkpoint):
     limits = policy.limits
     execution = Execution(page_store=checkpoint.store.page_store(job_id, idx), quiet_workers=True,
                           workers=limits.max_page_workers,
-                          slots=SlotPool(checkpoint.store.folder / "slots", limits.max_page_workers))
+                          slots=shared_slots(limits.max_page_workers))
     with policy.snapshot(source) as copy:
         if copy.suffix.lower() == ".pdf":
             with pdf(copy, policy.limits) as doc:

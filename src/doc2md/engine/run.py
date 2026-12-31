@@ -178,6 +178,7 @@ class _Runner:
         self.workers = execution.worker_count(tasks)
         self.pool = None
         self.scratch = None
+        self.held = []   # slots this runner's pool holds
 
     def cancelled(self):
         return self.cancel is not None and self.cancel.cancelled
@@ -193,12 +194,17 @@ class _Runner:
         context = multiprocessing.get_context("spawn")
         self.cancel_event, self.queue = context.Event(), context.Queue()
         slots = self.execution.slots
+        if slots is not None and not self.held:
+            # Reserve the budget before spawning: never more workers than free slots.
+            self.held = slots.reserve(self.workers, self.cancelled)
+            if not self.held:
+                self._raise_if_cancelled()
+            self.workers = len(self.held)
         if self.store is not None and self.scratch is None:
             self.scratch = self.store.scratch()
         self.pool = ProcessPoolExecutor(
             max_workers=self.workers, mp_context=context, initializer=_init_worker,
-            initargs=(self.cancel_event, self.queue, self.execution.quiet_workers,
-                      slots.folder if slots else None, slots.count if slots else 0,
+            initargs=(self.cancel_event, self.queue, self.execution.quiet_workers, None, 0,
                       str(self.scratch[0]) if self.scratch else None))
 
     def run(self, kind, jobs, on_result, on_page):
@@ -247,7 +253,8 @@ class _Runner:
         limit = self.workers * 2  # bounded results in flight
         try:
             while pending or inflight:
-                while pending and len(inflight) < limit:
+                # Finished windows waiting for an earlier one count too: memory stays bounded.
+                while pending and len(inflight) + len(ready) < limit:
                     index, (engine, ctx, pages) = pending.popleft()
                     inflight[self.pool.submit(_task, kind, engine, ctx, pages)] = index
                 done, _ = wait(list(inflight), timeout=0.1, return_when=FIRST_COMPLETED)
@@ -301,6 +308,9 @@ class _Runner:
                 self.pool.shutdown(wait=True)
                 self.pool = None
         finally:
+            for slot in self.held:
+                SlotPool.release(slot)
+            self.held = []
             if self.scratch is not None:
                 scratch, self.scratch = self.scratch, None
                 self.store.remove_scratch(*scratch)

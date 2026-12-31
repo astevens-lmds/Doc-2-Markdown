@@ -83,8 +83,10 @@ def _execution(args):
     store = None
     if not args.no_checkpoint and Path(args.file).suffix.lower() == ".pdf":
         store = page_store()
+    from .engine.slots import shared_slots
+    # One machine-wide worker budget with MCP and the web app (--workers raises it for this run).
     return Execution(workers=args.workers, window_pages=args.window_pages, page_store=store,
-                     resume=args.resume)
+                     resume=args.resume, slots=shared_slots(args.workers))
 
 
 def _error(message, code=None):

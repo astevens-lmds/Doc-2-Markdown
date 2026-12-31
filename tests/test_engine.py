@@ -503,3 +503,58 @@ def test_page_worker_ocr_temporaries_never_reach_the_system_temp_folder(tmp_path
     seen.update(p.name for p in system.rglob("*"))
     assert not [name for name in seen if not (name.startswith("doc2md-") or name == "scans.pdf")], seen
     assert not list(pages.glob(".scratch-*"))   # the abandoned scratch was swept
+
+
+# -- PR #12 review follow-up: one worker budget for CLI, MCP and web --------------
+
+def test_default_workers_fit_memory(monkeypatch):
+    import types
+    import psutil
+    from doc2md.engine import slots
+    monkeypatch.delenv("DOC2MD_PAGE_WORKERS", raising=False)
+    monkeypatch.setattr(slots.os, "cpu_count", lambda: 10)
+    for gigabytes, expected in ((16, 4), (24, 6), (64, 8), (4, 1)):
+        monkeypatch.setattr(psutil, "virtual_memory", lambda g=gigabytes: types.SimpleNamespace(total=g << 30))
+        assert slots.default_workers() == expected, gigabytes
+    monkeypatch.setenv("DOC2MD_PAGE_WORKERS", "7")
+    assert slots.default_workers() == 7
+
+
+def test_front_ends_share_one_slot_folder(tmp_path):
+    import argparse
+    from doc2md import cli
+    from doc2md.config import DATA_DIR
+    from doc2md.engine.slots import shared_slots
+    args = argparse.Namespace(window_pages=32, workers=None, no_checkpoint=True, file=str(tmp_path / "a.pdf"),
+                              resume=True)
+    assert cli._execution(args).slots.folder == shared_slots().folder == str(DATA_DIR / "page-slots")
+    source = Path(__file__).resolve().parents[1]
+    assert "shared_slots(" in (source / "app.py").read_text()
+    assert "shared_slots(" in (source / "src/doc2md/mcp_documents.py").read_text()
+
+
+def test_pool_reserves_its_budget_before_spawning(tmp_path):
+    from doc2md.engine.run import _Runner
+    from doc2md.engine.slots import SlotPool
+    pool = SlotPool(tmp_path / "slots", 3)
+    others = [pool.acquire(), pool.acquire()]   # another conversion holds two of three
+    runner = _Runner(Execution(workers=3, slots=pool), None, tasks=20)
+    runner._start_pool()
+    try:
+        assert runner.workers == 1 and len(runner.held) == 1
+    finally:
+        runner.close()
+    for fd in others:
+        SlotPool.release(fd)
+    held = pool.reserve(3)
+    assert len(held) == 3   # everything was released
+    for fd in held:
+        SlotPool.release(fd)
+
+
+def test_estimate_uses_the_planned_worker_count(tmp_path):
+    report = doc2md.inspect(record_pdf(tmp_path / "long.pdf", 97, headings=False))
+    assert report.estimate(workers=8)["workers"] == 4   # 97 pages make four 32-page windows
+    assert report.estimate(workers=8, window_pages=8)["workers"] == 8
+    short = doc2md.inspect(record_pdf(tmp_path / "short.pdf", 40, headings=False))
+    assert short.estimate(workers=8)["workers"] == 1    # two windows run in this process

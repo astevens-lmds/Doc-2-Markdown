@@ -1,10 +1,11 @@
 """Cross-process CPU slots: a machine-wide cap on busy page workers.
 
 A slot is an advisory ``flock`` on one of ``count`` files in a private
-folder. Several MCP jobs (or a web conversion next to a CLI run) each have
-their own page-worker pool; every window first takes a slot, so the total
-number of windows being converted at once never exceeds ``count``. The OS
-releases a slot when its holder exits, even on SIGKILL.
+folder (:func:`shared_slots`: one folder for the CLI, MCP and the web app).
+A page-worker pool reserves its slots before it spawns, sized to what is
+free, and an in-process conversion takes a slot per window, so the page
+workers alive and busy across all conversions never exceed ``count``. The
+OS releases a slot when its holder exits, even on SIGKILL.
 """
 from __future__ import annotations
 
@@ -16,14 +17,31 @@ _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
 def default_workers(reserve: int = 2) -> int:
-    """Cores minus a reserve (``DOC2MD_PAGE_WORKERS`` overrides), at least 1."""
+    """Page workers by default: cores minus a reserve, capped by memory at about one
+    worker per 4 GB (four on a 16 GB Mac). ``DOC2MD_PAGE_WORKERS`` overrides. At least 1."""
     value = os.environ.get("DOC2MD_PAGE_WORKERS")
     if value:
         try:
             return max(1, int(value))
         except ValueError:
             pass
-    return max(1, (os.cpu_count() or 2) - reserve)
+    return max(1, min((os.cpu_count() or 2) - reserve, _memory_workers()))
+
+
+def _memory_workers() -> int:
+    try:
+        import psutil
+        total = psutil.virtual_memory().total
+    except Exception:
+        return 1 << 16   # unknown: cores decide
+    return max(1, int(total // (4 << 30)))
+
+
+def shared_slots(count=None) -> "SlotPool":
+    """The machine-wide slot pool every front end shares (CLI, MCP and web): one folder
+    in the data directory, so concurrent conversions draw on one worker budget."""
+    from ..config import DATA_DIR
+    return SlotPool(Path(DATA_DIR) / "page-slots", count or default_workers())
 
 
 class SlotPool:
@@ -53,6 +71,29 @@ class SlotPool:
             if cancelled():
                 return None
             time.sleep(poll)
+
+    def reserve(self, wanted: int, cancelled=lambda: False) -> list:
+        """Wait for one slot, then take up to ``wanted`` in all without waiting.
+
+        A page-worker pool reserves its budget before it spawns, so the worker
+        processes alive across all conversions never exceed the slot count.
+        Returns the held descriptors ([] if cancelled while waiting).
+        """
+        import fcntl
+        first = self.acquire(cancelled)
+        if first is None:
+            return []
+        held = [first]
+        for index in range(self.count):
+            if len(held) >= wanted:
+                break
+            fd = os.open(os.path.join(self.folder, f"slot-{index}"), os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(fd)
+            except OSError:
+                os.close(fd)   # held by another conversion (or by us already)
+        return held
 
     @staticmethod
     def release(fd):

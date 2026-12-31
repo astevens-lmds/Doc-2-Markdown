@@ -647,7 +647,7 @@ def _run_pages(job_id, job_dir):
     """Convert a PDF through the page-window engine, resumable from checkpoints."""
     from doc2md import ConvertOptions, convert as convert_document
     from doc2md.engine import Execution, PageCheckpointStore
-    from doc2md.engine.slots import SlotPool, default_workers
+    from doc2md.engine.slots import default_workers, shared_slots
     state = _get_job(job_id) or {}
     spec = state.get("pages") or {}
     token = _CANCELS[job_id]
@@ -672,7 +672,7 @@ def _run_pages(job_id, job_dir):
 
         workers = min(limits.max_page_workers, default_workers())
         execution = Execution(page_store=PageCheckpointStore(job_dir / "pages"), quiet_workers=True,
-                              workers=workers, slots=SlotPool(TEMP_DIR.parent / "page-slots", workers))
+                              workers=workers, slots=shared_slots(workers))
         _set_job(job_id, status="running", message="Starting conversion...")
         result = convert_document(input_path, ConvertOptions(force_ocr=bool(spec.get("use_ocr"))),
                                   progress=progress, cancel=token, execution=execution)

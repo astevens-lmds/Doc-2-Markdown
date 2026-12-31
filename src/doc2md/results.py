@@ -206,12 +206,17 @@ class InspectReport:
     metadata: dict = field(default_factory=dict)
     warnings: tuple = ()
 
-    def estimate(self, workers: Optional[int] = None) -> dict:
-        """Preflight estimate for a long job: page mix and expected time."""
-        from .engine.run import estimate_seconds, describe_estimate
+    def estimate(self, workers: Optional[int] = None, window_pages: int = 32) -> dict:
+        """Preflight estimate for a long job: page mix and expected time.
+
+        ``workers`` is the cap; the estimate uses what the execution planner would
+        actually run (no more workers than windows, one for short documents).
+        """
+        from .engine.run import Execution, estimate_seconds, describe_estimate
         from .engine.slots import default_workers
-        workers = workers or default_workers()
         kinds = [p.kind for p in self.pages]
+        windows = -(-len(kinds) // max(1, window_pages))
+        workers = Execution(workers=workers or default_workers(), window_pages=window_pages).worker_count(windows)
         counts = {kind: kinds.count(kind) for kind in ("text", "scan", "faint", "blank")}
         scanned = counts["scan"] + counts["faint"]
         return {"pages": len(kinds), "text_pages": counts["text"], "scanned_pages": scanned,
