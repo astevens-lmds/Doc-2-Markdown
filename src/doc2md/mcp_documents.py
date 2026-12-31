@@ -119,6 +119,8 @@ def _item(policy, source, target, overwrite, skip_existing=False):
         target = _target(policy, target, overwrite)
         expected = file_identity(target)
         if expected and source.samefile(target):
+            if overwrite:
+                raise FileExistsError()
             raise PathDenied()
         item.update(target=str(target), expected=expected, overwrite=overwrite,
                     skip=bool(expected and skip_existing))

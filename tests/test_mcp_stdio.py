@@ -426,3 +426,23 @@ def test_filename_controls_are_escaped_in_results_and_resources(tmp_path):
         for value in (job["output_path"], job["files"][0]["output_path"], json.loads(manifest)["output_path"]):
             assert all(c not in value and ascii(c)[1:-1] in value for c in controls)
         assert (root / "markdown" / f"note{controls}.md").exists()
+
+
+def test_overwrite_refuses_source_and_nonregular_batch_targets(tmp_path):
+    root = tmp_path / "cases"
+    dest = root / "markdown"
+    dest.mkdir(parents=True)
+    for name in ("dir", "fifo", "link", "ok"):
+        (root / f"{name}.txt").write_text("synthetic")
+    (dest / "dir.md").mkdir()
+    (dest / "dir.md/keep").write_text("original")
+    os.mkfifo(dest / "fifo.md")
+    (dest / "link.md").symlink_to(tmp_path / "outside")
+    with session(tmp_path) as client:
+        data = client.wait(client.call("convert_folder", folder=".", overwrite=True)["job_id"])
+        assert [i.get("error_code") for i in data["files"]] == ["OUTPUT_EXISTS"] * 3 + [None]
+        assert (dest / "dir.md/keep").read_text() == "original"
+        assert (dest / "link.md").is_symlink() and (dest / "fifo.md").is_fifo()
+        client.call("convert_document", path="ok.txt", output=dict(path="ok.txt", format="txt", overwrite=True),
+                    error="OUTPUT_EXISTS")
+        assert (root / "ok.txt").read_text() == "synthetic"
