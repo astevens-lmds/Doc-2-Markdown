@@ -1,0 +1,114 @@
+from email.message import EmailMessage
+from pathlib import Path
+import socket
+from unittest.mock import Mock
+
+import docx
+from ebooklib import epub
+import pymupdf
+import pytest
+
+import pdf_to_markdown as core
+import batch_convert
+
+
+def make_pdf(path, pages):
+    with pymupdf.open() as doc, pymupdf.open() as image:
+        source = image.new_page(width=500, height=200)
+        source.insert_text((50, 100), "SCANNED RECORD", fontsize=28)
+        for kind in pages:
+            page = doc.new_page(width=500, height=200)
+            if kind == "scan":
+                page.insert_image(page.rect, stream=source.get_pixmap(dpi=160).tobytes())
+            else:
+                page.insert_text((50, 100), "digital record for conversion", fontsize=16)
+        doc.save(path)
+
+
+def make_book(path):
+    book = epub.EpubBook()
+    book.set_identifier("test")
+    book.set_title("Sample")
+    book.set_language("en")
+    chapter = epub.EpubHtml(title="One", file_name="one.xhtml")
+    chapter.content = "<h1>One</h1><p>synthetic record for conversion</p>"
+    book.add_item(chapter)
+    book.toc = [chapter]
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = ["nav", chapter]
+    epub.write_epub(str(path), book)
+
+
+@pytest.mark.parametrize("kind", ["text.pdf", "scan.pdf", "mixed.pdf", "note.docx",
+                                  "note.eml", "note.epub", "note.txt", "note.msg"])
+def test_offline_batch(tmp_path, kind, monkeypatch):
+    attempts = Mock(side_effect=AssertionError("No sockets expected"))
+    monkeypatch.setattr(socket.socket, "connect", attempts)
+    path = tmp_path / kind
+    if path.suffix == ".pdf":
+        make_pdf(path, {"text": ["text"], "scan": ["scan"],
+                        "mixed": ["text", "scan"]}[path.stem])
+    elif path.suffix == ".docx":
+        doc = docx.Document()
+        doc.add_paragraph("synthetic record")
+        doc.save(path)
+    elif path.suffix == ".eml":
+        msg = EmailMessage()
+        msg.set_content("synthetic record")
+        path.write_bytes(msg.as_bytes())
+    elif path.suffix == ".epub":
+        make_book(path)
+    elif path.suffix == ".msg":
+        from extract_msg import OleWriter
+        msg = OleWriter()
+        msg.addEntry("__properties_version1.0", bytes(32))
+        msg.addEntry("__substg1.0_1000001E", b"synthetic record")
+        msg.write(str(path))
+    else:
+        path.write_text("synthetic record")
+    result = batch_convert.convert_file(path, tmp_path / "out")
+    assert result["status"] == "success", result
+    output = Path(result["output"]).read_text().lower()
+    assert "record" in output
+    if kind in ("scan.pdf", "mixed.pdf"):
+        assert "scanned record" in output
+    if kind in ("text.pdf", "mixed.pdf"):
+        assert "digital record" in output
+    assert not path.with_suffix(".md").exists()
+    attempts.assert_not_called()
+
+
+@pytest.mark.parametrize("client", [core.OpenRouterClient, core.OpenAIClient,
+                                    core.GoogleClient, core.AnthropicClient, core.DatalabClient])
+def test_cloud_denied(client):
+    with pytest.raises(PermissionError):
+        client("test")
+
+
+def test_disabled_switches_cannot_upload(tmp_path, monkeypatch):
+    path = tmp_path / "test.pdf"
+    make_pdf(path, ["text"])
+    monkeypatch.setenv("DOC2MD_ALLOW_CLOUD", "1")
+    client = core.DatalabClient("test")
+    monkeypatch.delenv("DOC2MD_ALLOW_CLOUD")
+    process = Mock(side_effect=AssertionError("unexpected upload"))
+    monkeypatch.setattr(client, "process_document", process)
+    core.DocumentConverter().convert_file(path, ai_client=client, use_ocr=False, use_ai=False)
+    process.assert_not_called()
+
+
+def test_failed_export_preserves_original(tmp_path, monkeypatch):
+    path = tmp_path / "original.txt"
+    path.write_text("original")
+    assert batch_convert.convert_file(path, output_format="txt")["status"] == "error"
+    assert path.read_text() == "original"
+    out = path.with_suffix(".html")
+    out.write_text("existing")
+
+    def fail(text, target):
+        Path(target).write_text("incomplete")
+        return False
+    monkeypatch.setattr(core.ExportManager, "to_html", fail)
+    assert batch_convert.convert_file(path, output_format="html")["status"] == "error"
+    assert out.read_text() == "existing"
