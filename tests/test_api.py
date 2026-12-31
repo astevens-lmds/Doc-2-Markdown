@@ -194,3 +194,68 @@ def test_ollama_show_before_picker_and_inference(web):
         finally:
             server.shutdown()
             worker.join()
+
+
+def test_history_after_restart_and_delete(web):
+    job_id = submit(web, "sample.txt", b"synthetic document content").json["job_id"]
+    state = finished(web, job_id)
+    assert "markdown" not in state
+    directory = app.TEMP_DIR / job_id
+    assert "synthetic document content" not in (directory / "job.json").read_text()
+    app._JOBS.clear()
+    app.restore_jobs()
+    jobs = web.get("/api/jobs").json
+    assert len(jobs) == 1 and jobs[0]["job_id"] == job_id
+    assert jobs[0]["filename"] == "sample.md" and jobs[0]["status"] == "done"
+    assert "synthetic document content" not in str(jobs)
+    assert web.get("/api/download?job_id=" + job_id).data == b"synthetic document content"
+    assert web.delete("/api/jobs/" + job_id).status_code == 200
+    assert not directory.exists()
+    assert web.get("/api/download?job_id=" + job_id).status_code == 404
+
+
+def test_retention_and_legacy_jobs(web, tmp_path):
+    import os
+    assert web.get("/api/config").json["retention_days"] == 7
+    for invalid in [False, 0, -1, "7", 1.5]:
+        assert web.post("/api/config", json={"retention_days": invalid}).status_code == 400
+    assert web.post("/api/config", json={"retention_days": 1}).status_code == 200
+    old, recent, partial, other = [app.TEMP_DIR / (c * 32) for c in "abcd"]
+    for d in (old, recent, partial, other):
+        d.mkdir()
+    for d in (old, recent):
+        (d / "output.md").write_text("legacy")
+    (other / "notes.txt").write_text("unrelated")
+    (partial / "checkpoint.json").write_text('{"chunk_index": 1, "parts": ["private"]}')
+    (app.TEMP_DIR / ("e" * 32)).symlink_to(tmp_path, target_is_directory=True)
+    past = time.time() - 2 * 86400
+    for path in (old / "output.md", old, other):
+        os.utime(path, (past, past))
+    app.restore_jobs()
+    assert not old.exists() and other.exists()
+    assert web.get("/api/download?job_id=" + recent.name).text == "legacy"
+    jobs = web.get("/api/jobs").json
+    assert {j["job_id"] for j in jobs} == {recent.name, partial.name}
+    assert "private" not in str(jobs)
+    assert app._get_job(partial.name)["resumable"]
+    assert web.delete("/api/jobs").status_code == 200
+    assert not partial.exists() and not recent.exists() and other.exists()
+
+
+def test_delete_all_keeps_active_jobs(web):
+    completed = submit(web).json["job_id"]
+    finished(web, completed)
+    running = "f" * 32
+    (app.TEMP_DIR / running).mkdir()
+    app._set_job(running, status="running")
+    assert web.delete("/api/jobs").status_code == 200
+    assert (app.TEMP_DIR / running).exists() and app._get_job(running)
+    assert not (app.TEMP_DIR / completed).exists() and not app._get_job(completed)
+
+
+def test_job_id_collision_preserves_prior_job(web, monkeypatch):
+    job_id = submit(web).json["job_id"]
+    finished(web, job_id)
+    monkeypatch.setattr(app.secrets, "token_hex", lambda n: job_id)
+    assert submit(web).status_code == 500
+    assert web.get("/api/download?job_id=" + job_id).data == b"sample"

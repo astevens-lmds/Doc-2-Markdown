@@ -119,7 +119,7 @@ def get_status():
 
 def _public_config(config):
     fields = ("active_provider", "default_model", "local_base_url", "local_model", "local_vision",
-              "local_acknowledged")
+              "local_acknowledged", "retention_days")
     public = {key: config[key] for key in fields}
     public["api_keys"] = {p: bool(config["api_keys"].get(p, "").strip())
                           for p in PROVIDERS if p != "local"}
@@ -143,8 +143,12 @@ def config_api():
         if not isinstance(keys, dict) or any(
                 p == "local" or not _available(p) or not isinstance(k, str) for p, k in keys.items()):
             return jsonify(error="Invalid provider key"), 400
-        if any(type(v) is not (bool if k in ("local_vision", "local_acknowledged") else str) for k, v in changes.items()):
+        types = {"local_vision": bool, "local_acknowledged": bool, "retention_days": int}
+        if any(type(v) is not types.get(k, str) for k, v in changes.items()):
             return jsonify(error="Invalid settings"), 400
+        days = changes.get("retention_days", config["retention_days"])
+        if type(days) is not int or not 1 <= days <= 365:
+            return jsonify(error="Retention must be between 1 and 365 days"), 400
         old_endpoint = config["local_base_url"]
         config.update(changes)
         config["api_keys"].update({p: k.strip() for p, k in keys.items()})
@@ -196,11 +200,76 @@ _JOBS = {}
 _JOBS_LOCK = threading.Lock()
 
 
+ACTIVE = {"queued", "running"}
+JOB_FIELDS = {"status", "filename", "input_name", "updated_at", "model", "provider",
+              "percent", "message", "cost_info", "warnings", "failed_pages", "error", "resumable"}
+
+
+def _save_job(state):
+    directory = TEMP_DIR / state["job_id"]
+    record = {key: state[key] for key in JOB_FIELDS if key in state}
+    with tempfile.TemporaryDirectory(dir=directory) as stage:
+        index = Path(stage) / "job.json"
+        index.write_text(json.dumps(record), encoding="utf-8")
+        os.replace(index, directory / "job.json")
+
+
+def restore_jobs():
+    """Rebuild the in-memory index at startup, including pre-index outputs."""
+    days = load_config()["retention_days"]
+    if type(days) is not int or not 1 <= days <= 365:
+        raise ValueError("Invalid job retention setting")
+    cutoff = time.time() - days * 86400
+    for directory in TEMP_DIR.iterdir():
+        if (directory.is_symlink() or not directory.is_dir()
+                or not re.fullmatch("[a-f0-9]{32}", directory.name)):
+            continue
+        try:
+            files = {name: directory / name for name in ("job.json", "checkpoint.json", "output.md")
+                     if not (directory / name).is_symlink() and (directory / name).is_file()}
+            if not files:
+                continue
+            if max(p.stat().st_mtime for p in files.values()) < cutoff:
+                shutil.rmtree(directory)
+                continue
+            state = {}
+            if "job.json" in files:
+                try:
+                    record = json.loads(files["job.json"].read_text(encoding="utf-8"))
+                    if isinstance(record, dict):
+                        state = {k: record[k] for k in JOB_FIELDS if k in record}
+                except ValueError:
+                    app.logger.warning("Recovering damaged job index")
+            state["job_id"] = directory.name
+            if not isinstance(state.get("updated_at"), (int, float)):
+                state["updated_at"] = directory.stat().st_mtime
+            state.setdefault("filename", f"recovered-{directory.name[:8]}.md")
+            if "output.md" in files:
+                if state.get("status") not in ("done", "partial"):
+                    state.update(status="done", percent=100,
+                                 warnings=["Recovered output. Check against the original."])
+            else:
+                state.update(status="error", resumable="checkpoint.json" in files)
+                state.setdefault("error", "Conversion interrupted. Re-upload to retry.")
+            _JOBS[directory.name] = state
+        except OSError:
+            app.logger.warning("Unable to restore or expire a job")
+
+
+restore_jobs()
+
+
 def _set_job(job_id, **patch):
     with _JOBS_LOCK:
         state = _JOBS.setdefault(job_id, {"job_id": job_id})
         state.update(patch)
         state['updated_at'] = time.time()
+        if state["status"] != "running":
+            try:
+                _save_job(state)
+            except OSError:
+                app.logger.warning("Unable to save job history")
+                state.setdefault("warnings", []).append("Could not save job history.")
 
 
 def _get_job(job_id):
@@ -241,17 +310,17 @@ def _run_conversion(job_id, input_path, output_path,
 
         _set_job(job_id, status="running", message="Starting conversion...")
 
-        markdown_content, _, cost_info = converter.convert_file(
+        cost_info = converter.convert_file(
             input_path=str(input_path),
             output_path=str(output_path),
             **kwargs
-        )
+        )[2]
 
         failed = cost_info.get("failed_pages", [])
         (job_dir / "checkpoint.json").unlink(missing_ok=True)
         _set_job(job_id, status="partial" if failed else "done", percent=100,
                  message="Review failed pages" if failed else "Complete.",
-                 markdown=markdown_content, cost_info=cost_info, failed_pages=failed,
+                 cost_info=cost_info, failed_pages=failed,
                  warnings=cost_info.get("warnings", []))
     except Exception as exc:
         app.logger.error("Conversion failed (job=%s, type=%s)", job_id, type(exc).__name__)
@@ -317,11 +386,16 @@ def convert():
     output_filename = Path(filename).stem + ".md"
     try:
         job_dir.mkdir(mode=0o700)
+    except OSError:
+        return jsonify(error="Unable to create upload folder"), 500
+    try:
         if use_ai and not use_ocr and provider != "datalab":
             # Independent attempts may copy a snapshot. The converter validates
             # the model, prompt and extracted input before reusing any chunk.
             identity = _hash_stream(file.stream)
             for prior in TEMP_DIR.glob("*/checkpoint.json"):
+                if prior.is_symlink() or prior.parent.is_symlink():
+                    continue
                 if (prior.parent / identity).is_file():
                     try:
                         shutil.copyfile(prior, job_dir / "checkpoint.json")
@@ -459,46 +533,40 @@ def estimate():
             pass
 
 
-@app.route('/api/jobs', methods=['GET'])
+@app.get("/api/jobs")
 def list_jobs():
-    """List incomplete conversion jobs that can be resumed."""
-    jobs = []
-    for d in TEMP_DIR.iterdir():
-        if d.is_symlink() or not d.is_dir() or not re.fullmatch("[a-f0-9]{32}", d.name):
-            continue
-        checkpoint_file = d / 'checkpoint.json'
-        if not checkpoint_file.exists():
-            continue
-        try:
-            state = json.loads(checkpoint_file.read_text(encoding='utf-8'))
-        except (json.JSONDecodeError, OSError):
-            continue
-        job = _get_job(d.name)
-        inputs = [job["input_name"]] if job else []
-        jobs.append({
-            "job_id": d.name,
-            "input_files": inputs,
-            "chunk_index": state.get('chunk_index', 0),
-            "total_chunks": state.get('total_chunks', 0),
-            "input_tokens": state.get('input_tokens', 0),
-            "output_tokens": state.get('output_tokens', 0),
-        })
-    return jsonify(jobs)
-
-
-@app.route('/api/jobs/<job_id>', methods=['DELETE'])
-def delete_job(job_id):
-    """Discard a partial job and its checkpoint."""
-    if not re.fullmatch("[a-f0-9]{32}", job_id):
-        return jsonify(error="Unknown job"), 404
     with _JOBS_LOCK:
-        if _JOBS.get(job_id, {}).get("status") in {"queued", "running"}:
-            return jsonify(error="Job is active"), 409
-        job_dir = TEMP_DIR / job_id
-        if job_dir.is_symlink() or not job_dir.is_dir():
+        jobs = [dict(job) for job in _JOBS.values()]
+    return jsonify(sorted(jobs, key=lambda job: job["updated_at"]))
+
+
+def _delete_job(job_id):
+    # Caller holds _JOBS_LOCK so a live conversion cannot be removed.
+    directory = TEMP_DIR / job_id
+    if directory.is_symlink() or not directory.is_dir():
+        return False
+    shutil.rmtree(directory)
+    _JOBS.pop(job_id, None)
+    return True
+
+
+@app.delete("/api/jobs")
+def delete_finished_jobs():
+    with _JOBS_LOCK:
+        deleted = [job_id for job_id, state in list(_JOBS.items())
+                   if state["status"] not in ACTIVE and _delete_job(job_id)]
+    return jsonify(deleted=deleted)
+
+
+@app.delete("/api/jobs/<job_id>")
+def delete_job(job_id):
+    with _JOBS_LOCK:
+        if job_id not in _JOBS:
             return jsonify(error="Unknown job"), 404
-        shutil.rmtree(job_dir)
-        _JOBS.pop(job_id, None)
+        if _JOBS[job_id]["status"] in ACTIVE:
+            return jsonify(error="Job is active"), 409
+        if not _delete_job(job_id):
+            return jsonify(error="Unknown job"), 404
     return jsonify(status="deleted", job_id=job_id)
 
 

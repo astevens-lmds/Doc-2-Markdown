@@ -186,9 +186,11 @@ DOC2MD_PORT=8080 ./start_mac.sh
 
 ### Resuming an Interrupted Conversion
 
-The web app gives each upload a new job ID and an isolated folder under `jobs/`. Re-uploading the same document can reuse completed text-enhancement chunks if the input, model, endpoint, prompt and converter version match. Vision and whole-PDF processing do not resume. Outputs and interrupted checkpoints can contain document content and remain on disk until removed.
+The web app gives each upload a new job ID and an isolated folder under `jobs/`. Re-uploading the same document can reuse completed text-enhancement chunks if the input, model, endpoint, prompt and converter version match. Vision and whole-PDF processing do not resume. Outputs and interrupted checkpoints contain document content. The web app restores job history at startup and removes jobs older than seven days by default. Change the retention period in Settings (1–365 days). Download results you want to keep. Delete a job or choose **Delete all finished jobs** to remove saved results and checkpoints immediately. Active jobs and downloaded copies are unaffected. Older outputs without saved metadata appear with a recovered filename.
 
-The served page supplies a per-launch token through a meta element. API clients must send it in the `X-Session-Token` header for protected routes. `POST /api/convert` returns a queued job ID. Poll `GET /api/convert/status/<job_id>` and download complete or partial results with `GET /api/download?job_id=<job_id>`. `GET /api/jobs` lists checkpoints. `DELETE /api/jobs/<job_id>` removes an inactive job and its files.
+Use a private, single-user computer. Anyone with access to the loopback server can load the page and obtain the session token, including another local OS user.
+
+The served page supplies a per-launch token through a meta element. API clients must send it in the `X-Session-Token` header for protected routes. `POST /api/convert` returns a queued job ID. Poll `GET /api/convert/status/<job_id>` and download complete or partial results with `GET /api/download?job_id=<job_id>`. `GET /api/jobs` lists current and retained jobs without their document text. `DELETE /api/jobs/<job_id>` removes an inactive job and its files. `DELETE /api/jobs` removes all inactive jobs.
 
 ### Docker Usage
 

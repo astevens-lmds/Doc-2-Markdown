@@ -274,6 +274,7 @@ def load_config():
         "local_model": "",
         "local_vision": False,
         "local_acknowledged": False,
+        "retention_days": 7,
         
         # New provider structure
         "active_provider": "local",
