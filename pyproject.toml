@@ -30,7 +30,7 @@ dependencies = [
   "standard-imghdr>=3.13; python_version >= '3.13'",  # mobi imports imghdr, removed in 3.13
   "markdown>=3.5.0",
   "requests>=2.31.0",
-  "mcp>=2.4,<3", "pydantic>=2.11",
+  "mcp>=2.4,<3", "pydantic>=2.11", "psutil>=5.9",
 ]
 
 [project.optional-dependencies]

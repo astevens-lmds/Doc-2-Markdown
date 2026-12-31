@@ -14,6 +14,8 @@ from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from pathlib import Path
 
+import psutil
+
 from .errors import Cancelled, Doc2MdError, InvalidOptions
 from .security import private_dir, private_file
 
@@ -33,6 +35,18 @@ def error_code(exc):
     return "CONVERSION_FAILED"
 
 
+def _owns_job(pid, started):
+    # Legacy rows lack proof of ownership. Never signal or trust a recycled PID.
+    if started is None or not pid or pid < 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        process = psutil.Process(pid)
+        return process.create_time() == started and process.status() != psutil.STATUS_ZOMBIE
+    except (OSError, psutil.Error, OverflowError):
+        return False
+
+
 class JobStore:
     def __init__(self, data_root):
         self.folder = private_dir(Path(data_root) / ".doc2md-mcp")
@@ -48,14 +62,15 @@ class JobStore:
                     job TEXT, idx INTEGER, result TEXT, markdown TEXT, checkpoint TEXT,
                     PRIMARY KEY(job, idx));
             """)
-            # Multiple stdio sessions may be active. Never steal a live session's jobs.
-            for row in db.execute("SELECT id,owner FROM jobs WHERE status IN ('running','queued')"):
-                try:
-                    os.kill(row["owner"], 0)
-                except ProcessLookupError:
-                    db.execute("""UPDATE jobs SET status='interrupted',updated=?
-                                  WHERE id=? AND owner=? AND status IN ('running','queued')""",
-                               (time.time(), row["id"], row["owner"]))
+            # Serialize the migration and recovery with concurrent claims and resumes.
+            db.execute("BEGIN IMMEDIATE")
+            if "owner_start" not in {r["name"] for r in db.execute("PRAGMA table_info(jobs)")}:
+                db.execute("ALTER TABLE jobs ADD COLUMN owner_start REAL")
+            active = db.execute("SELECT id,owner,owner_start FROM jobs WHERE status IN ('running','queued')")
+            for row in active.fetchall():
+                if not _owns_job(row["owner"], row["owner_start"]):
+                    db.execute("UPDATE jobs SET status='interrupted',updated=? WHERE id=?",
+                               (time.time(), row["id"]))
 
     @contextmanager
     def connect(self):
@@ -71,9 +86,10 @@ class JobStore:
         job_id = uuid.uuid4().hex
         now = time.time()
         with self.connect() as db:
-            db.execute("""INSERT INTO jobs(id,spec,status,owner,started,updated,total)
-                          VALUES(?,?,'queued',?,?,?,?)""",
-                       (job_id, json.dumps(spec), os.getpid(), now, now, len(spec["items"])))
+            db.execute("""INSERT INTO jobs(id,spec,status,owner,owner_start,started,updated,total)
+                          VALUES(?,?,'queued',?,?,?,?,?)""",
+                       (job_id, json.dumps(spec), os.getpid(), psutil.Process().create_time(),
+                        now, now, len(spec["items"])))
         return job_id
 
     def row(self, job_id, policy=None):
@@ -105,16 +121,16 @@ class JobStore:
         # Once running, the worker owns the job. It may outlive its stdio
         # parent. A second server must not replay it while it is publishing.
         with self.connect() as db:
-            changed = db.execute("""UPDATE jobs SET owner=?,status='running',updated=?
+            changed = db.execute("""UPDATE jobs SET owner=?,owner_start=?,status='running',updated=?
                                     WHERE id=? AND owner=? AND status='queued'""",
-                                 (os.getpid(), time.time(), job_id, owner))
+                                 (os.getpid(), psutil.Process().create_time(), time.time(), job_id, owner))
             return changed.rowcount == 1
 
     def resume(self, job_id):
         with self.connect() as db:
-            changed = db.execute("""UPDATE jobs SET status='queued',owner=?,cancel=0,error=NULL,updated=?
+            changed = db.execute("""UPDATE jobs SET status='queued',owner=?,owner_start=?,cancel=0,error=NULL,updated=?
                                     WHERE id=? AND status IN ('cancelled','interrupted','error')""",
-                                 (os.getpid(), time.time(), job_id))
+                                 (os.getpid(), psutil.Process().create_time(), time.time(), job_id))
             if not changed.rowcount:
                 raise InvalidOptions()
 
