@@ -20,7 +20,15 @@ from .slots import SlotPool, default_workers
 from .store import PageCheckpointStore, TemporaryPageStore, checkpoint_key
 
 # Seconds per page per worker, measured on an M-series Mac (see the lab bench).
-RATES = {"text": 0.04, "scan": 0.55, "faint": 0.55, "blank": 0.005}
+# Seconds per page in one process, measured with `doc2md lab bench` on a
+# 10-core Apple silicon Mac (3,000 text pages; 300 scanned pages at 200 dpi
+# with Tesseract). Workers scale sublinearly (shared memory bandwidth, the
+# parent's assembly): 4 workers ran 2.4x and 8 workers 3.7x faster, which
+# ``workers ** SCALING`` fits. Spawning and loading the layout model in
+# each worker adds a few seconds.
+RATES = {"text": 0.077, "scan": 0.73, "faint": 0.73, "blank": 0.005}
+SCALING = 0.62
+STARTUP_S = 3.0
 
 
 @dataclass
@@ -68,7 +76,8 @@ def fingerprint(options) -> dict:
 
 def estimate_seconds(kinds, workers: int = 1) -> float:
     total = sum(RATES.get(kind, RATES["text"]) for kind in kinds)
-    return total / max(1, workers)
+    workers = max(1, workers)
+    return total / workers ** SCALING + (STARTUP_S if workers > 1 else 0.0)
 
 
 def describe_estimate(kinds, workers: int) -> str:
@@ -92,9 +101,39 @@ class _Stop(Exception):
     pass
 
 
+def _single_thread_onnx():
+    """One ONNX Runtime thread per page worker.
+
+    pymupdf-layout creates its sessions with default options, so every worker
+    would start an intra-op pool as wide as the machine: eight workers ran
+    eight such pools on ten cores. Parallelism comes from the workers.
+    """
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        return
+    original = ort.InferenceSession
+    if getattr(original, "_doc2md_single_thread", False):
+        return
+
+    class Session(original):
+        _doc2md_single_thread = True
+
+        def __init__(self, path_or_bytes, sess_options=None, *args, **kwargs):
+            options = sess_options if sess_options is not None else ort.SessionOptions()
+            if not options.intra_op_num_threads:
+                options.intra_op_num_threads = 1
+            if not options.inter_op_num_threads:
+                options.inter_op_num_threads = 1
+            super().__init__(path_or_bytes, options, *args, **kwargs)
+
+    ort.InferenceSession = Session
+
+
 def _init_worker(cancel_event, progress_queue, quiet, slot_folder, slot_count):
     from .._hardening import harden_worker
     harden_worker(quiet=quiet)
+    _single_thread_onnx()
     _worker_state.update(cancel=cancel_event, queue=progress_queue,
                          slots=SlotPool(slot_folder, slot_count) if slot_folder else None)
 
