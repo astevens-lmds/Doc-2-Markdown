@@ -81,6 +81,10 @@ def test_cancelled_ai_conversion_leaves_the_filesystem_untouched(tmp_path, monke
     monkeypatch.setattr(tempfile, "tempdir", str(private_tmp))
     watched = (tmp_path, core.DATA_DIR)
     before = tree(*watched)
+    # onnxruntime (imported by pymupdf's layout engine) writes a session
+    # marker, $TMPDIR/.ses (timestamp and UUID, no document data), on import.
+    # It is not doc2md's write; everything else must stay untouched.
+    marker = str(private_tmp / ".ses")
     token = doc2md.CancelToken()
 
     def progress(event):
@@ -90,7 +94,9 @@ def test_cancelled_ai_conversion_leaves_the_filesystem_untouched(tmp_path, monke
     with pytest.raises(doc2md.Cancelled):
         doc2md.convert(source, options, progress=progress, cancel=token)
     assert local_ai == ["llama-local"]  # stopped after the first chunk
-    assert tree(*watched) == before
+    after = {root: [p for p in paths if p != marker] if paths else paths
+             for root, paths in tree(*watched).items()}
+    assert after == before
 
 
 def test_checkpoints_go_only_to_a_caller_owned_store(tmp_path, monkeypatch, local_ai):
