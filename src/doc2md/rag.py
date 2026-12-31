@@ -36,20 +36,32 @@ HAS_OPENAI = False
 HAS_BM25 = False
 HAS_TIKTOKEN = False
 
-try:
-    import chromadb
-    # Detect API version: 0.4+ has PersistentClient, 0.3.x uses Client with Settings
-    try:
-        from chromadb import PersistentClient
-        from chromadb.config import Settings
-        CHROMADB_NEW_API = True
-    except ImportError:
-        # Old API (0.3.x) - PersistentClient doesn't exist
-        CHROMADB_NEW_API = False
-    HAS_CHROMADB = True
-except ImportError:
-    CHROMADB_NEW_API = False
-    pass
+# chromadb and sentence-transformers are heavy (onnxruntime, torch): check that
+# they are installed now, import them on first use ([rag] extra).
+import importlib.util as _importlib_util
+
+HAS_CHROMADB = _importlib_util.find_spec("chromadb") is not None
+CHROMADB_NEW_API = False
+chromadb = None
+Settings = None
+
+
+def _load_chromadb():
+    """Import chromadb on first use and detect its API version."""
+    global chromadb, Settings, CHROMADB_NEW_API
+    if chromadb is None:
+        import chromadb as _chromadb
+        # Detect API version: 0.4+ has PersistentClient, 0.3.x uses Client with Settings
+        try:
+            from chromadb import PersistentClient  # noqa: F401
+            from chromadb.config import Settings as _Settings
+            Settings = _Settings
+            CHROMADB_NEW_API = True
+        except ImportError:
+            # Old API (0.3.x) - PersistentClient doesn't exist
+            CHROMADB_NEW_API = False
+        chromadb = _chromadb
+    return chromadb
 
 try:
     from openai import OpenAI
@@ -63,17 +75,9 @@ try:
 except ImportError:
     pass
 
-try:
-    import tiktoken
-    HAS_TIKTOKEN = True
-except ImportError:
-    pass
+HAS_TIKTOKEN = _importlib_util.find_spec("tiktoken") is not None
 
-try:
-    from sentence_transformers import SentenceTransformer
-    HAS_SENTENCE_TRANSFORMERS = True
-except ImportError:
-    HAS_SENTENCE_TRANSFORMERS = False
+HAS_SENTENCE_TRANSFORMERS = _importlib_util.find_spec("sentence_transformers") is not None
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -1014,6 +1018,8 @@ class LocalEmbeddingClient:
         if not HAS_SENTENCE_TRANSFORMERS:
             raise ImportError("sentence-transformers not installed. Run: pip install sentence-transformers")
 
+        from sentence_transformers import SentenceTransformer
+
         self.model_name = model
         self.model = SentenceTransformer(model, local_files_only=True)
         self.model_info = self.MODELS.get(model, self.MODELS['all-MiniLM-L6-v2'])
@@ -1368,6 +1374,7 @@ class VectorStore:
         """
         if not HAS_CHROMADB:
             raise ImportError("chromadb package not installed. Run: pip install chromadb")
+        _load_chromadb()
 
         self.persist_dir = Path(persist_dir)
         self.persist_dir.mkdir(parents=True, exist_ok=True)
