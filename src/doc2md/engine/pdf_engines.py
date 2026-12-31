@@ -32,7 +32,11 @@ def converter():
 
 # --- Bates numbers --------------------------------------------------------------------------
 
-_BATES = re.compile(r"(?<![A-Za-z0-9])([A-Z][A-Z0-9]{0,11}(?:[_-][A-Z0-9]{1,12}){0,2})[ _-]?(\d{5,10})(?![0-9])")
+# The prefix's first part ends in a letter and every later part contains one, so the
+# numeric suffix is always the whole digit run: MRN12345678 is MRN + 12345678, never
+# MRN1 + 2345678, and ACCT-12345678 is never ACCT-1 + 2345678.
+_BATES = re.compile(r"(?<![A-Za-z0-9])((?:[A-Z]|[A-Z][A-Z0-9]{0,10}[A-Z])(?:[_-][A-Z0-9]{0,11}[A-Z][A-Z0-9]{0,11}){0,2})"
+                    r"[ _-]?(\d{5,10})(?![0-9])")
 _NOT_BATES = {"MRN", "DOB", "PAGE", "PG", "ZIP", "FAX", "TEL", "PHONE", "ACCT", "ACCOUNT", "ID", "NPI", "DEA",
               "SSN", "CLAIM", "CASE", "INV", "INVOICE", "PO", "REF", "ICD", "CPT", "NDC", "RX", "LOT", "NO",
               "DATE", "TIME", "ORDER", "VISIT", "ENC", "FIN", "CSN", "HAR", "EXT"}
@@ -50,11 +54,53 @@ def find_bates(text: str):
         found = None
         for line in region:
             for match in _BATES.finditer(line.replace("*", "").replace("`", "")):
-                if match.group(1).upper() not in _NOT_BATES:
+                parts = re.split(r"[_-]", match.group(1).upper())
+                if not any(part in _NOT_BATES for part in parts):
                     found = match.group(1) + match.group(0)[len(match.group(1)):].strip(" ")
         if found:
             return found
     return None
+
+
+def _bates_parts(label):
+    match = re.fullmatch(r"(.*?)[ _-]?(\d{5,10})", label)
+    return (match[1], len(match[2]), int(match[2])) if match else None
+
+
+def consistent_bates(labels: dict, pages: int) -> dict:
+    """Keep only one consistent Bates series: ``{page: label}`` -> the labels that share the
+    most common prefix and digit width and whose numbers rise with the page order.
+
+    A lone label in a multi-page selection is dropped: one match is more likely a
+    record number than a Bates stamp.
+    """
+    import bisect
+    series = {}
+    for number, label in labels.items():
+        parts = _bates_parts(label)
+        if parts is not None:
+            series.setdefault(parts[:2], []).append((number, parts[2]))
+    if not series:
+        return {}
+    best = max(series.values(), key=lambda items: (len(items), -min(n for n, _ in items)))
+    best.sort()
+    # Longest strictly increasing run of Bates numbers in page order.
+    tails, tail_index, previous = [], [], [None] * len(best)
+    for i, (_, value) in enumerate(best):
+        at = bisect.bisect_left(tails, value)
+        if at == len(tails):
+            tails.append(value)
+            tail_index.append(i)
+        else:
+            tails[at], tail_index[at] = value, i
+        previous[i] = tail_index[at - 1] if at else None
+    keep, i = [], tail_index[-1]
+    while i is not None:
+        keep.append(best[i][0])
+        i = previous[i]
+    if len(keep) < 2 and pages > 1:
+        return {}
+    return {number: labels[number] for number in sorted(keep)}
 
 
 # --- triage -------------------------------------------------------------------------------

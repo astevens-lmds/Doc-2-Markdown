@@ -429,3 +429,44 @@ def test_resume_retries_windows_with_failed_pages(tmp_path, monkeypatch):
     assert second.failed_pages == [] and "Scanned page 2 intake form" in second.markdown
     assert any(e.message == "Resumed: 4 pages from checkpoints" for e in events)
     second.release()
+
+
+# -- PR #12 review follow-up: Bates false positives ----------------------------------
+
+@pytest.mark.parametrize("footer", ["MRN12345678", "NPI1234567890", "DOB01011980", "ACCT-12345678",
+                                    "MRN-SYN 0012345", "Claim CLAIM-00123456"])
+def test_record_numbers_are_not_bates_labels(footer):
+    from doc2md.engine.pdf_engines import find_bates
+    assert find_bates(f"Visit note.\n{footer}") is None
+
+
+def test_bates_labels_must_form_one_rising_series():
+    from doc2md.engine.pdf_engines import consistent_bates, find_bates
+    assert find_bates("Note.\nSYN0000012") == "SYN0000012"
+    assert find_bates("Note.\nSMITH-MED 000123") == "SMITH-MED000123"
+    labels = {1: "SYN0000001", 2: "SYN0000002", 3: "XYZ0000009", 4: "SYN0000003", 5: "SYN0000004"}
+    assert consistent_bates(labels, 5) == {1: "SYN0000001", 2: "SYN0000002", 4: "SYN0000003", 5: "SYN0000004"}
+    falling = {1: "SYN0000009", 2: "SYN0000002", 3: "SYN0000003"}
+    assert consistent_bates(falling, 3) == {2: "SYN0000002", 3: "SYN0000003"}
+    assert consistent_bates({7: "ABC1234567"}, 20) == {}          # a lone match proves nothing
+    assert consistent_bates({1: "ABC1234567"}, 1) == {1: "ABC1234567"}
+
+
+def test_index_bates_ranges_ignore_stray_record_numbers(tmp_path):
+    from doc2md.export import publish_volumes
+    path = tmp_path / "record.pdf"
+    with pymupdf.open() as pdf:
+        for i in range(1, 7):
+            page = pdf.new_page(width=420, height=560)
+            page.insert_text((36, 110), f"Synthetic visit note {i}.", fontsize=11)
+            # Pages 1-3 carry record numbers and one stray label; 4-6 carry Bates stamps.
+            footer = {1: "MRN12345671", 2: "XREF0012345", 3: "NPI1234567893"}.get(i, f"SYN{i:07d}")
+            page.insert_text((300, 540), footer, fontsize=9)
+        pdf.save(path)
+    result = engine(path, 2)
+    out = tmp_path / "out"
+    out.mkdir()
+    index = publish_volumes(path, out / "record.md", result.body, 3)["index"].read_text()
+    assert "| 1 | record.vol01.md | 1–3 | 3 | — |" in index
+    assert "| 2 | record.vol02.md | 4–6 | 3 | SYN0000004–SYN0000006 |" in index
+    result.release()

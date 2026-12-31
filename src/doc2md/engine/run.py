@@ -471,6 +471,8 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
     for number in selected:
         warnings.extend(page_warnings.get(number, ()))
     method = "pymupdf4llm" if route == "pymupdf4llm" else "pymupdf"
+    from .pdf_engines import consistent_bates
+    bates = consistent_bates(bates, len(selected))
     return PageSet(run=run, page_count=page_count, windows=windows, statuses=statuses, bates=bates,
                    header_sizes=header_sizes, method=method, source_name=source_name,
                    metadata=metadata if options.include_metadata else None, wrap_xml=options.wrap_xml,
