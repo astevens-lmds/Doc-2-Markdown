@@ -529,3 +529,12 @@ body {
     from { transform: translateY(20px); opacity: 0; }
     to { transform: translateY(0); opacity: 1; }
 }
+
+.drop-zone[aria-disabled="true"], .btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+.form-group input[type="checkbox"] { width: auto; }
+.form-group input + label { margin-top: 14px; }
+#recent-logs { white-space: pre-wrap; max-height: 20rem; overflow: auto; }
+#destination { font-size: 0.95rem; overflow-wrap: anywhere; }
