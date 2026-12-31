@@ -129,3 +129,17 @@ def test_lazy_readers(tmp_path, monkeypatch):
     monkeypatch.setattr(core.get_tika_parser(), "from_buffer", parser)
     assert converter.extract_text_tika(out) == "parsed record"
     assert parser.call_args.kwargs["serverEndpoint"] == "http://127.0.0.1:9998"
+
+
+def test_nested_parallel_exports_and_collisions(tmp_path, monkeypatch):
+    root, out = tmp_path / "in", tmp_path / "out"
+    for name in ("a", "b"):
+        (root / name).mkdir(parents=True)
+        (root / name / "same.txt").write_text(name)
+    monkeypatch.setattr("sys.argv", ["batch", str(root), "-o", str(out), "-r", "-w", "2"])
+    assert batch_convert.main() == 0
+    for name in ("a", "b"):
+        assert (out / name / "same.md").read_text() == name
+    (root / "a/same.eml").touch()
+    assert batch_convert.main() == 1
+    assert (out / "a/same.md").read_text() == "a"

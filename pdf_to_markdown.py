@@ -827,6 +827,29 @@ class DatalabClient(OpenRouterClient):
         raise Exception("Datalab OCR extraction timed out.")
 
 
+def publish_output(source, target, content, output_format="markdown"):
+    """Validate and replace only a completed file on the destination filesystem."""
+    source, target = Path(source), Path(target)
+    if source.resolve() == target.resolve() or (target.exists() and source.samefile(target)):
+        raise ValueError("Input and output refer to the same file")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Conversion produced no content")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as stage:
+        staged = Path(stage) / target.name
+        if output_format == "markdown":
+            staged.write_text(content, encoding="utf-8")
+        else:
+            export = {"html": ExportManager.to_html, "txt": ExportManager.to_txt,
+                      "docx": ExportManager.to_docx}[output_format]
+            if not export(content, str(staged)):
+                raise ValueError("Export failed")
+        if not staged.stat().st_size or (output_format != "docx" and
+                                       not staged.read_text(encoding="utf-8").strip()):
+            raise ValueError("Export produced an empty file")
+        os.replace(staged, target)
+
+
 class DocumentConverter:
     """Handles the conversion of documents (PDF, DOCX, etc.) to Markdown."""
 
@@ -1250,7 +1273,7 @@ class DocumentConverter:
                                  include_metadata=True, check_cancel=None,
                                  use_tika=False, use_tabula=False,
                                  use_pymupdf4llm=True, embed_images=False,
-                                 checkpoint_dir=None):
+                                 checkpoint_dir=None, _publish=True):
         """Convert a PDF file to Markdown format with all features.
 
         2025 Best Practices Applied:
@@ -1285,8 +1308,8 @@ class DocumentConverter:
                 cost_info['cost'] += 0
                 content = result['content']
                 final_path = Path(output_path) if output_path else pdf_path.with_suffix('.md')
-                with open(final_path, 'w', encoding='utf-8') as f:
-                    f.write(content)
+                if _publish:
+                    publish_output(pdf_path, final_path, content)
                 return content, str(final_path), cost_info
             # ----------------------------------------------
 
@@ -1412,8 +1435,8 @@ class DocumentConverter:
 
                 # Write output
                 final_path = Path(output_path) if output_path else pdf_path.with_suffix('.md')
-                with open(final_path, 'w', encoding='utf-8') as f:
-                    f.write(markdown_content)
+                if _publish:
+                    publish_output(pdf_path, final_path, markdown_content)
 
                 return markdown_content, str(final_path), cost_info
 
@@ -1628,8 +1651,8 @@ class DocumentConverter:
         }
 
         # Save to file
-        with open(output_path, 'w', encoding='utf-8') as f:
-            f.write(markdown_content)
+        if _publish:
+            publish_output(pdf_path, output_path, markdown_content)
 
         return markdown_content, output_path, cost_info
 
@@ -2232,7 +2255,7 @@ class DocumentConverter:
             if tempdir:
                 shutil.rmtree(tempdir, ignore_errors=True)
 
-    def convert_file(self, input_path, output_path=None, wrap_xml=False, **kwargs):
+    def convert_file(self, input_path, output_path=None, wrap_xml=False, output_format="markdown", **kwargs):
         """Dispatch conversion based on file extension."""
         path = Path(input_path)
         ext = path.suffix.lower()
@@ -2241,15 +2264,8 @@ class DocumentConverter:
         cost_info = {'cost': 0, 'input_tokens': 0, 'output_tokens': 0}
         
         if ext == '.pdf':
-            # PDF conversion handles saving internally if output_path is provided
-            # We intercept it to handle XML wrapping if needed
-            if wrap_xml:
-                 # Generate into memory first
-                content, _, costs = self.convert_pdf_to_markdown(input_path, output_path=None, **kwargs)
-                cost_info = costs
-            else:
-                return self.convert_pdf_to_markdown(input_path, output_path=output_path, **kwargs)
-        
+            content, _, cost_info = self.convert_pdf_to_markdown(
+                input_path, output_path=output_path, _publish=False, **kwargs)
         elif ext == '.docx':
             content, cost_info = self.convert_docx_to_markdown(input_path)
         elif ext == '.txt':
@@ -2270,23 +2286,13 @@ class DocumentConverter:
             filename = path.name
             content = f'<document name="{filename}">\n{content}\n</document>'
             
-        # Save to file if output path is provided
-        final_path = output_path
-        if output_path:
-            with open(output_path, 'w', encoding='utf-8') as f:
-                f.write(content)
-        else:
-            final_path = path.with_suffix('.md')
-
-        # Update tokens in cost info to reflect actual content
-        # Use fast estimation for large files to avoid GUI hanging
-        if len(content) > 100000:
-            # Fast estimation: ~4 chars per token
-            cost_info['output_tokens'] = len(content) // 4
-        else:
-            # Accurate count for smaller files
-            cost_info['output_tokens'] = self.count_tokens(content)
-
+        final_path = Path(output_path) if output_path else path.with_suffix(".md")
+        if not cost_info.get("output_tokens"):
+            cost_info["output_tokens"] = self.count_tokens(content)
+            cost_info["estimated_tokens"] = True
+        if cost_info.get("failed_pages") and final_path.exists():
+            raise ValueError("Incomplete conversion. Existing output preserved.")
+        publish_output(path, final_path, content, output_format)
         return content, final_path, cost_info
 
     def _run_ai_chunks(self, chunks, ai_client, ai_model, custom_prompt=None,
@@ -4224,7 +4230,7 @@ class PDFToMarkdownApp:
              try:
                  md_content, out_path, cost_info = self.converter.convert_file(
                     input_path,
-                    output_path=output_path if self.output_format.get() == "markdown" else None,
+                    output_path=output_path, output_format=self.output_format.get(),
                     extract_images=self.extract_images.get(),
                     detect_headers=True,
                     progress_callback=progress_cb,
@@ -4248,7 +4254,7 @@ class PDFToMarkdownApp:
                      # Fallback retry without AI
                      md_content, out_path, cost_info = self.converter.convert_file(
                         input_path,
-                        output_path=output_path if self.output_format.get() == "markdown" else None,
+                        output_path=output_path, output_format=self.output_format.get(),
                         extract_images=self.extract_images.get(),
                         detect_headers=True,
                         progress_callback=progress_cb,
@@ -4269,14 +4275,8 @@ class PDFToMarkdownApp:
                  else:
                      raise e
 
-             # Handle formats
-             fmt = self.output_format.get()
-             if fmt == "html":
-                 ExportManager.to_html(md_content, output_path)
-             elif fmt == "docx":
-                 ExportManager.to_docx(md_content, output_path)
-             elif fmt == "txt":
-                 ExportManager.to_txt(md_content, output_path)
+             if cost_info.get("failed_pages"):
+                 raise ValueError(f"Partial output. Check pages {cost_info['failed_pages']}")
 
              # Auto-vectorize for RAG if enabled
              if HAS_RAG and self.config.get('rag_settings', {}).get('auto_vectorize', True):
