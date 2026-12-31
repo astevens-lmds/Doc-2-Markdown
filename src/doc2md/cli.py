@@ -94,8 +94,8 @@ def _error(message, code=None):
 
 def cmd_convert(args):
     import doc2md
-    from .batch import MANIFEST, read_manifest, record_exports
-    from .export import ExportRecord, publish_output
+    from .batch import MANIFEST, read_manifest
+    from .export import ExportRecord
 
     def progress(event):
         if event.phase == "estimate":

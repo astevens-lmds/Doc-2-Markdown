@@ -1,0 +1,299 @@
+"""Phase 3a page-window engine: equivalence, resume, parallel order, volumes, limits.
+
+Synthetic documents only. Everything runs locally; worker processes inherit
+the test's network guard through the engine's own loopback-only audit hook.
+"""
+import io
+import json
+import os
+import random
+import re
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import psutil
+import pymupdf
+import pytest
+
+import doc2md
+import pdf_to_markdown as core
+from doc2md import ConvertOptions, Execution
+from doc2md.engine import PageCheckpointStore
+from doc2md.engine.assemble import NewlineCollapser, collapse_ranges
+from doc2md.lab import synthetic
+
+CASES = Path(__file__).parent / "golden" / "cases"
+SIZES = [30, 26, 22, 18, 16, 14, 13]
+
+
+def record_pdf(path, pages, *, headings=True, bates=True, scans=()):
+    """Text pages with headings of varied sizes, so a per-window heading rank would differ."""
+    with pymupdf.open() as pdf:
+        for i in range(1, pages + 1):
+            page = pdf.new_page(width=420, height=560)
+            if i in scans:
+                page.insert_image(page.rect, stream=synthetic._scan_image(f"SCANNED PAGE {i}"))
+                continue
+            if headings:
+                page.insert_text((36, 60), f"Section {i}", fontsize=SIZES[i % len(SIZES)])
+            for line in range(6):
+                page.insert_text((36, 110 + 18 * line),
+                                 f"Synthetic visit note {i}.{line} for a manufactured record.", fontsize=11)
+            if bates:
+                page.insert_text((300, 540), f"SYN{i:07d}", fontsize=9)
+        pdf.save(path)
+    return path
+
+
+def engine(path, window, workers=1, **options):
+    opts = ConvertOptions.from_legacy(**options) if options else ConvertOptions()
+    return doc2md.convert(path, opts, execution=Execution(window_pages=window, workers=workers))
+
+
+def legacy(path, **options):
+    return core.DocumentConverter().convert_to_markdown(str(path), **options)[0]
+
+
+# -- equivalence -------------------------------------------------------------
+
+@pytest.mark.parametrize("name", [f.name for f in synthetic.FIXTURES
+                                  if f.filename.endswith(".pdf")])
+def test_goldens_identical_with_one_page_windows(name, tmp_path, monkeypatch):
+    fixture = synthetic.BY_NAME[name]
+    expect = json.loads((CASES / name / "expect.json").read_text())
+    if expect.get("error"):
+        pytest.skip("error fixture")
+    monkeypatch.setattr(core.DocumentConverter, "ocr_page", synthetic.FakeOcr())
+    source = synthetic.build(fixture, tmp_path / "in")
+    options = ConvertOptions.from_legacy(**fixture.options)
+    for window in (1, 2):
+        result = doc2md.convert(source, options, execution=Execution(window_pages=window, workers=1))
+        assert result.markdown.encode() == (CASES / name / "output.md").read_bytes(), (name, window)
+
+
+@pytest.mark.parametrize("options", [{}, {"use_pymupdf4llm": False}, {"detect_headers": False}])
+def test_multi_window_documents_match_the_whole_document_reader(tmp_path, options):
+    path = record_pdf(tmp_path / "record.pdf", 15)
+    whole = legacy(path, **options)
+    for window in (1, 2, 4, 32):
+        assert engine(path, window, **options).markdown == whole, window
+    # Heading levels come from the whole document, not from each window.
+    assert re.findall(r"^#+ Section 1\b", whole, re.M)
+
+
+def fake_ocr(name, pages):
+    ocr = synthetic.FakeOcr(fixtures=[])
+    ocr.table = {(name, n): f"Scanned page {n} intake form" for n in pages}
+    return ocr
+
+
+def test_mixed_scanned_record_takes_the_per_page_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(core.DocumentConverter, "ocr_page", fake_ocr("mixed.pdf", {3, 7}))
+    path = record_pdf(tmp_path / "mixed.pdf", 9, scans={3, 7})
+    whole = legacy(path)
+    result = engine(path, 2)
+    assert result.markdown == whole and result.method == "pymupdf"
+    assert "Scanned page 7 intake form" in whole
+
+
+def test_parallel_workers_assemble_in_page_order(tmp_path):
+    path = record_pdf(tmp_path / "record.pdf", 24)
+    serial = engine(path, 2).markdown
+    parallel = engine(path, 2, workers=3)
+    assert parallel.markdown == serial
+    numbers = [int(n) for n in re.findall(r"\[\[PAGE_START: (\d+)\]\]", parallel.markdown)]
+    assert numbers == list(range(1, 25))
+
+
+def test_newline_collapser_and_segments_match_the_joined_text(tmp_path):
+    rng = random.Random(7)
+    for _ in range(300):
+        chunks = ["".join(rng.choice("a\n\n\n") for _ in range(rng.randint(0, 9)))
+                  for _ in range(rng.randint(1, 8))]
+        collapser = NewlineCollapser()
+        streamed = "".join(collapser.feed(c) for c in chunks) + collapser.flush()
+        assert streamed == re.sub(r"\n{3,}", "\n\n", "".join(chunks))
+    result = engine(record_pdf(tmp_path / "r.pdf", 11), 3)
+    segments = list(result.body.segments(4))
+    assert [s[:2] for s in segments] == [(1, 4), (5, 8), (9, 11)]
+    assert "".join(s[2] for s in segments) == result.markdown
+    stream = io.BytesIO()
+    result.write_markdown(stream)
+    assert stream.getvalue().decode() == result.markdown
+    assert collapse_ranges([1201, 1202, 1203, 2877]) == "1201–1203, 2877"
+
+
+# -- cancellation ------------------------------------------------------------
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_cancel_stops_within_a_page_or_two(tmp_path, workers):
+    path = record_pdf(tmp_path / "long.pdf", 240)
+    token = doc2md.CancelToken()
+    cancelled_at = []
+
+    def progress(event):
+        if event.phase == "extract" and event.current >= 8 and not cancelled_at:
+            cancelled_at.append(time.monotonic())
+            threading.Thread(target=token.cancel).start()
+
+    with pytest.raises(doc2md.Cancelled):
+        doc2md.convert(path, progress=progress, cancel=token,
+                       execution=Execution(window_pages=8, workers=workers))
+    latency = time.monotonic() - cancelled_at[0]
+    assert latency < (1.0 if workers == 1 else 3.0), latency
+    time.sleep(.2)
+    assert not [p for p in psutil.Process().children(recursive=True)
+                if "spawn_main" in " ".join(p.cmdline())]
+
+
+# -- resume after SIGKILL (CLI) ----------------------------------------------
+
+def _cli(*args, env):
+    return [sys.executable, "-m", "doc2md", "convert", *map(str, args)], env
+
+
+def test_cli_resume_after_sigkill_gives_the_same_output(tmp_path):
+    path = record_pdf(tmp_path / "record.pdf", 400)
+    data = tmp_path / "data"
+    env = dict(os.environ, DOC2MD_DATA_DIR=str(data))
+    pages = data / "checkpoints" / "pages"
+    cmd = [sys.executable, "-m", "doc2md", "convert", str(path), "-o", str(tmp_path / "out.md"),
+           "--window-pages", "4", "--workers", "1"]
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    deadline = time.monotonic() + 60
+    while len(list(pages.glob("*/w*.json"))) < 3 and time.monotonic() < deadline:
+        time.sleep(.01)
+    proc.send_signal(signal.SIGKILL)
+    proc.wait()
+    assert not (tmp_path / "out.md").exists()
+    run, = [p for p in pages.iterdir() if p.is_dir()]
+    # Plaintext checkpoints are private: 0700 folders and 0600 files.
+    for folder in (data / "checkpoints", pages, run):
+        assert stat.S_IMODE(folder.stat().st_mode) == 0o700, folder
+    files = [p for p in run.iterdir() if p.name != ".lock"]
+    assert files and all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in files)
+    saved = len(list(run.glob("w*.json")))
+
+    resumed = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
+    assert resumed.returncode == 0, resumed.stderr
+    assert re.search(r"Resumed: \d+ pages from checkpoints", resumed.stderr)
+    assert saved >= 3
+    fresh = subprocess.run([*cmd[:6], str(tmp_path / "fresh.md"), *cmd[7:], "--no-checkpoint"],
+                           env=env, capture_output=True, text=True, timeout=120)
+    assert fresh.returncode == 0, fresh.stderr
+    assert (tmp_path / "out.md").read_bytes() == (tmp_path / "fresh.md").read_bytes()
+    assert not [p for p in pages.iterdir() if p.is_dir()]  # cleaned on success
+
+
+# -- volumes -----------------------------------------------------------------
+
+def test_split_volumes_keep_page_numbers_and_index_bates(tmp_path):
+    from doc2md.export import publish_volumes
+    path = record_pdf(tmp_path / "record.pdf", 23)
+    result = engine(path, 4)
+    out = tmp_path / "out"
+    out.mkdir()
+    published = publish_volumes(path, out / "record.md", result.body, 10)
+    names = [p.name for p in published["volumes"]]
+    assert names == ["record.vol01.md", "record.vol02.md", "record.vol03.md"]
+    third = (out / names[2]).read_text()
+    assert re.findall(r"\[\[PAGE_START: (\d+)\]\]", third) == [str(n) for n in range(21, 24)]
+    assert "volume: 3 of 3" in third and "volume_pages: 21-23" in third
+    index = published["index"].read_text()
+    assert "| 1 | record.vol01.md | 1–10 | 10 | SYN0000001–SYN0000010 |" in index
+    assert "| 3 | record.vol03.md | 21–23 | 3 | SYN0000021–SYN0000023 |" in index
+    assert "ok 23, blank 0, failed 0, skipped 0 (total 23)" in index
+    with pytest.raises(FileExistsError):  # never replaces without the export digest
+        publish_volumes(path, out / "record.md", result.body, 10)
+    body = "".join(re.split(r"\n---\n\n", (out / n).read_text(), maxsplit=1)[-1] for n in names)
+    assert all(f"Synthetic visit note {i}.0" in body for i in range(1, 24))
+
+
+def test_page_range_marks_other_pages_skipped(tmp_path):
+    path = record_pdf(tmp_path / "record.pdf", 12)
+    result = doc2md.convert(path, ConvertOptions(page_range=(4, 6)), execution=Execution(workers=1))
+    assert result.page_counts() == {"ok": 3, "blank": 0, "failed": 0, "skipped": 9}
+    assert re.findall(r"\[\[PAGE_START: (\d+)\]\]", result.markdown) == ["4", "5", "6"]
+    assert result.accounting().startswith("12 pages: ok 3")
+
+
+# -- checkpoints ---------------------------------------------------------------
+
+def test_checkpoint_retention_purge_and_live_lock(tmp_path):
+    root = tmp_path / "pages"
+    for key in "abc":
+        run = PageCheckpointStore(root).open(key * 64)
+        run.write_json("manifest.json", {"page_count": 1})
+        run.close()
+    holder = PageCheckpointStore(root).open("b" * 64)
+    holder.lock(wait=False)  # a live conversion
+    past = time.time() - 3 * 86400
+    for key in ("a" * 64, "b" * 64):
+        os.utime(root / key, (past, past))
+    store = PageCheckpointStore(root, retention_days=1)
+    assert store.sweep() == 1  # only the idle expired run
+    assert not store.exists("a" * 64) and store.exists("b" * 64) and store.exists("c" * 64)
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+    assert store.purge() == 1 and store.exists("b" * 64)
+    holder.close()
+    assert store.purge() == 1 and not list(store.keys())
+
+
+def test_checkpoints_refuse_foreign_or_shared_files(tmp_path):
+    store = PageCheckpointStore(tmp_path / "pages")
+    run = store.open("d" * 64)
+    run.write_json("manifest.json", {"page_count": 2})
+    target = tmp_path / "pages" / ("d" * 64) / "manifest.json"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    target.chmod(0o644)
+    assert run.read_json("manifest.json") is None
+    target.chmod(0o600)
+    os.link(target, tmp_path / "extra")
+    assert run.read_json("manifest.json") is None
+    run.discard()
+
+
+# -- APFS clone and fallback ------------------------------------------------------
+
+def test_clone_and_streaming_fallback_give_the_same_identity(tmp_path, monkeypatch):
+    from doc2md import _clone
+    path = record_pdf(tmp_path / "record.pdf", 3)
+    if _clone.available():
+        with open(path, "rb") as source:
+            assert _clone.clone_fd(source.fileno(), tmp_path / "copy.pdf")
+        assert (tmp_path / "copy.pdf").read_bytes() == path.read_bytes()
+        with open(path, "rb") as source, pytest.raises(FileExistsError):
+            _clone.clone_fd(source.fileno(), tmp_path / "copy.pdf")
+    cloned = doc2md.convert(path, execution=Execution(workers=1))
+    monkeypatch.setenv("DOC2MD_NO_CLONE", "1")
+    with open(path, "rb") as source:
+        assert _clone.clone_fd(source.fileno(), tmp_path / "other.pdf") is False
+    copied = doc2md.convert(path, execution=Execution(workers=1))
+    assert copied.source.sha256 == cloned.source.sha256
+    assert copied.markdown == cloned.markdown
+
+
+# -- limits ----------------------------------------------------------------------
+
+def test_default_limits_fit_large_records(monkeypatch):
+    from doc2md.security import Limits
+    for key in ("DOC2MD_MAX_FILE_MB", "DOC2MD_MAX_PAGES"):
+        monkeypatch.delenv(key, raising=False)
+    limits = Limits.from_env()
+    assert (limits.max_file_mb, limits.max_pages) == (4096, 10000)
+    assert limits.max_page_workers >= 1
+    monkeypatch.setenv("DOC2MD_MAX_PAGES", "0")
+    with pytest.raises(ValueError):
+        Limits.from_env()
+
+
+def test_preflight_estimate(tmp_path):
+    path = record_pdf(tmp_path / "mixed.pdf", 10, scans={2, 5})
+    estimate = doc2md.inspect(path).estimate(workers=4)
+    assert estimate["pages"] == 10 and estimate["scanned_pages"] == 2
+    assert estimate["est_seconds"] > 0 and "10 pages" in estimate["summary"]

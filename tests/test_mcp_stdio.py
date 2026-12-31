@@ -150,7 +150,7 @@ def test_stdio_contract_pdf_ocr_resources_and_restart(tmp_path):
                 jsonschema.Draft202012Validator.check_schema(tool[key])
         caps = client.call("get_capabilities")
         assert caps["egress"].startswith("LOCAL ONLY")
-        assert caps["version"] == "3.0.0"
+        assert caps["version"] == "3.1.0a1"
         assert client.call("inspect_document", path="doc.pdf")["page_count"] == 2
         client.call("convert_document", path="doc.pdf", mode="cloud_vision", error="CLOUD_DISABLED")
         client.call("convert_document", path="doc.pdf", ai={"provider": "remote"}, error="INVALID_OPTIONS")
@@ -446,3 +446,62 @@ def test_overwrite_refuses_source_and_nonregular_batch_targets(tmp_path):
         client.call("convert_document", path="ok.txt", output=dict(path="ok.txt", format="txt", overwrite=True),
                     error="OUTPUT_EXISTS")
         assert (root / "ok.txt").read_text() == "synthetic"
+
+
+def _record(path, pages):
+    from .test_engine import record_pdf
+    return record_pdf(path, pages)
+
+
+def test_resume_after_sigkill_reuses_page_checkpoints(tmp_path):
+    root = tmp_path / "cases"
+    root.mkdir()
+    _record(root / "record.pdf", 300)
+    pages = tmp_path / "data/.doc2md-mcp/pages"
+    with session(tmp_path, DOC2MD_MAX_PAGE_WORKERS="1") as client:
+        data = client.call("convert_document", path="record.pdf", 
+                           output={"path": "resumed.md"}, wait_seconds=0)
+        deadline = time.monotonic() + 60
+        while len(list(pages.glob("*/*/w*.json"))) < 2 and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert list(pages.glob("*/*/w*.json"))
+        worker, = [p for p in psutil.Process(client.proc.pid).children() if "spawn_main" in " ".join(p.cmdline())]
+        worker.kill()
+        assert client.wait(data["job_id"])["status"] == "interrupted"
+        assert list(pages.glob("*/*/w*.json"))  # kept for resume
+        client.call("resume_job", job_id=data["job_id"])
+        done = client.wait(data["job_id"])
+        assert done["status"] == "done", done
+        assert not list(pages.glob("*/*/w*.json"))  # cleaned on success
+        fresh = client.wait(client.call("convert_document", path="record.pdf", 
+                                        output={"path": "fresh.md"}, wait_seconds=0)["job_id"])
+        assert fresh["status"] == "done"
+        assert done["files"][0]["page_counts"] == {"ok": 300, "blank": 0, "failed": 0, "skipped": 0}
+    assert (root / "resumed.md").read_bytes() == (root / "fresh.md").read_bytes()
+
+
+def test_split_volumes_and_segmented_reads(tmp_path):
+    root = tmp_path / "cases"
+    root.mkdir()
+    _record(root / "record.pdf", 230)
+    with session(tmp_path) as client:
+        client.call("convert_document", path="record.pdf", 
+                    output={"path": "record.md", "split_pages": 100, "format": "docx"}, error="INVALID_OPTIONS")
+        data = client.call("convert_document", path="record.pdf", 
+                           output={"dir": "vols", "split_pages": 100}, wait_seconds=0)
+        done = client.wait(data["job_id"])
+        assert done["status"] == "done"
+        names = sorted(p.name for p in (root / "vols").iterdir() if not p.name.startswith("."))
+        assert names == ["record.index.md", "record.vol01.md", "record.vol02.md", "record.vol03.md"]
+        assert "201–230" in (root / "vols/record.index.md").read_text()
+        # Page windows read only the stored segments they need; offsets page through all text.
+        page = client.call("read_markdown", job_id=data["job_id"], pages={"start": 150, "end": 151})
+        assert "[[PAGE_START: 150]]" in page["text"] and "[[PAGE_START: 152]]" not in page["text"]
+        offset, chunks, total = 0, [], None
+        while offset is not None:
+            window = client.call("read_markdown", job_id=data["job_id"], offset=offset, max_chars=20000)
+            total = window["total_chars"]
+            chunks.append(window["text"])
+            offset = window.get("next_offset")
+        assert len(chunks) > 1 and total > 20000
+        assert all("[[PAGE_START: %d]]" % n in "".join(chunks) for n in (1, 101, 230))

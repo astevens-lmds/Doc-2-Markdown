@@ -1,0 +1,152 @@
+"""Web app on the page-window engine: path input, volumes, cancel and resume."""
+import io
+import os
+import time
+import zipfile
+from pathlib import Path
+
+import pytest
+
+import app
+import doc2md
+from .test_api import finished, submit, web  # noqa: F401  (fixture)
+from .test_engine import record_pdf
+
+
+@pytest.fixture(autouse=True)
+def serial_pages(monkeypatch):
+    monkeypatch.setenv("DOC2MD_PAGE_WORKERS", "1")
+
+
+def settled(web, job_id, seconds=120):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        state = web.get("/api/convert/status/" + job_id).json
+        if state["status"] in ("done", "partial", "error"):
+            return state
+        time.sleep(.05)
+    pytest.fail("job did not finish")
+
+
+def allow(web, *roots):
+    return web.post("/api/config", json={"input_roots": [str(r) for r in roots]})
+
+
+def by_path(web, path, **options):
+    return web.post("/api/convert", data={"path": str(path), **options})
+
+
+def test_input_roots_setting_refuses_broad_or_missing_folders(web, tmp_path):
+    for value in (["/"], [str(Path.home())], ["relative/folder"], [str(tmp_path / "missing")],
+                  [7], "not-a-list", [str(tmp_path)] * 21):
+        assert web.post("/api/config", json={"input_roots": value}).status_code == 400, value
+    assert web.get("/api/config").json["input_roots"] == []
+    assert allow(web, tmp_path).status_code == 200
+    assert web.get("/api/config").json["input_roots"] == [str(tmp_path.resolve())]
+
+
+def test_path_input_is_confined_to_allowed_folders(web, tmp_path):
+    root, outside = tmp_path / "records", tmp_path / "outside"
+    (root / "nested").mkdir(parents=True)
+    outside.mkdir()
+    pdf = record_pdf(root / "nested" / "record.pdf", 3)
+    secret = record_pdf(outside / "secret.pdf", 1)
+    assert by_path(web, pdf).status_code == 400  # path input off until a folder is allowed
+    assert allow(web, root).status_code == 200
+    (root / "link.pdf").symlink_to(secret)
+    (root / "inner-link.pdf").symlink_to(pdf)
+    (root / "dir-link").symlink_to(outside, target_is_directory=True)
+    os.mkfifo(root / "pipe.pdf")
+    os.link(pdf, root / "hardlink.pdf")
+    started = time.monotonic()
+    for denied in (secret, root / "link.pdf", root / "inner-link.pdf", root / "dir-link" / "secret.pdf",
+                   root / "nested" / ".." / ".." / "outside" / "secret.pdf", root / "pipe.pdf",
+                   root / "hardlink.pdf", root, "nested/record.pdf", root / "missing.pdf"):
+        response = by_path(web, denied)
+        assert response.status_code == 400, denied
+        assert str(tmp_path) not in response.text
+    assert time.monotonic() - started < 5  # the FIFO never blocks
+    assert not app._JOBS and not [p for p in app.TEMP_DIR.iterdir() if not p.name.startswith(".")]
+
+    (root / "hardlink.pdf").unlink()
+    job = by_path(web, pdf).json["job_id"]
+    state = finished(web, job)
+    assert state["status"] == "done" and state["input_name"] == "record.pdf"
+    assert str(tmp_path) not in str(state)
+    upload = submit(web, "record.pdf", pdf.read_bytes()).json["job_id"]
+    assert finished(web, upload)["status"] == "done"
+    assert web.get("/api/download?job_id=" + job).data == web.get("/api/download?job_id=" + upload).data
+    assert not (app.TEMP_DIR / job / "record.pdf").exists()  # input copy removed on success
+    assert pdf.exists()  # the original is never touched
+
+
+def test_preflight_inspect_by_path(web, tmp_path):
+    record_pdf(tmp_path / "record.pdf", 12)
+    assert web.post("/api/inspect", json={"path": str(tmp_path / "record.pdf")}).status_code == 400
+    allow(web, tmp_path)
+    data = web.post("/api/inspect", json={"path": str(tmp_path / "record.pdf")}).json
+    assert data["pages"] == 12 and data["text_pages"] == 12 and "12 pages" in data["summary"]
+    assert data["over_limit"] is False and str(tmp_path) not in str(data)
+    assert not list(app.TEMP_DIR.glob(".inspect-*"))
+
+
+def test_split_volumes_download_as_zip(web, tmp_path):
+    allow(web, tmp_path)
+    pdf = record_pdf(tmp_path / "record.pdf", 12)
+    assert by_path(web, pdf, split_pages="5", use_ai="true").status_code == 400
+    assert by_path(web, pdf, split_pages="x").status_code == 400
+    assert submit(web, "note.txt", split_pages="5").status_code == 400
+    job = by_path(web, pdf, split_pages="5").json["job_id"]
+    state = finished(web, job)
+    assert state["volumes"] == ["record.index.md", "record.vol01.md", "record.vol02.md", "record.vol03.md"]
+    assert state["accounting"].startswith("12 pages: ok 12")
+    response = web.get(f"/api/download?part=volumes&job_id={job}")
+    assert response.headers["Content-Disposition"].endswith("record.volumes.zip")
+    with zipfile.ZipFile(io.BytesIO(response.data)) as bundle:
+        assert sorted(bundle.namelist()) == sorted(state["volumes"])
+        index = bundle.read("record.index.md").decode()
+        third = bundle.read("record.vol03.md").decode()
+    assert "| 3 | record.vol03.md | 11–12 | 2 | SYN0000011–SYN0000012 |" in index
+    assert "[[PAGE_START: 11]]" in third and "[[PAGE_START: 10]]" not in third
+    assert "Synthetic visit note 12.0" in web.get("/api/download?job_id=" + job).text
+
+
+def test_cancel_then_resume_gives_the_same_output(web, tmp_path):
+    allow(web, tmp_path)
+    pdf = record_pdf(tmp_path / "long.pdf", 240)
+    job = by_path(web, pdf).json["job_id"]
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        state = web.get("/api/convert/status/" + job).json
+        if state.get("percent", 0) > 15:
+            break
+        time.sleep(.01)
+    assert web.post(f"/api/jobs/{job}/cancel").status_code == 200
+    state = settled(web, job)
+    assert state["status"] == "error" and state["resumable"] and "Resume" in state["error"]
+    folder = app.TEMP_DIR / job
+    assert (folder / "long.pdf").is_file() and list((folder / "pages").glob("*/w*.json"))
+    assert web.post(f"/api/jobs/{job}/cancel").status_code == 409
+
+    # A restart keeps it resumable.
+    app._JOBS.clear()
+    app.restore_jobs()
+    assert app._get_job(job)["resumable"]
+    assert web.post(f"/api/jobs/{job}/resume").status_code == 200
+    state = settled(web, job)
+    assert state["status"] == "done" and not state["resumable"]
+    assert not (folder / "long.pdf").exists() and not list((folder / "pages").glob("*/w*.json"))
+    assert web.post(f"/api/jobs/{job}/resume").status_code == 409
+    expected = doc2md.convert(pdf, execution=doc2md.Execution(workers=1)).markdown
+    assert web.get("/api/download?job_id=" + job).text == expected
+    assert web.delete("/api/jobs/" + job).status_code == 200 and not folder.exists()
+
+
+def test_page_limit_is_not_resumable(web, tmp_path, monkeypatch):
+    monkeypatch.setenv("DOC2MD_MAX_PAGES", "2")
+    pdf = record_pdf(tmp_path / "record.pdf", 3)
+    job = submit(web, "record.pdf", pdf.read_bytes()).json["job_id"]
+    state = finished(web, job)
+    assert state["status"] == "error" and not state["resumable"] and "limit is 2" in state["error"]
+    assert not (app.TEMP_DIR / job / "record.pdf").exists()
+    assert web.post(f"/api/jobs/{job}/resume").status_code == 409
