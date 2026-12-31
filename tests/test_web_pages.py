@@ -28,6 +28,23 @@ def settled(web, job_id, seconds=120):
     pytest.fail("job did not finish")
 
 
+RESTART = (
+    "import json, app\n"
+    "print(json.dumps({k: {f: v.get(f) for f in ('status', 'resumable', 'error', 'failed_pages')}\n"
+    "                  for k, v in app._JOBS.items()}))\n")
+
+
+def fresh_server_jobs():
+    """Import the web app in a new interpreter on the same data folder; return its restored jobs."""
+    import json
+    import subprocess
+    import sys
+    done = subprocess.run([sys.executable, "-c", RESTART], cwd=Path(app.__file__).parent, capture_output=True,
+                          text=True, timeout=120, env=dict(os.environ, DOC2MD_DATA_DIR=str(app.TEMP_DIR.parent)))
+    assert done.returncode == 0, done.stderr[-2000:]
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
 def allow(web, *roots):
     return web.post("/api/config", json={"input_roots": [str(r) for r in roots]})
 
@@ -128,7 +145,9 @@ def test_cancel_then_resume_gives_the_same_output(web, tmp_path):
     assert (folder / "long.pdf").is_file() and list((folder / "pages").glob("*/w*.json"))
     assert web.post(f"/api/jobs/{job}/cancel").status_code == 409
 
-    # A restart keeps it resumable.
+    # A restart keeps it resumable: a fresh interpreter imports the app with this data folder.
+    restarted = fresh_server_jobs()
+    assert restarted[job]["status"] == "error" and restarted[job]["resumable"], restarted[job]
     app._JOBS.clear()
     app.restore_jobs()
     assert app._get_job(job)["resumable"]

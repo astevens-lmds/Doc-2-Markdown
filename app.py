@@ -396,10 +396,6 @@ def restore_jobs():
             app.logger.warning("Unable to restore or expire a job")
 
 
-if _SERVER:
-    restore_jobs()
-
-
 def _set_job(job_id, **patch):
     with _JOBS_LOCK:
         state = _JOBS.setdefault(job_id, {"job_id": job_id})
@@ -1077,6 +1073,12 @@ def download():
         return jsonify(error="Unknown output"), 404
     name = Path(state["filename"]).stem + ".volumes.zip" if volumes else state["filename"]
     return send_file(output, download_name=name, as_attachment=True)
+
+
+# Restore last: restore_jobs needs every helper above (for example _job_input),
+# so it must never run halfway through the module.
+if _SERVER:
+    restore_jobs()
 
 
 if __name__ == '__main__':
