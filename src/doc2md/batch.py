@@ -9,8 +9,12 @@ Output-safety rules from v2.4.2/2.4.3 hold unchanged:
 * only a dedicated child destination may lie inside the input tree: with any
   other destination (for example an ancestor, ``-o .`` from the parent) a plan
   whose target re-enters the input tree is refused before any work starts;
-* only the selected destination, and outputs a previous default run verifiably
-  generated, are left out of the inputs; every other source is converted;
+* only the selected destination, and exports an earlier run verifiably
+  published, are left out of the inputs; every other source is converted. Each
+  run records what it published, with SHA-256, in ``.doc2md-exports.json`` in
+  its destination; a file is an export only if such a manifest in one of its
+  folders lists it with its current bytes. Left-out exports are reported;
+  stems and folder names prove nothing;
 * the whole plan is validated before any work starts: case-insensitive name
   collisions and outputs that are hard links to inputs stop the run;
 * existing outputs are skipped unless ``--overwrite`` is given, and a partial
@@ -20,8 +24,12 @@ Output-safety rules from v2.4.2/2.4.3 hold unchanged:
   (hard link, or an exclusive create on exFAT/FAT/SMB), see ``publish_output``.
 """
 import argparse
+import hashlib
 import json
+import os
+import stat
 import sys
+import tempfile
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -141,18 +149,91 @@ def partial_path(target):
     return target.with_name(f"{target.stem}.partial{target.suffix}")
 
 
-def _generated_by_default_run(path, root, default_tree, extensions):
-    """True for ``<input>/markdown/<rel>/<stem>.<out>`` whose source
-    ``<input>/<rel>/<stem>.<ext>`` exists: an export a default run wrote."""
-    if path.suffix.lower() not in OUTPUT_SUFFIX.values():
-        return False
+MANIFEST = ".doc2md-exports.json"
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _sha256(path):
+    """SHA-256 of a regular file, never read through a link."""
+    fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise OSError("not a regular file")
+        digest = hashlib.sha256()
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def read_manifest(folder) -> dict:
+    """``{relative output path: sha256}`` from the doc2md manifest in ``folder``.
+
+    The manifest lists the files a batch run published there. A missing,
+    linked or malformed manifest vouches for nothing.
+    """
     try:
-        relative = path.resolve().relative_to(Path(default_tree).resolve())
-    except ValueError:
-        return False
-    folder = Path(root) / relative.parent
-    return any((folder / (path.stem + ext)).is_file() and not is_within(folder / (path.stem + ext), default_tree)
-               for ext in extensions if ext != path.suffix.lower())
+        fd = os.open(Path(folder) / MANIFEST, os.O_RDONLY | _NOFOLLOW)
+    except OSError:
+        return {}
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return {}
+            data = json.loads(stream.read(16 << 20))
+    except (OSError, ValueError):
+        return {}
+    files = data.get("files") if isinstance(data, dict) and data.get("doc2md_exports") == 1 else None
+    if not isinstance(files, dict):
+        return {}
+    return {rel: entry["sha256"] for rel, entry in files.items()
+            if isinstance(rel, str) and isinstance(entry, dict) and isinstance(entry.get("sha256"), str)}
+
+
+def record_exports(output_root, published) -> None:
+    """Add ``{relative path: sha256}`` to the manifest in ``output_root``.
+
+    Staged in a private exclusive temporary file and renamed into place, so a
+    link planted at the manifest name is replaced, never followed.
+    """
+    if not published:
+        return
+    output_root = Path(output_root)
+    files = {rel: {"sha256": digest} for rel, digest in read_manifest(output_root).items()}
+    files.update({rel: {"sha256": digest} for rel, digest in published.items()})
+    payload = json.dumps({"doc2md_exports": 1, "files": dict(sorted(files.items()))}, indent=1)
+    fd, staged = tempfile.mkstemp(prefix=".doc2md-exports-", suffix=".tmp", dir=output_root)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+        os.replace(staged, output_root / MANIFEST)
+    except BaseException:
+        try:
+            os.unlink(staged)
+        except OSError:
+            pass
+        raise
+
+
+def _verified_export(path, root, manifests) -> bool:
+    """True if a doc2md manifest in a folder between ``path`` and ``root``
+    lists ``path`` with the SHA-256 of its current bytes: an unmodified export
+    of an earlier run. Stems and folder names prove nothing."""
+    folder, root = path.parent, Path(root)
+    digest = None
+    while True:
+        if folder not in manifests:
+            manifests[folder] = read_manifest(folder)
+        expected = manifests[folder].get(path.relative_to(folder).as_posix())
+        if expected is not None:
+            try:
+                digest = digest or _sha256(path)
+            except OSError:
+                return False
+            if digest == expected:
+                return True
+        if folder == root or folder == folder.parent:
+            return False
+        folder = folder.parent
 
 
 def run(input_dir, output=None, output_format="markdown", recursive=False, workers=1,
@@ -179,17 +260,21 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
     child_destination = is_within(output_root, root)
     if child_destination:
         files = [f for f in files if not is_within(f, output_root)]
-    default_tree = root / "markdown"
-    if output and default_tree.is_dir() and not is_within(root, default_tree):
-        # A previous default run's exports (a .txt or .docx beside its source's
-        # stem) are not input. Genuine documents in that folder still are.
-        files = [f for f in files if not (is_within(f, default_tree) and _generated_by_default_run(
-            f, root, default_tree, SUPPORTED_EXTENSIONS))]
+    # Earlier runs' exports (a .txt or .docx in a previous destination inside
+    # the input) are not input, but only when a doc2md manifest lists them with
+    # their current bytes. Anything unverified is converted; nothing is guessed.
+    manifests, exports = {}, []
+    for f in files:
+        if _verified_export(f, root, manifests):
+            exports.append(f)
+            print(f"Leaving out previous doc2md export: {f}", file=out)
+    files = [f for f in files if f not in exports]
 
     if not files:
         print(f"No convertible files found in: {input_dir}", file=out)
         if as_json:
-            print(json.dumps({"results": [], "succeeded": 0, "failed": 0, "skipped": 0}))
+            print(json.dumps({"results": [], "succeeded": 0, "failed": 0, "skipped": [],
+                              "exports": [str(f) for f in exports]}))
         return 0
 
     print(f"Found {len(files)} file(s) to convert", file=out)
@@ -241,24 +326,35 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
         return convert_file(str(source), destination(source), output_format,
                             options=options, overwrite=overwrite)
 
-    # Convert
+    # Convert. Every published file goes into the destination's manifest, so a
+    # later run can verify it as an export rather than guess.
     results = []
-    if workers > 1:
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = {executor.submit(one, f): f for f in files}
-            for future in as_completed(futures):
-                r = future.result()
-                results.append(r)
-                status = '✓' if r['status'] == 'success' else '✗'
-                print(f"  {status} {Path(r['input']).name} ({r['elapsed']}s)"
-                      + (f" - {r['error']}" if r['error'] else ""), file=out)
-    else:
-        for f in files:
-            r = one(f)
-            results.append(r)
-            status = '✓' if r['status'] == 'success' else '✗'
-            print(f"  {status} {f.name} ({r['elapsed']}s)"
-                  + (f" - {r['error']}" if r['error'] else ""), file=out)
+    published = {}
+
+    def finished(r):
+        results.append(r)
+        status = '✓' if r['status'] == 'success' else '✗'
+        print(f"  {status} {Path(r['input']).name} ({r['elapsed']}s)"
+              + (f" - {r['error']}" if r['error'] else ""), file=out)
+        if r["output"]:
+            try:
+                published[Path(r["output"]).relative_to(output_root).as_posix()] = _sha256(r["output"])
+            except (OSError, ValueError):
+                pass
+    try:
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = {executor.submit(one, f): f for f in files}
+                for future in as_completed(futures):
+                    finished(future.result())
+        else:
+            for f in files:
+                finished(one(f))
+    finally:
+        try:
+            record_exports(output_root, published)
+        except OSError as error:
+            print(f"Warning: could not update {MANIFEST}: {error.strerror or error}", file=sys.stderr)
 
     for result in results:
         for warning in result["warnings"]:
@@ -273,7 +369,8 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
           file=out)
     if as_json:
         print(json.dumps({"results": results, "skipped": skipped_paths, "succeeded": success,
-                          "failed": failed, "elapsed": round(total_time, 2)}, ensure_ascii=False))
+                          "failed": failed, "exports": [str(f) for f in exports],
+                          "elapsed": round(total_time, 2)}, ensure_ascii=False))
     return 0 if failed == 0 else 1
 
 

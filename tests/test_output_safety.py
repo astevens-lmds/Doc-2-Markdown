@@ -85,7 +85,8 @@ def test_markdown_link_to_the_input_root(tmp_path, capsys):
     code, out, _ = run(capsys, "batch", folder, "-r", "-o", tmp_path / "out", "--json")
     data = json.loads(out)
     assert code == 0 and data["succeeded"] == 2
-    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["note.md", "record.md"]
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == [
+        ".doc2md-exports.json", "note.md", "record.md"]
 
 
 # --- high 6: batch must not drop sources -------------------------------------------
@@ -95,14 +96,17 @@ def test_sources_in_a_markdown_folder_are_converted(tmp_path, capsys):
     build("text_pdf", folder / "markdown")          # a genuine PDF the user filed there
     build("scan_pdf", folder)
     build("note_txt", folder / "markdown" / "memos")  # a genuine TXT, no matching source
-    exported = folder / "markdown" / "scan.txt"      # a previous default run's TXT export
-    exported.write_text("exported text of scan.pdf")
+    # A previous default run's TXT export, recorded in that folder's manifest.
+    assert run(capsys, "batch", folder, "-e", ".pdf", "-f", "txt")[0] == 0
+    exported = folder / "markdown" / "scan.txt"
+    before = exported.read_text()
     code, out, _ = run(capsys, "batch", folder, "-r", "-o", tmp_path / "out", "-e", ".pdf", ".txt", "--json")
     data = json.loads(out)
     converted = sorted(os.path.relpath(r["input"], folder) for r in data["results"])
     assert code == 0 and converted == ["markdown/memos/note.txt", "markdown/record.pdf", "scan.pdf"]
+    assert [os.path.relpath(p, folder) for p in data["exports"]] == ["markdown/scan.txt"]
     assert (tmp_path / "out" / "markdown" / "record.md").is_file()
-    assert exported.read_text() == "exported text of scan.pdf"
+    assert exported.read_text() == before
 
 
 def test_only_the_selected_destination_is_excluded(tmp_path, capsys):
@@ -177,3 +181,55 @@ def test_ancestor_output_root_outside_the_input_tree_is_allowed(tmp_path, capsys
     code, _, _ = run(capsys, "batch", "cases", "-o", ".")
     assert code == 0 and (tmp_path / "note.md").is_file()
     assert sorted(p.name for p in (tmp_path / "cases").iterdir()) == ["note.txt"]
+
+
+# --- PR #9 re-review, high 6: provenance is verified, never guessed from stems ------
+
+def test_an_authored_file_sharing_a_source_stem_is_converted(tmp_path, capsys):
+    # record.pdf and an independently authored markdown/record.txt: the TXT is
+    # a source, not an export, because no doc2md manifest vouches for it.
+    folder = tmp_path / "case"
+    build("text_pdf", folder)
+    authored = folder / "markdown" / "record.txt"
+    authored.parent.mkdir()
+    authored.write_text("Counsel's own notes on the record.\n")
+    code, out, _ = run(capsys, "batch", folder, "-r", "-e", ".txt", "-o", tmp_path / "out", "--json")
+    data = json.loads(out)
+    assert code == 0 and [os.path.relpath(r["input"], folder) for r in data["results"]] == [
+        "markdown/record.txt"]
+    assert data["exports"] == [] and data["skipped"] == []
+    assert "Counsel's own notes" in (tmp_path / "out" / "markdown" / "record.md").read_text()
+
+
+def test_a_verified_same_format_export_is_left_out_and_reported(tmp_path, capsys):
+    # A real default TXT-to-TXT export: note.txt -> markdown/note.txt.
+    folder = tmp_path / "case"
+    build("note_txt", folder)
+    assert run(capsys, "batch", folder, "-f", "txt")[0] == 0
+    export = folder / "markdown" / "note.txt"
+    assert export.is_file()
+    code, out, err = run(capsys, "batch", folder, "-r", "-o", tmp_path / "out", "--json")
+    data = json.loads(out)
+    assert code == 0 and [os.path.basename(r["input"]) for r in data["results"]] == ["note.txt"]
+    assert data["results"][0]["input"] == str(folder / "note.txt")
+    assert data["exports"] == [str(export)] and "previous doc2md export" in err
+    # Once edited, it is no longer the verified export: it is converted.
+    export.write_text(export.read_text() + "Reviewer addendum.\n")
+    code, out, _ = run(capsys, "batch", folder, "-r", "-o", tmp_path / "out2", "--json")
+    data = json.loads(out)
+    assert code == 0 and data["exports"] == []
+    assert sorted(os.path.relpath(r["input"], folder) for r in data["results"]) == [
+        "markdown/note.txt", "note.txt"]
+
+
+def test_a_linked_manifest_is_ignored(tmp_path, capsys):
+    folder = tmp_path / "case"
+    build("note_txt", folder)
+    assert run(capsys, "batch", folder, "-f", "txt")[0] == 0
+    manifest = folder / "markdown" / ".doc2md-exports.json"
+    elsewhere = tmp_path / "manifest.json"
+    manifest.rename(elsewhere)
+    manifest.symlink_to(elsewhere)
+    code, out, _ = run(capsys, "batch", folder, "-r", "-o", tmp_path / "out", "--json")
+    data = json.loads(out)
+    assert code == 0 and data["exports"] == [] and len(data["results"]) == 2
