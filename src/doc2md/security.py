@@ -3,9 +3,11 @@ import hashlib
 import html
 import json
 import os
+import re
+import shutil
 import stat
 import tempfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,6 +42,40 @@ def private_dir(path):
             or info.st_mode & 0o077):
         raise PathDenied()
     return path.resolve(strict=True)
+
+
+@contextmanager
+def _directory_lock(path, *, nonblocking=False):
+    import fcntl
+
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _snapshot_folder(private):
+    # Serialize creation and locking with sweepers from other stdio sessions.
+    # The OS releases the directory lock even on SIGKILL.
+    with ExitStack() as stack:
+        with _directory_lock(private):
+            folder = Path(tempfile.mkdtemp(dir=private))
+            stack.enter_context(_directory_lock(folder))
+            stack.callback(shutil.rmtree, folder)
+        yield folder
+
+
+def sweep_snapshots(private):
+    """Remove only abandoned TemporaryDirectory copies in our private store."""
+    with _directory_lock(private):
+        for folder in private.iterdir():
+            if re.fullmatch(r"tmp[a-z0-9_]{8}", folder.name):
+                # Skip live snapshots, links and folders already cleaned by a worker.
+                with suppress(OSError), _directory_lock(folder, nonblocking=True):
+                    shutil.rmtree(folder)
 
 
 def private_file(path):
@@ -206,7 +242,7 @@ class PathPolicy:
             raise PathDenied()
         with self.directory(path.parent) as parent:
             fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        with os.fdopen(fd, "rb") as source, tempfile.TemporaryDirectory(dir=self.private) as folder:
+        with os.fdopen(fd, "rb") as source, _snapshot_folder(self.private) as folder:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise PathDenied()

@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import select
+import signal
 import shutil
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import jsonschema
+import psutil
 import pymupdf
 import pytest
 
@@ -77,7 +79,7 @@ class Wire:
 
 
 @contextmanager
-def session(tmp_path, roots=None, **settings):
+def session(tmp_path, roots=None, *, killed=False, **settings):
     root = tmp_path / "cases"
     for sub in ("home", "tmp", "cases", "probe"):
         (tmp_path / sub).mkdir(exist_ok=True)
@@ -115,7 +117,7 @@ sys.addaudithook(audit)
         finally:
             proc.stdin.close()
             try:
-                assert proc.wait(timeout=90) == 0
+                assert proc.wait(timeout=90) == (-signal.SIGKILL if killed else 0)
             finally:
                 if proc.poll() is None:
                     proc.kill()
@@ -348,3 +350,42 @@ def test_ocr_info_is_separate_from_conversion_warnings(tmp_path):
             assert [(i["code"], i["page"]) for i in data["info"]] == [("ocr_text_layer", 2)]
             assert [(w["code"], w["page"]) for w in data["warnings"] if "page" in w] == [
                 ("POSSIBLE_FAILED_REDACTION", 3), ("POSSIBLE_FAILED_REDACTION", 4)]
+
+
+def test_workers_exit_when_only_stdio_parent_dies(tmp_path):
+    root = tmp_path / "cases"
+    root.mkdir()
+    (root / "a.txt").write_text("synthetic")
+    with session(tmp_path, killed=True) as client:
+        client.call("convert_document", path="a.txt")
+        children = psutil.Process(client.proc.pid).children()
+        assert children
+        try:
+            client.proc.kill()
+            client.proc.wait(timeout=5)
+            _, live = psutil.wait_procs(children, timeout=5)
+            assert not live
+        finally:
+            for child in children:
+                if child.is_running():
+                    child.kill()
+
+
+def test_killed_worker_scrubs_plaintext_and_reports_crash(tmp_path, capfd):
+    root = tmp_path / "cases"
+    root.mkdir()
+    make_pdf(root / "sensitive.pdf", count=30)
+    private = tmp_path / "data/.doc2md-mcp"
+    with session(tmp_path) as client:
+        data = client.call("convert_document", path="sensitive.pdf", mode="force_ocr", wait_seconds=0)
+        deadline = time.monotonic() + 10
+        while not list(private.rglob("sensitive.pdf")) and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert list(private.rglob("sensitive.pdf"))
+        worker, = [p for p in psutil.Process(client.proc.pid).children() if "spawn_main" in " ".join(p.cmdline())]
+        worker.kill()
+        assert client.wait(data["job_id"])["status"] == "interrupted"
+        assert not list(private.rglob("sensitive.pdf"))
+        err = capfd.readouterr().err
+        assert "WORKER_INTERRUPTED" in err and "sensitive.pdf" not in err
+        assert client.call("inspect_document", path="sensitive.pdf")["page_count"] == 30

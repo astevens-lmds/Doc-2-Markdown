@@ -7,6 +7,7 @@ import multiprocessing
 import os
 import sqlite3
 import sys
+import threading
 import time
 import uuid
 from concurrent.futures import ProcessPoolExecutor
@@ -17,7 +18,7 @@ from pathlib import Path
 import psutil
 
 from .errors import Cancelled, Doc2MdError, InvalidOptions
-from .security import private_dir, private_file
+from .security import private_dir, private_file, sweep_snapshots
 
 ACTIVE = ("queued", "running")
 RESUMABLE = ("cancelled", "interrupted", "error")
@@ -50,6 +51,7 @@ def _owns_job(pid, started):
 class JobStore:
     def __init__(self, data_root):
         self.folder = private_dir(Path(data_root) / ".doc2md-mcp")
+        sweep_snapshots(self.folder)
         self.db = self.folder / "jobs.sqlite3"
         os.close(private_file(self.db))
         with self.connect() as db:
@@ -71,6 +73,25 @@ class JobStore:
                 if not _owns_job(row["owner"], row["owner_start"]):
                     db.execute("UPDATE jobs SET status='interrupted',updated=? WHERE id=?",
                                (time.time(), row["id"]))
+
+            self._expire(db)
+
+    @staticmethod
+    def _expire(db):
+        from . import config
+
+        try:
+            days = config.load_config()["retention_days"]
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            return  # Unreadable settings must never cause deletion.
+        if type(days) is not int or not 1 <= days <= 365:
+            return
+        cutoff = time.time() - days * 86400
+        db.execute("PRAGMA secure_delete=ON")
+        expired = db.execute("SELECT id FROM jobs WHERE updated < ? AND status NOT IN ('running','queued')",
+                             (cutoff,)).fetchall()
+        db.executemany("DELETE FROM files WHERE job=?", expired)
+        db.executemany("DELETE FROM jobs WHERE id=?", expired)
 
     @contextmanager
     def connect(self):
@@ -264,6 +285,13 @@ def _local_network(event, args):
         raise PermissionError("External network disabled")
 
 
+def _watch_parent():
+    # The spawn sentinel closes even if only the server PID is killed. Workers
+    # blocked in the executor queue would otherwise keep the tracker alive.
+    multiprocessing.parent_process().join()
+    os._exit(1)
+
+
 def _worker():
     # Discard native-library diagnostics too. They can contain document fragments.
     with open(os.devnull, "wb") as sink:
@@ -272,6 +300,7 @@ def _worker():
     logging.disable(logging.CRITICAL)
     os.umask(0o077)
     sys.addaudithook(_local_network)
+    threading.Thread(target=_watch_parent, daemon=True).start()
 
 
 class Runner:
@@ -293,7 +322,18 @@ class Runner:
             return self.pool.submit(func, *args)
 
     async def call(self, func, *args):
-        return await asyncio.wrap_future(self._submit(func, *args))
+        try:
+            return await asyncio.wrap_future(self._submit(func, *args))
+        except BrokenProcessPool:
+            self._interrupted()
+            raise
+
+    def _interrupted(self):
+        try:
+            sweep_snapshots(self.store.folder)
+            os.write(2, b"doc2md-mcp: WORKER_INTERRUPTED\n")
+        except OSError:
+            pass
 
     def start(self, policy, spec=None, job_id=None):
         if job_id:
@@ -304,6 +344,7 @@ class Runner:
 
         def finished(future):
             if future.cancelled() or future.exception():
+                self._interrupted()
                 self.store.update(job_id, "interrupted")
 
         self._submit(_run, self.store, job_id, policy, self.egress, os.getpid()).add_done_callback(finished)
