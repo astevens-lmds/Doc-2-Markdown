@@ -816,7 +816,7 @@ class DocumentConverter:
             'page_count': page_count
         }
 
-    def extract_tables_pdfplumber(self, pdf_path, progress_callback=None, check_cancel=None):
+    def extract_tables_pdfplumber(self, pdf_path, progress_callback=None, check_cancel=None, warnings=None):
         """Extract tables using pdfplumber with optimized parameters (2025 best practices).
 
         Uses tuned table detection settings for higher accuracy:
@@ -882,9 +882,9 @@ class DocumentConverter:
                                 valid_tables.append(table)
                         if valid_tables:
                             tables_by_page[page_num] = valid_tables
-        except Exception as e:
-            print(f"Table extraction warning: {e}")
-            pass
+        except Exception:
+            if warnings is not None:
+                warnings.append("PDF table extraction stopped early. Check the original tables.")
         return tables_by_page
 
     def extract_text_tika(self, pdf_path):
@@ -903,7 +903,7 @@ class DocumentConverter:
             raise ValueError("Local Tika returned no text")
         return re.sub(r'\n{3,}', '\n\n', parsed["content"]).strip()
 
-    def extract_tables_tabula(self, pdf_path, total_pages, progress_callback=None, check_cancel=None):
+    def extract_tables_tabula(self, pdf_path, total_pages, progress_callback=None, check_cancel=None, warnings=None):
         """Extract tables using Tabula-py."""
         if not HAS_TABULA:
             return {}
@@ -940,11 +940,11 @@ class DocumentConverter:
                         if page_tables:
                             tables_by_page[page_num - 1] = page_tables
                 except Exception:
-                    continue
-                    
-        except Exception as e:
-            print(f"Tabula extraction warning: {e}")
-            pass
+                    if warnings is not None:
+                        warnings.append(f"Page {page_num}: Tabula could not extract tables.")
+        except Exception:
+            if warnings is not None:
+                warnings.append("Tabula table extraction stopped early. Check the original tables.")
         return tables_by_page
 
     def table_to_markdown(self, table):
@@ -1295,16 +1295,19 @@ class DocumentConverter:
             metadata = self.extract_metadata(pdf_path)
 
         # Extract tables
+        warnings = []
         tables_by_page = {}
         if use_tables and not pymupdf4llm_result:
             if use_tabula and HAS_TABULA:
                 if progress_callback:
                     progress_callback(0, total_pages, "Detecting tables with Tabula...")
-                tables_by_page = self.extract_tables_tabula(pdf_path, total_pages, progress_callback, check_cancel)
+                tables_by_page = self.extract_tables_tabula(
+                    pdf_path, total_pages, progress_callback, check_cancel, warnings)
             elif HAS_PDFPLUMBER:
                 if progress_callback:
                     progress_callback(0, total_pages, "Detecting tables...")
-                tables_by_page = self.extract_tables_pdfplumber(pdf_path, progress_callback, check_cancel)
+                tables_by_page = self.extract_tables_pdfplumber(
+                    pdf_path, progress_callback, check_cancel, warnings)
 
         # Create images directory if extracting images
         images_dir = None
@@ -1317,7 +1320,6 @@ class DocumentConverter:
         total_output_tokens = 0
 
         failed_pages = []
-        warnings = []
         # Tika Logic
         tika_content = None
         if use_tika:
@@ -1400,7 +1402,7 @@ class DocumentConverter:
                         with open(image_path, "xb") as img_file:
                             img_file.write(image_bytes)
                     except Exception:
-                        pass
+                        warnings.append(f"Page {number}: could not extract image {img_idx + 1}.")
 
         doc.close()
 
@@ -1493,7 +1495,24 @@ class DocumentConverter:
             if meta:
                 content.append("---\n" + "\n".join(meta) + "\n---\n")
 
-            for para in doc.paragraphs:
+            from docx.table import Table
+
+            def cell_text(cell):
+                # Keep nested rows inside the parent cell instead of losing them.
+                parts = []
+                for block in cell.iter_inner_content():
+                    if isinstance(block, Table):
+                        parts.extend(" / ".join(cell_text(c) for c in row.cells) for row in block.rows)
+                    else:
+                        parts.append(block.text.strip().replace("|", r"\|"))
+                return "<br>".join(part for part in parts if part)
+
+            for para in doc.iter_inner_content():
+                if isinstance(para, Table):
+                    rows = [[""] * row.grid_cols_before + [cell_text(c) for c in row.cells]
+                            + [""] * row.grid_cols_after for row in para.rows]
+                    content.append(self.table_to_markdown(rows))
+                    continue
                 text = para.text.strip()
                 if not text:
                     continue
@@ -1515,11 +1534,6 @@ class DocumentConverter:
                 else:
                     content.append(text)
 
-            # Handle tables (naive approach: append them at the end or inline? 
-            # DOCX structure is complex, this extracts tables separately or we need to iterate elements in order.
-            # python-docx doesn't easily give document order of all elements mixed.
-            # Simplified: just append text for now. Detailed reconstruction is complex.)
-            
             return "\n\n".join(content), {'input_tokens': 0, 'output_tokens': 0}
 
         except Exception as e:
@@ -1613,6 +1627,7 @@ class DocumentConverter:
             book = epub_module.read_epub(epub_path)
             content = []
             toc_content = []
+            warnings = []
             footnotes = {}
             image_refs = []
 
@@ -1687,7 +1702,7 @@ class DocumentConverter:
                     toc_content.append("\n---\n")
                     content.append('\n'.join(toc_content))
             except Exception:
-                pass  # TOC extraction failed, continue without it
+                warnings.append("EPUB table of contents could not be read.")
 
             # ================================================================
             # CONTENT EXTRACTION WITH ENHANCED PARSING
@@ -1697,24 +1712,29 @@ class DocumentConverter:
 
             # Get items in spine order for correct sequence
             spine_items = []
-            for item_id, linear in book.spine:
+            for position, (item_id, linear) in enumerate(book.spine, 1):
                 item = book.get_item_with_id(item_id)
                 if item:
-                    spine_items.append(item)
+                    spine_items.append((position, item))
+                else:
+                    warnings.append(f"EPUB item {position} is missing. Check the original.")
 
             # Fallback to all items if spine is empty
             if not spine_items:
-                spine_items = list(book.get_items_of_type(ebooklib.ITEM_DOCUMENT))
+                spine_items = enumerate(book.get_items_of_type(ebooklib.ITEM_DOCUMENT), 1)
 
-            for item in spine_items:
+            readable = 0
+            for position, item in spine_items:
                 if item.get_type() == ebooklib.ITEM_DOCUMENT:
                     items_found += 1
                     try:
                         # Get HTML content
+                        raw = item.get_content()
                         try:
-                            html_content = item.get_content().decode('utf-8')
+                            html_content = raw.decode('utf-8')
                         except UnicodeDecodeError:
-                            html_content = item.get_content().decode('utf-8', errors='ignore')
+                            html_content = raw.decode('utf-8', errors='replace')
+                            warnings.append(f"EPUB item {position}: invalid characters were replaced.")
 
                         # Use BeautifulSoup if available (more robust)
                         if HAS_BS4:
@@ -1727,10 +1747,11 @@ class DocumentConverter:
                             if re.match(r'^#\s+', text) or len(text) > 500:
                                 chapter_num += 1
                             content.append(text)
-
-                    except Exception as item_error:
-                        print(f"Warning: Failed to process EPUB item: {str(item_error)}")
-                        continue
+                            readable += 1
+                        else:
+                            warnings.append(f"EPUB item {position} contains no readable text.")
+                    except Exception:
+                        warnings.append(f"EPUB item {position} could not be read. Check the original.")
 
             # ================================================================
             # FOOTNOTES SECTION
@@ -1744,7 +1765,7 @@ class DocumentConverter:
             if items_found == 0:
                 raise Exception("No document items found in EPUB file")
 
-            if len(content) <= 2:  # Only metadata, no actual content
+            if not readable:
                 raise Exception("No readable content extracted from EPUB file")
 
             raw_content = "\n\n".join(content)
@@ -1768,6 +1789,7 @@ class DocumentConverter:
                 'input_tokens': total_input_tokens,
                 'output_tokens': total_output_tokens,
                 'chapters': chapter_num,
+                'warnings': warnings,
                 'word_count': word_count,
                 'has_toc': bool(toc_content),
                 'footnotes_count': len(footnotes),

@@ -186,3 +186,62 @@ def test_table_of_contents_retained(tmp_path, fast):
     text, _, info = core.DocumentConverter().convert_file(
         path, use_ai=True, ai_client=client, ai_model="example", use_pymupdf4llm=fast)
     assert "Table of Contents" in text and info["cost"] == 1
+
+
+def test_docx_table_in_document_order(tmp_path):
+    path = tmp_path / "table.docx"
+    doc = docx.Document()
+    doc.add_paragraph("Before table")
+    table = doc.add_table(rows=2, cols=2)
+    for row, cells in zip(table.rows, [("Name", "Value"), ("left|right", "42")]):
+        for cell, value in zip(row.cells, cells):
+            cell.text = value
+    doc.add_paragraph("After table")
+    doc.save(path)
+    text, _, _ = core.DocumentConverter().convert_file(path)
+    expected = "| Name | Value |\n| --- | --- |\n| left\\|right | 42 |"
+    assert text.index("Before table") < text.index(expected) < text.index("After table")
+
+
+@pytest.mark.parametrize("damage", ["error", "empty", "missing", "encoding"])
+def test_epub_unreadable_item_warning(tmp_path, monkeypatch, damage):
+    path = tmp_path / "sample.epub"
+    make_book(path)
+    book = epub.read_epub(str(path))
+    if damage == "missing":
+        book.spine.append(("missing", "yes"))
+    else:
+        item = epub.EpubHtml(uid="broken", file_name="broken.xhtml")
+        item.get_content = Mock(return_value=b"" if damage == "empty" else b"<p>invalid \xff</p>",
+                                side_effect=ValueError("private") if damage == "error" else None)
+        book.add_item(item)
+        book.spine.append(("broken", "yes"))
+    monkeypatch.setattr(epub, "read_epub", lambda path: book)
+    result = batch_convert.convert_file(path)
+    assert "synthetic record" in Path(result["output"]).read_text()
+    assert any("EPUB" in w and "3" in w for w in result["warnings"])
+    assert "private" not in str(result["warnings"])
+
+
+@pytest.mark.parametrize("tabula", [False, True])
+def test_pdf_table_errors_warn(tmp_path, monkeypatch, tabula):
+    path = tmp_path / "record.pdf"
+    make_pdf(path, ["text"])
+    reader = "get_tabula" if tabula else "get_pdfplumber"
+    monkeypatch.setattr(core, reader, Mock(side_effect=RuntimeError("private")))
+    _, _, metrics = core.DocumentConverter().convert_file(path, use_pymupdf4llm=False, use_tabula=tabula)
+    assert any("table" in w.lower() for w in metrics["warnings"])
+    assert "private" not in str(metrics["warnings"])
+
+
+def test_image_extraction_errors_warn_and_existing_images_survive(tmp_path, monkeypatch):
+    path = tmp_path / "scan.pdf"
+    make_pdf(path, ["scan"])
+    existing = tmp_path / "scan_images" / "page1_img1.png"
+    existing.parent.mkdir()
+    existing.write_bytes(b"original image")
+    monkeypatch.setattr(core.DocumentConverter, "ocr_page", Mock(return_value="scanned text"))
+    monkeypatch.setattr(pymupdf.Document, "extract_image", Mock(side_effect=RuntimeError("private")))
+    _, _, metrics = core.DocumentConverter().convert_file(path, extract_images=True)
+    assert any("image" in w.lower() for w in metrics["warnings"])
+    assert existing.read_bytes() == b"original image"
