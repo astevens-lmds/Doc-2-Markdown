@@ -301,3 +301,49 @@ def test_library_output_redirect_is_thread_safe():
     for thread in threads:
         thread.join()
     assert sys.stdout is real
+
+
+def test_callers_pymupdf_message_stream_is_restored_after_extraction(tmp_path):
+    # PR #9 re-review follow-up: the caller's handler received the message
+    # before conversion and lost the one afterwards.
+    import io
+    import pymupdf
+    mine = io.StringIO()
+    previous = pymupdf._g_out_message
+    pymupdf.set_messages(stream=mine)
+    try:
+        pymupdf.message("before conversion")
+        doc2md.convert(build("text_pdf", tmp_path))
+        doc2md.convert(build("text_pdf_legacy", tmp_path / "legacy"))
+        pymupdf.message("after conversion")
+        assert pymupdf._g_out_message is mine
+    finally:
+        pymupdf._g_out_message = previous
+    assert "before conversion" in mine.getvalue() and "after conversion" in mine.getvalue()
+
+
+def test_nested_and_concurrent_redirects_restore_the_callers_stream():
+    import io
+    import threading
+    import pymupdf
+    from doc2md.readers import pdf
+    mine = io.StringIO()
+    previous = pymupdf._g_out_message
+    pymupdf.set_messages(stream=mine)
+    barrier = threading.Barrier(4)
+
+    def work():
+        with pdf._library_output_to_log():
+            barrier.wait()
+            with pdf._library_output_to_log():
+                pass
+            assert pymupdf._g_out_message is not mine
+    try:
+        threads = [threading.Thread(target=work) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert pymupdf._g_out_message is mine
+    finally:
+        pymupdf._g_out_message = previous

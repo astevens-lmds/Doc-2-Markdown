@@ -11,6 +11,7 @@ import importlib.machinery
 import logging
 import re
 import sys
+import threading
 from pathlib import Path
 
 from .._deps import (
@@ -88,21 +89,41 @@ def _install_library_sink():
 _install_library_sink()
 
 
+_sink_lock = threading.Lock()
+_sink_depth = 0
+_saved_messages = None
+
+
 @contextlib.contextmanager
 def _library_output_to_log():
     """Keep stdout clean (MCP stdio, ``--json``) without touching ``sys.stdout``.
 
     pymupdf4llm prints a parser banner and notices; its modules get a
     ``print`` that logs at DEBUG instead (see :func:`_library_print`), and
-    PyMuPDF's own messages go to the same logger.
+    PyMuPDF's own messages go to the same logger, only while an extraction
+    runs: the caller's PyMuPDF message stream is restored when the last
+    concurrent extraction finishes.
     """
+    global _sink_depth, _saved_messages
     try:
         import pymupdf
-        pymupdf.set_messages(stream=_library_log)
-    except (ImportError, AttributeError):
-        pass
-    _install_library_sink()  # modules loaded before this module was imported
-    yield
+    except ImportError:
+        pymupdf = None
+    scoped = pymupdf is not None and hasattr(pymupdf, "_g_out_message") and hasattr(pymupdf, "set_messages")
+    with _sink_lock:
+        if scoped and _sink_depth == 0:
+            _saved_messages = pymupdf._g_out_message
+            pymupdf.set_messages(stream=_library_log)
+        _sink_depth += 1
+    try:
+        _install_library_sink()  # modules loaded before this module was imported
+        yield
+    finally:
+        with _sink_lock:
+            _sink_depth -= 1
+            if scoped and _sink_depth == 0:
+                pymupdf._g_out_message = _saved_messages
+                _saved_messages = None
 
 
 class PdfReader:

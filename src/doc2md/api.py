@@ -181,9 +181,13 @@ def _run_readers(path: Path, copy: Path, options: ConvertOptions, progress, canc
                       "check_cancel", "checkpoint_store"))}
 
     from .readers import DocumentConverter
+    from .readers.pdf import _library_output_to_log
     logger.debug("convert start: format=%s", ext)
     try:
-        content, metrics = DocumentConverter().convert_to_markdown(copy, **kwargs)
+        # PyMuPDF messages go to logging while this runs, then back to the
+        # caller's stream.
+        with _library_output_to_log():
+            content, metrics = DocumentConverter().convert_to_markdown(copy, **kwargs)
     except Exception as error:
         raise _map_error(error, cancel, copy, path) from error
     if cancel is not None and cancel.cancelled:
@@ -259,6 +263,12 @@ def inspect(path) -> InspectReport:
 
 
 def _inspect_pdf(path: Path, copy: Path, fingerprint: _Fingerprint) -> InspectReport:
+    from .readers.pdf import _library_output_to_log
+    with _library_output_to_log():
+        return _inspect_open_pdf(path, copy, fingerprint)
+
+
+def _inspect_open_pdf(path: Path, copy: Path, fingerprint: _Fingerprint) -> InspectReport:
     from .readers import DocumentConverter
     converter = DocumentConverter()
     try:
