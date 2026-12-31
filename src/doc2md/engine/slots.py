@@ -1,7 +1,10 @@
 """Cross-process CPU slots: a machine-wide cap on busy page workers.
 
 A slot is an advisory ``flock`` on one of ``count`` files in a private
-folder (:func:`shared_slots`: one folder for the CLI, MCP and the web app).
+folder (:func:`shared_slots`: one folder in the data directory, shared by the CLI,
+MCP and the web app; processes with different ``DOC2MD_DATA_DIR`` values have
+separate budgets, and concurrent jobs started with different counts share the
+largest).
 A page-worker pool reserves its slots before it spawns, sized to what is
 free, and an in-process conversion takes a slot per window, so the page
 workers alive and busy across all conversions never exceed ``count``. The

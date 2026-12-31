@@ -118,6 +118,21 @@ def classify(path: str, pages: list, check_cancel=lambda: None, page_done=lambda
     return kinds
 
 
+def preflight_ocr(path: str, pages: list, check_cancel=lambda: None) -> dict:
+    """Blank-back preflight OCR of faint pages: ``{number: (text, error name or None)}``.
+
+    Run in a page worker where one exists, so the rendered page goes to that
+    conversion's private scratch folder rather than the system temp folder.
+    """
+    reader = converter()
+    found = {}
+    with reader.fitz.open(path) as probe:
+        for number in pages:
+            check_cancel()
+            found[number] = reader._try_ocr(probe[number - 1])
+    return found
+
+
 # --- fast path ----------------------------------------------------------------------------
 
 def _install_header_capture():

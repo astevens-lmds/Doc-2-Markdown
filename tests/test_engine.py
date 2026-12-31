@@ -558,3 +558,90 @@ def test_estimate_uses_the_planned_worker_count(tmp_path):
     assert report.estimate(workers=8, window_pages=8)["workers"] == 8
     short = doc2md.inspect(record_pdf(tmp_path / "short.pdf", 40, headings=False))
     assert short.estimate(workers=8)["workers"] == 1    # two windows run in this process
+
+
+# -- PR #12 re-review: failed OCR preflight is retried on resume; no slot deadlock ---------------
+
+def faint_pdf(path, readable):
+    """A text cover, then a faint raster (gray 245 on white): readable text, or a bare speck."""
+    from PIL import Image, ImageDraw, ImageFont
+    image = Image.new("L", (1600, 400), 255)
+    draw = ImageDraw.Draw(image)
+    if readable:
+        draw.text((60, 120), "FAINT INTAKE NOTE", fill=245, font=ImageFont.load_default(size=90))
+    else:
+        draw.rectangle((700, 180, 706, 186), fill=246)
+    stream = io.BytesIO()
+    image.save(stream, "PNG")
+    with pymupdf.open() as pdf:
+        cover = pdf.new_page(width=420, height=560)
+        cover.insert_text((36, 80), "Synthetic intake cover", fontsize=16)
+        for line in range(6):
+            cover.insert_text((36, 120 + 18 * line), f"Cover line {line} for a synthetic record.", fontsize=11)
+        pdf.new_page(width=420, height=560).insert_image(pymupdf.Rect(20, 100, 400, 195), stream=stream.getvalue())
+        pdf.save(path)
+    return path
+
+
+@pytest.mark.skipif(not __import__("shutil").which("tesseract"), reason="needs local Tesseract")
+@pytest.mark.parametrize("readable", [True, False], ids=["faint-text", "faint-blank"])
+def test_resume_retries_failed_ocr_preflight_once_tesseract_is_back(tmp_path, monkeypatch, readable):
+    import pytesseract
+    from doc2md.engine.store import RunFolder
+    path = faint_pdf(tmp_path / "fax.pdf", readable)
+    assert [core.DocumentConverter()._page_kind(p) for p in pymupdf.open(path)] == ["text", "faint"]
+    fresh = doc2md.convert(path, execution=Execution(workers=1))
+    store = PageCheckpointStore(tmp_path / "pages")
+    execution = Execution(workers=1, window_pages=1, page_store=store)
+
+    # Tesseract off the PATH; the conversion is killed once window 1 is saved.
+    monkeypatch.setattr(pytesseract.pytesseract, "tesseract_cmd", str(tmp_path / "no-tesseract"))
+    real_save = RunFolder.save_window
+
+    def killed_after_first(self, *args, **kwargs):
+        real_save(self, *args, **kwargs)
+        raise KeyboardInterrupt   # like SIGKILL: window 1 and the preflight are on disk
+    monkeypatch.setattr(RunFolder, "save_window", killed_after_first)
+    with pytest.raises(KeyboardInterrupt):
+        doc2md.convert(path, execution=execution)
+    (key,) = store.keys()
+    manifest = json.loads((tmp_path / "pages" / key / "manifest.json").read_text())
+    assert manifest["preflight"]["2"][1] == "TesseractNotFoundError"
+
+    # Tesseract restored: the resume equals a fresh run.
+    monkeypatch.setattr(RunFolder, "save_window", real_save)
+    monkeypatch.setattr(pytesseract.pytesseract, "tesseract_cmd", "tesseract")
+    resumed = doc2md.convert(path, execution=execution)
+    assert resumed.markdown == fresh.markdown
+    assert resumed.failed_pages == fresh.failed_pages == []
+    assert resumed.blank_pages == fresh.blank_pages == ([] if readable else [2])
+    assert ("FAINT INTAKE NOTE" in resumed.markdown) is readable
+    resumed.release()
+
+
+def test_a_runner_holding_one_slot_never_waits_for_another(tmp_path):
+    """Two conversions that each reserved one slot must not wait on each other for a second:
+    here this test holds the other slot, as the second process did in the review's repro."""
+    from doc2md import CancelToken
+    from doc2md.engine.slots import SlotPool
+    path = record_pdf(tmp_path / "long.pdf", 70, headings=False, bates=False)
+    pool = SlotPool(tmp_path / "slots", 2)
+    other = pool.acquire()                       # the other conversion's slot
+    token, done = CancelToken(), {}
+
+    def convert():
+        try:
+            done["result"] = doc2md.convert(path, cancel=token, execution=Execution(
+                workers=4, window_pages=1, slots=pool, quiet_workers=True))
+        except BaseException as error:   # noqa: BLE001 - reported below
+            done["error"] = error
+    worker = threading.Thread(target=convert)
+    worker.start()
+    worker.join(180)
+    if worker.is_alive():
+        token.cancel()
+        worker.join(60)
+        pytest.fail("the conversion waited for a second slot while holding one")
+    SlotPool.release(other)
+    assert "error" not in done, done.get("error")
+    assert done["result"].markdown == doc2md.convert(path, execution=Execution(workers=1)).markdown

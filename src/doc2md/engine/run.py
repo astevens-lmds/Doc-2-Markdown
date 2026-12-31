@@ -162,6 +162,9 @@ def _task(kind, engine, ctx, pages):
         if kind == "classify":
             from .pdf_engines import classify
             return classify(ctx.path, pages, check_cancel, page_done)
+        if kind == "preflight":
+            from .pdf_engines import preflight_ocr
+            return preflight_ocr(ctx.path, pages, check_cancel)
         from .pdf_engines import run_window
         return run_window(engine, ctx, pages, check_cancel, page_done)
     finally:
@@ -209,14 +212,20 @@ class _Runner:
 
     def run(self, kind, jobs, on_result, on_page):
         """``jobs``: [(engine, ctx, pages)]. Calls ``on_result(job, output)`` in
-        submission order and ``on_page(number)`` as pages finish."""
-        if self.workers <= 1 or len(jobs) <= 1 and self.pool is None:
+        submission order and ``on_page(number)`` as pages finish.
+
+        Once a pool exists it runs everything, even if the slots it could
+        reserve left it one worker: this runner then never holds slots while
+        waiting for another (two conversions doing that would wait forever).
+        """
+        if self.pool is None and (self.workers <= 1 or len(jobs) <= 1):
             return self._run_here(kind, jobs, on_result, on_page)
         return self._run_pool(kind, jobs, on_result, on_page)
 
     def _run_here(self, kind, jobs, on_result, on_page):
-        from .pdf_engines import classify, run_window
-        slots = self.execution.slots
+        from .pdf_engines import classify, preflight_ocr, run_window
+        # Slots this runner already holds cover in-process work; never wait for more while holding them.
+        slots = self.execution.slots if not self.held else None
         for job in jobs:
             self._raise_if_cancelled()
             engine, ctx, pages = job
@@ -226,6 +235,8 @@ class _Runner:
             try:
                 if kind == "classify":
                     output = classify(ctx.path, pages, self._raise_if_cancelled, on_page)
+                elif kind == "preflight":
+                    output = preflight_ocr(ctx.path, pages, self._raise_if_cancelled)
                 else:
                     output = run_window(engine, ctx, pages, self._raise_if_cancelled, on_page)
             finally:
@@ -418,7 +429,6 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
              selected, window, digest):
     from .._deps import HAS_PYMUPDF4LLM
     from ..errors import ConversionFailed
-    from .pdf_engines import converter
 
     total = len(selected)
     recorded = (run.read_json("manifest.json") or {}).get("source_sha256")
@@ -449,20 +459,26 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
         page_kinds = {n: kinds[str(n)] for n in selected}
 
         # 2. Blank-back preflight OCR (v3.0: only on the fast path, only if no page is a scan).
+        #    A saved result that failed (Tesseract missing, say) is retried on resume, like a
+        #    failed window; if that reclassifies a page, the route is chosen again and every
+        #    window converted with another route or with the failed result is converted again.
         router = Router(options, HAS_PYMUPDF4LLM)
         preflight = {int(k): tuple(v) for k, v in (manifest.get("preflight") or {}).items()}
-        if router.wants_preflight(page_kinds.values()) and not manifest.get("preflight_done"):
-            reader = converter()
-            with reader.fitz.open(path) as probe:
-                for number, kind in page_kinds.items():
-                    if kind == "faint":
-                        runner._raise_if_cancelled()
-                        preflight[number] = reader._try_ocr(probe[number - 1])
-            manifest.update(preflight={str(k): list(v) for k, v in preflight.items()}, preflight_done=True)
-            run.write_json("manifest.json", manifest)
+        if router.wants_preflight(page_kinds.values()):
+            redo = [n for n, kind in page_kinds.items() if kind == "faint"
+                    and (not manifest.get("preflight_done") or n not in preflight or preflight[n][1])]
+            if redo:
+                found = {}
+                jobs = [(None, WindowContext(path=path), redo[i:i + window]) for i in range(0, len(redo), window)]
+                runner.run("preflight", jobs, lambda job, out: found.update(out), lambda number: None)
+                if any(_preflight_kind(found[n]) != _preflight_kind(preflight[n]) for n in redo if n in preflight):
+                    manifest.pop("route", None)
+                preflight.update({n: tuple(found[n]) for n in redo})
+                manifest.update(preflight={str(k): list(v) for k, v in preflight.items()}, preflight_done=True)
+                run.write_json("manifest.json", manifest)
         for number, result in preflight.items():
             if page_kinds.get(number) == "faint":
-                page_kinds[number] = "blank" if tuple(result) == ("", None) else "scan"
+                page_kinds[number] = _preflight_kind(result)
 
         workers = runner.workers
         _emit(progress, 0, total, describe_estimate(list(page_kinds.values()), workers), "estimate")
@@ -502,6 +518,11 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
                    header_sizes=header_sizes, method=method, source_name=source_name,
                    metadata=metadata if options.include_metadata else None, wrap_xml=options.wrap_xml,
                    warnings=warnings)
+
+
+def _preflight_kind(result) -> str:
+    """v3.0: a faint page whose OCR found nothing (and did not fail) is blank; otherwise a scan."""
+    return "blank" if tuple(result) == ("", None) else "scan"
 
 
 def _run_route(run, runner, route, ctx, selected, window, page_kinds, preflight, progress, total):
