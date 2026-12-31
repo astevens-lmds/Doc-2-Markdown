@@ -155,6 +155,9 @@ def test_cancel_then_resume_gives_the_same_output(web, tmp_path):
     assert web.post(f"/api/jobs/{job}/resume").status_code == 200
     state = settled(web, job)
     assert state["status"] == "done" and not state["resumable"]
+    # The job is committed before the worker removes its input and checkpoints: wait for the
+    # worker to finish (PR #12 review 3: this assertion raced the cleanup).
+    stopped(job)
     assert not (folder / "long.pdf").exists() and not list((folder / "pages").glob("*/w*.json"))
     assert web.post(f"/api/jobs/{job}/resume").status_code == 409
     expected = doc2md.convert(pdf, execution=doc2md.Execution(workers=1)).markdown
