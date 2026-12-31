@@ -351,3 +351,81 @@ def test_page_engine_never_resumes_another_documents_checkpoints(tmp_path):
     assert fresh.text() == doc2md.convert(first, execution=Execution(workers=1)).markdown
     assert fresh.run.read_json("manifest.json")["source_sha256"] == hashlib.sha256(first.read_bytes()).hexdigest()
     fresh.release()
+
+
+# -- PR #12 review follow-ups: checkpoint cleanup races and failed-window retry -----
+
+def test_discard_never_deletes_a_second_conversions_windows(tmp_path, monkeypatch):
+    from doc2md.engine import store as store_module
+    from doc2md.engine.model import PageResult
+    store = PageCheckpointStore(tmp_path / "pages")
+    key = "e" * 64
+    first = store.open(key)
+    first.lock(wait=False)
+    first.write_json("manifest.json", {"page_count": 1})
+    second = {}
+    real_remove = store_module._remove_tree
+
+    def interleaved(fd_parent, name):
+        # A second conversion of the same key arrives while the first is cleaning up.
+        run = store.open(key)
+        try:
+            run.lock(wait=False)
+        except OSError:
+            second["refused"] = True
+            run.close()
+        else:
+            run.save_window(1, 1, [PageResult(number=1, status="ok", engine="pymupdf", text="second")], [], "pymupdf")
+            second["run"] = run
+        return real_remove(fd_parent, name)
+
+    monkeypatch.setattr(store_module, "_remove_tree", interleaved)
+    first.discard()
+    monkeypatch.setattr(store_module, "_remove_tree", real_remove)
+    if "run" in second:  # it got the lock: its windows must have survived
+        assert second["run"].load_window(second["run"].window_name(1, 1)) is not None
+    else:
+        assert second["refused"]
+    # Afterwards the key opens cleanly, and a lock on a removed folder is reported as stale.
+    run = store.open(key)
+    run.lock(wait=False)
+    run.discard()
+    assert not store.exists(key)
+    ghost = store.open(key)
+    store_module._remove_tree(store._pin(), key)
+    with pytest.raises(store_module.StaleCheckpoint):
+        ghost.lock(wait=False)
+    ghost.close()
+
+
+def test_cleanup_tolerates_entries_that_vanish(tmp_path, monkeypatch):
+    from doc2md.engine import store as store_module
+    store = PageCheckpointStore(tmp_path / "pages")
+    run = store.open("f" * 64)
+    run.lock(wait=False)
+    run.write_json("manifest.json", {})
+    real_listdir = os.listdir
+    # exFAT: unlinking .lock also removes its AppleDouble sidecar, listed a moment earlier.
+    monkeypatch.setattr(store_module.os, "listdir",
+                        lambda fd: [*real_listdir(fd), "._.lock"] if isinstance(fd, int) else real_listdir(fd))
+    run.discard()
+    monkeypatch.setattr(store_module.os, "listdir", real_listdir)
+    assert not store.exists("f" * 64)
+
+
+def test_resume_retries_windows_with_failed_pages(tmp_path, monkeypatch):
+    path = record_pdf(tmp_path / "mixed.pdf", 6, scans={2, 5})
+    broken = fake_ocr("mixed.pdf", {5})
+    broken.table[("mixed.pdf", 2)] = None   # OCR unavailable for page 2
+    monkeypatch.setattr(core.DocumentConverter, "ocr_page", broken)
+    execution = Execution(workers=1, window_pages=2, page_store=PageCheckpointStore(tmp_path / "pages"),
+                          resume=True)
+    first = doc2md.convert(path, execution=execution)
+    assert first.failed_pages == [2]
+    first.body.keep()   # not published: a rerun resumes
+    monkeypatch.setattr(core.DocumentConverter, "ocr_page", fake_ocr("mixed.pdf", {2, 5}))
+    events = []
+    second = doc2md.convert(path, execution=execution, progress=events.append)
+    assert second.failed_pages == [] and "Scanned page 2 intake form" in second.markdown
+    assert any(e.message == "Resumed: 4 pages from checkpoints" for e in events)
+    second.release()

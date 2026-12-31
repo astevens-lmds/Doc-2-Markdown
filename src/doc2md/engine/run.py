@@ -17,7 +17,7 @@ from .assemble import PageSet
 from .model import WindowContext
 from .route import Router
 from .slots import SlotPool, default_workers
-from .store import PageCheckpointStore, TemporaryPageStore, checkpoint_key
+from .store import PageCheckpointStore, StaleCheckpoint, TemporaryPageStore, checkpoint_key
 
 # Seconds per page per worker, measured on an M-series Mac (see the lab bench).
 # Seconds per page in one process, measured with `doc2md lab bench` on a
@@ -354,12 +354,21 @@ def convert_pdf_pages(path, source_name: str, options, execution: Optional[Execu
     if temporary:
         store = TemporaryPageStore()
     key = checkpoint_key(digest, fingerprint(options))
-    run = store.open(key)
-    try:
-        run.lock(wait=False)
-    except OSError:
-        # Another live conversion owns these checkpoints: work privately instead.
-        run.close()
+    run = None
+    for _ in range(5):
+        run = store.open(key)
+        try:
+            run.lock(wait=False)
+            break
+        except StaleCheckpoint:
+            run.close()   # removed by a finishing cleanup just now: open it again
+            run = None
+        except OSError:
+            # Another live conversion owns these checkpoints: work privately instead.
+            run.close()
+            run = None
+            break
+    if run is None:
         store, temporary = TemporaryPageStore(), True
         run = store.open(key)
         run.lock(wait=False)
@@ -494,6 +503,8 @@ def _run_route(run, runner, route, ctx, selected, window, page_kinds, preflight,
     todo = []
     for first, last in plan:
         loaded = run.load_window(run.window_name(first, last)) if saved.get((first, last)) == route else None
+        if loaded is not None and any(page.status == "failed" for page in loaded[3]):
+            loaded = None   # retried: a missing OCR engine, say, may have been installed since
         if loaded is not None and absorb(first, last, loaded[3], loaded[4]):
             done[0] += last - first + 1
             continue

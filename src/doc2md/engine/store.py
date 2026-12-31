@@ -69,9 +69,14 @@ def _remove_tree(fd_parent, name):
         return False
     try:
         for entry in os.listdir(fd):
-            info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
-            if stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
-                os.unlink(entry, dir_fd=fd)
+            # Entries may vanish meanwhile: on exFAT, deleting .lock also removes
+            # its AppleDouble sidecar ._.lock.
+            try:
+                info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                    os.unlink(entry, dir_fd=fd)
+            except FileNotFoundError:
+                continue
     finally:
         os.close(fd)
     try:
@@ -79,6 +84,10 @@ def _remove_tree(fd_parent, name):
         return True
     except OSError:
         return False
+
+
+class StaleCheckpoint(OSError):
+    """The checkpoint folder was removed while it was being opened: open the key again."""
 
 
 class RunFolder:
@@ -91,11 +100,27 @@ class RunFolder:
 
     # -- locking: one live conversion per key (two MCP jobs on one file share pages, not writes)
     def lock(self, wait=True):
+        """Take this key's lock. Raises :class:`StaleCheckpoint` if the folder was
+        removed meanwhile (open the key again), BlockingIOError if it is in use."""
         import fcntl
         if self._lock_fd is None:
-            self._lock_fd = os.open(".lock", os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600, dir_fd=self.fd)
+            try:
+                self._lock_fd = os.open(".lock", os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600, dir_fd=self.fd)
+            except FileNotFoundError:
+                raise StaleCheckpoint(errno.ESTALE, "Checkpoint folder was removed") from None
         flags = fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB)
         fcntl.flock(self._lock_fd, flags)
+        # The lock counts only if it is this key's live lock file in this key's live folder:
+        # a cleanup that held the lock may have removed both just before we got it.
+        try:
+            live = (os.stat(".lock", dir_fd=self.fd, follow_symlinks=False).st_ino == os.fstat(self._lock_fd).st_ino
+                    and os.stat(self.key, dir_fd=self.store._pin(), follow_symlinks=False).st_ino
+                    == os.fstat(self.fd).st_ino)
+        except FileNotFoundError:
+            live = False
+        if not live:
+            self.unlock()
+            raise StaleCheckpoint(errno.ESTALE, "Checkpoint folder was removed")
 
     def unlock(self):
         if self._lock_fd is not None:
@@ -190,16 +215,33 @@ class RunFolder:
                     pass
 
     def discard(self):
-        """Delete this conversion's checkpoints (after the caller published)."""
+        """Delete this conversion's checkpoints (after the caller published).
+
+        The folder is removed while this run still holds its lock, so another
+        conversion of the same key can never start writing into it first.
+        If the lock cannot be had (another live conversion), nothing is removed.
+        """
+        import fcntl
         if self.discarded:
             return
         self.discarded = True
-        self.unlock()
         try:
-            os.close(self.fd)
+            if self._lock_fd is None:
+                self.lock(wait=False)
+            else:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held = True
         except OSError:
-            pass
-        self.store._remove(self.key)
+            held = False
+        try:
+            if held:
+                self.store._remove(self.key)
+        finally:
+            self.unlock()
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
 
     def __del__(self):
         try:
