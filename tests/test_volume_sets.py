@@ -5,7 +5,6 @@ SIGKILL) after its Nth filesystem step (rename, link or no-replace rename); what
 set, the new complete set, or a set whose index is clearly marked incomplete.
 """
 import json
-import os
 import re
 import subprocess
 import sys
