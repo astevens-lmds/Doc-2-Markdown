@@ -78,7 +78,7 @@ def find_convertible_files(directory: str, extensions: list = None, recursive: b
 
 def convert_file(input_path: str, output_dir: str = None, output_format: str = 'markdown',
                  use_ai: bool = False, *, options: ConvertOptions = None,
-                 overwrite: bool = False, expected=_UNCHECKED, record=None) -> dict:
+                 overwrite: bool = False, expected=_UNCHECKED, record=None, execution=None) -> dict:
     """
     Convert a single file and return result info.
 
@@ -123,7 +123,7 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
             expected = file_identity(out_path)
         if record is None:
             record = ExportRecord(read_manifest(out_dir).get(out_path.name))
-        converted = convert(input_path, options)
+        converted = convert(input_path, options, execution=execution)
         result["warnings"] = list(converted.warnings)
         result["pages"] = [page.status for page in converted.pages]
         kept = None
@@ -132,11 +132,11 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
             # .partial name and never replaces anything, even with --overwrite.
             if os.path.lexists(out_path):
                 kept = out_path
-            out_path = publish_output(input_path, partial_path(out_path), converted.markdown,
+            out_path = publish_output(input_path, partial_path(out_path), converted.body,
                                       output_format, unique=True, record=record)
         else:
             try:
-                out_path = publish_output(input_path, out_path, converted.markdown, output_format,
+                out_path = publish_output(input_path, out_path, converted.body, output_format,
                                           overwrite=overwrite, expected=expected, record=record)
             except FileExistsError:
                 raise FileExistsError(f"{out_path.name} changed during conversion or is not an unmodified doc2md export; kept it."
@@ -148,6 +148,7 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
             result.update(status="partial", output=str(out_path), error=message)
         else:
             result.update(status="success", output=str(out_path))
+        converted.release()
 
     except Doc2MdError as e:
         result['error'] = str(e)
@@ -352,9 +353,14 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
     skipped = len(files) - len(planned)
     files = planned
 
+    from .engine import Execution
+    # Files already run in parallel: keep each file's pages in its own thread.
+    execution = Execution(workers=1) if workers > 1 else None
+
     def one(source):
         return convert_file(str(source), destination(source), output_format,
-                            options=options, overwrite=overwrite, expected=expected[source], record=records[source])
+                            options=options, overwrite=overwrite, expected=expected[source], record=records[source],
+                            execution=execution)
 
     # Convert. Every published file goes into the destination's manifest, so a
     # later run can verify it as an export rather than guess.

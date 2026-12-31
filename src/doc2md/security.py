@@ -8,7 +8,7 @@ import shutil
 import stat
 import tempfile
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -113,17 +113,27 @@ class EgressPolicy:
             log.write((json.dumps(entry) + "\n").encode())
 
 
+def _page_workers():
+    from .engine.slots import default_workers
+    return default_workers()
+
+
 @dataclass(frozen=True)
 class Limits:
-    max_file_mb: int = 500
-    max_pages: int = 2000
+    """Operator limits. ``max_workers`` bounds concurrent jobs; ``max_page_workers``
+    bounds page windows being converted at once across *all* jobs (CPU slots)."""
+
+    max_file_mb: int = 4096
+    max_pages: int = 10000
     max_workers: int = min(4, max(1, (os.cpu_count() or 1) // 2))
     max_inline_chars: int = 20000
+    max_page_workers: int = field(default_factory=_page_workers)
 
     @classmethod
     def from_env(cls):
-        values = {k: int(os.getenv("DOC2MD_" + k.upper(), getattr(cls, k)))
-                  for k in ("max_file_mb", "max_pages", "max_workers")}
+        defaults = cls()
+        values = {k: int(os.getenv("DOC2MD_" + k.upper(), getattr(defaults, k)))
+                  for k in ("max_file_mb", "max_pages", "max_workers", "max_page_workers")}
         if min(values.values()) < 1:
             raise ValueError("MCP limits must be positive")
         return cls(**values)
@@ -257,13 +267,20 @@ class PathPolicy:
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise PathDenied()
             copy = Path(folder) / path.name
-            with copy.open("xb") as dest:
-                size = 0
-                while block := source.read(1 << 20):
-                    size += len(block)
-                    if size > self.limits.max_file_mb << 20:
-                        raise LimitExceeded()
-                    dest.write(block)
+            from . import _clone
+            if _clone.clone_fd(fd, copy):
+                # APFS: an instant private clone. Its size is fixed at clone time.
+                os.chmod(copy, 0o600, follow_symlinks=False)
+                if os.lstat(copy).st_size > self.limits.max_file_mb << 20:
+                    raise LimitExceeded()
+            else:
+                with copy.open("xb") as dest:
+                    size = 0
+                    while block := source.read(1 << 20):
+                        size += len(block)
+                        if size > self.limits.max_file_mb << 20:
+                            raise LimitExceeded()
+                        dest.write(block)
             yield copy
 
     @contextmanager

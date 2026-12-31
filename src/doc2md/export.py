@@ -95,7 +95,10 @@ def publish_output(source, target, content, output_format="markdown", *, overwri
     source, target = Path(source), Path(target)
     if source.resolve() == target.resolve() or (target.exists() and source.samefile(target)):
         raise ValueError("Input and output refer to the same file")
-    if not isinstance(content, str) or not content.strip():
+    if isinstance(content, str):
+        if not content.strip():
+            raise ValueError("Conversion produced no content")
+    elif not hasattr(content, "iter_markdown"):
         raise ValueError("Conversion produced no content")
     target.parent.mkdir(parents=True, exist_ok=True)
     if overwrite:
@@ -128,14 +131,24 @@ def _cleanup_stage(stage):
 def _publish_staged(source, target, content, output_format, overwrite, unique, expected, stage, record):
     staged = Path(stage) / target.name
     if output_format == "markdown":
-        staged.write_text(content, encoding="utf-8")
+        if isinstance(content, str):
+            staged.write_text(content, encoding="utf-8")
+        else:
+            # Streamed from page checkpoints: the whole text is never in memory.
+            with open(staged, "xb") as stream:
+                visible = False
+                for chunk in content.iter_markdown():
+                    stream.write(chunk.encode("utf-8"))
+                    visible = visible or bool(chunk.strip())
+            if not visible:
+                raise ValueError("Conversion produced no content")
     else:
+        text = content if isinstance(content, str) else "".join(content.iter_markdown())
         export = {"html": ExportManager.to_html, "txt": ExportManager.to_txt,
                   "docx": ExportManager.to_docx}[output_format]
-        if not export(content, str(staged)):
+        if not export(text, str(staged)):
             raise ValueError("Export failed")
-    if not staged.stat().st_size or (output_format != "docx" and
-                                   not staged.read_text(encoding="utf-8").strip()):
+    if not staged.stat().st_size or (output_format != "docx" and not _has_text(staged)):
         raise ValueError("Export produced an empty file")
     if record is not None:
         with staged.open("rb") as stream:
@@ -153,6 +166,79 @@ def _publish_staged(source, target, content, output_format, overwrite, unique, e
         except FileExistsError:
             if not unique:
                 raise
+
+
+def _has_text(path):
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            if block.strip():
+                return True
+    return False
+
+
+class VolumeContent:
+    """One volume of a paged result, streamed for :func:`publish_output`."""
+
+    def __init__(self, body, volume, count):
+        self.body, self.volume, self.count = body, volume, count
+
+    def iter_markdown(self):
+        return self.body.iter_markdown(self.volume, self.count)
+
+
+def volume_targets(target, body, split_pages):
+    """``(index path, [(volume path, Volume)])`` for ``target`` = ``name.md``."""
+    from .engine.assemble import volume_names
+    target = Path(target)
+    volumes = body.volumes(split_pages)
+    names = volume_names(target.stem, len(volumes), target.suffix)
+    return (target.with_name(f"{target.stem}.index{target.suffix}"),
+            [(target.with_name(name), volume) for name, volume in zip(names, volumes)])
+
+
+def publish_volumes(source, target, body, split_pages, output_format="markdown", *, overwrite=False,
+                    manifest=None, unique=False):
+    """Publish ``name.vol01.md`` ... and ``name.index.md`` beside ``target``.
+
+    Each file is published atomically and never replaces anything unless
+    ``overwrite`` is set *and* ``manifest`` (name -> digest) proves the file
+    is an unmodified doc2md export. All targets are checked before the first
+    one is written, so a collision normally leaves nothing behind. Returns
+    ``{"index": path, "volumes": [paths], "digests": {name: sha256}}``.
+    """
+    if not hasattr(body, "volumes"):
+        raise ValueError("Volumes need a paged PDF result")
+    manifest = manifest or {}
+    index_path, plan = volume_targets(target, body, split_pages)
+    targets = [path for path, _ in plan] + [index_path]
+    records = {}
+    for path in targets:
+        if unique:
+            continue
+        if os.path.lexists(path):
+            if not overwrite:
+                raise FileExistsError(errno.EEXIST, "Output exists", str(path))
+            require_replaceable(path)
+            record = ExportRecord(manifest.get(path.name))
+            if not record.matches(path):
+                raise FileExistsError(errno.EEXIST, "Not an unmodified doc2md export", str(path))
+            records[path] = (record, file_identity(path))
+    written, digests = [], {}
+    names = []
+    for path, volume in plan:
+        record, expected = records.get(path, (ExportRecord(manifest.get(path.name)), None))
+        actual = publish_output(source, path, VolumeContent(body, volume, len(plan)), output_format,
+                                overwrite=overwrite and path in records, unique=unique, expected=expected,
+                                record=record)
+        written.append(Path(actual))
+        names.append(Path(actual).name)
+        digests[Path(actual).name] = record.digest
+    index_text = body.index_markdown([v for _, v in plan], names, split_pages)
+    record, expected = records.get(index_path, (ExportRecord(manifest.get(index_path.name)), None))
+    actual = publish_output(source, index_path, index_text, "markdown", overwrite=overwrite and index_path in records,
+                            unique=unique, expected=expected, record=record)
+    digests[Path(actual).name] = record.digest
+    return {"index": Path(actual), "volumes": written, "digests": digests}
 
 
 def _replace_verified(staged, target, expected, stage, record=None):
