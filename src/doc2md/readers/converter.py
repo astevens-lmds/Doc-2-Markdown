@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from .. import __version__
+from ..checkpoints import FileCheckpointStore
 from ..export import publish_output
 from ..providers import DEFAULT_PROMPT, DatalabClient, split_text, validated_text
 from .docx import DocxReader
@@ -86,18 +87,17 @@ class DocumentConverter(PdfReader, DocxReader, TextReader, EmailReader, EbookRea
 
     def _run_ai_chunks(self, chunks, ai_client, ai_model, custom_prompt=None,
                         check_cancel=None, progress_callback=None,
-                        total_pages=1, checkpoint_dir=None, post_process=None):
-        """Run AI enhancement over chunks with optional file-based checkpointing.
+                        total_pages=1, checkpoint_dir=None, post_process=None,
+                        checkpoint_store=None):
+        """Run AI enhancement over chunks, optionally checkpointing each chunk.
 
-        When checkpoint_dir is provided, after each successful chunk we persist
-        a single checkpoint.json (state + joined partial output + input hash)
-        via atomic rename. On a subsequent run with the same checkpoint_dir
-        and matching input hash, completed chunks are skipped and enhancement
-        resumes from the last checkpoint. The atomic write guarantees disk
-        state always reflects a consistent chunk boundary even across crashes.
+        ``checkpoint_store`` is caller-owned (``load()``/``save(state)``); the
+        legacy ``checkpoint_dir`` wraps a :class:`FileCheckpointStore`. After
+        each successful chunk the store receives the state (input hash, parts
+        so far, tokens). On a later run with a matching input hash, completed
+        chunks are skipped. Without a store nothing is persisted.
         """
         import hashlib
-        import os as _os
 
         resume_from = 0
         enhanced_parts = []
@@ -108,27 +108,24 @@ class DocumentConverter(PdfReader, DocxReader, TextReader, EmailReader, EbookRea
                     ai_model, custom_prompt or DEFAULT_PROMPT, chunks]
         input_hash = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
-        checkpoint_file = None
-        if checkpoint_dir:
-            checkpoint_dir = Path(checkpoint_dir)
-            checkpoint_dir.mkdir(parents=True, exist_ok=True)
-            checkpoint_file = checkpoint_dir / 'checkpoint.json'
-            if checkpoint_file.exists():
-                try:
-                    state = json.loads(
-                        checkpoint_file.read_text(encoding='utf-8'))
-                    parts = state.get("parts", [])
-                    if (state.get("input_hash") == input_hash and
-                            state.get("total_chunks") == len(chunks) and
-                            isinstance(parts, list) and 0 < len(parts) <= len(chunks) and
-                            state.get("chunk_index") == len(parts) and
-                            all(isinstance(part, str) and part.strip() for part in parts)):
-                        enhanced_parts = parts
-                        resume_from = len(parts)
-                        input_tokens = state.get("input_tokens", 0)
-                        output_tokens = state.get("output_tokens", 0)
-                except (json.JSONDecodeError, OSError, AttributeError):
-                    resume_from = 0
+        store = checkpoint_store
+        if store is None and checkpoint_dir:
+            store = FileCheckpointStore(checkpoint_dir)
+        if store is not None:
+            try:
+                state = store.load()
+                parts = state.get("parts", []) if isinstance(state, dict) else None
+                if (isinstance(parts, list) and state.get("input_hash") == input_hash and
+                        state.get("total_chunks") == len(chunks) and
+                        0 < len(parts) <= len(chunks) and
+                        state.get("chunk_index") == len(parts) and
+                        all(isinstance(part, str) and part.strip() for part in parts)):
+                    enhanced_parts = list(parts)
+                    resume_from = len(parts)
+                    input_tokens = state.get("input_tokens", 0)
+                    output_tokens = state.get("output_tokens", 0)
+            except (OSError, ValueError, AttributeError):
+                resume_from = 0
 
         for i, chunk in enumerate(chunks):
             if i < resume_from:
@@ -151,8 +148,8 @@ class DocumentConverter(PdfReader, DocxReader, TextReader, EmailReader, EbookRea
             input_tokens += result['input_tokens']
             output_tokens += result['output_tokens']
 
-            if checkpoint_file:
-                payload = json.dumps({
+            if store is not None:
+                store.save({
                     'input_hash': input_hash,
                     'chunk_index': i + 1,
                     'total_chunks': len(chunks),
@@ -160,9 +157,6 @@ class DocumentConverter(PdfReader, DocxReader, TextReader, EmailReader, EbookRea
                     'output_tokens': output_tokens,
                     'parts': enhanced_parts,
                 })
-                tmp = checkpoint_file.with_suffix('.json.tmp')
-                tmp.write_text(payload, encoding='utf-8')
-                _os.replace(tmp, checkpoint_file)
 
         return enhanced_parts, input_tokens, output_tokens
 

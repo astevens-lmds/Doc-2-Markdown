@@ -83,8 +83,10 @@ def convert(path, options: Optional[ConvertOptions] = None, *,
             cancel: Optional[CancelToken] = None) -> ConversionResult:
     """Convert one document to Markdown and return a :class:`ConversionResult`.
 
-    Raises a :class:`doc2md.Doc2MdError` subclass on failure. Never writes an
-    output file; only ``options.checkpoint_dir`` (with ``options.ai``) is written.
+    Raises a :class:`doc2md.Doc2MdError` subclass on failure. Writes nothing:
+    no output, no data folder, no checkpoint. AI chunk state goes only to a
+    caller-owned ``options.checkpoint_store``. (Local Tesseract OCR uses
+    pytesseract's self-deleting temporary image files.)
     """
     started = time.monotonic()
     options = options or ConvertOptions()
@@ -111,7 +113,8 @@ def convert(path, options: Optional[ConvertOptions] = None, *,
         # for the other formats and so does this wrapper.
         kwargs = {k: v for k, v in kwargs.items()
                   if k == "wrap_xml" or (ext == ".epub" and k in (
-                      "use_ai", "ai_client", "ai_model", "custom_prompt", "progress_callback"))}
+                      "use_ai", "ai_client", "ai_model", "custom_prompt", "progress_callback",
+                      "checkpoint_store"))}
 
     from .readers import DocumentConverter
     logger.debug("convert start: format=%s", ext)

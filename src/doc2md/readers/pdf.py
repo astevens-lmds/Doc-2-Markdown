@@ -486,7 +486,7 @@ class PdfReader:
                                  include_metadata=True, check_cancel=None,
                                  use_tika=False, use_tabula=False,
                                  use_pymupdf4llm=True, embed_images=False,
-                                 checkpoint_dir=None, _publish=True):
+                                 checkpoint_dir=None, _publish=True, checkpoint_store=None):
         """Convert a PDF file to Markdown format with all features.
 
         2025 Best Practices Applied:
@@ -715,7 +715,8 @@ class PdfReader:
             parts, total_input_tokens, total_output_tokens = self._run_ai_chunks(
                 self._split_text(markdown_content), ai_client, ai_model, custom_prompt,
                 check_cancel=check_cancel, progress_callback=progress_callback,
-                total_pages=total_pages, checkpoint_dir=checkpoint_dir)
+                total_pages=total_pages, checkpoint_dir=checkpoint_dir,
+                checkpoint_store=checkpoint_store)
             markdown_content = "\n\n".join(parts)
 
         # Add metadata header

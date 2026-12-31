@@ -1,0 +1,155 @@
+"""The core API writes nothing (PR #9 review, high 8).
+
+convert() must not create the data folder, persist checkpoints or leave
+staging files, including when a local AI cleanup is cancelled. Checkpoints go
+only to a caller-owned store; the legacy file store stages privately.
+"""
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+import doc2md
+import pdf_to_markdown as core
+from doc2md import checkpoints
+from doc2md.lab import synthetic
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def fake_ocr(monkeypatch):
+    monkeypatch.setattr(core.DocumentConverter, "ocr_page", synthetic.FakeOcr())
+
+
+@pytest.fixture
+def local_ai(monkeypatch):
+    """A loopback 'local' model that answers without a server."""
+    monkeypatch.setattr(core, "verify_local_model", Mock())
+    calls = []
+
+    def complete(self, prompt, model, image=None):
+        calls.append(model)
+        return {"content": f"cleaned chunk {len(calls)}", "input_tokens": 3, "output_tokens": 2}
+    monkeypatch.setattr(core.OpenRouterClient, "_complete", complete)
+    return calls
+
+
+def tree(*roots):
+    return {root: sorted(str(p) for p in Path(root).rglob("*")) if Path(root).exists() else None
+            for root in roots}
+
+
+def long_pdf(folder):
+    """A text PDF long enough to split into several AI chunks."""
+    import pymupdf
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "long.pdf"
+    doc = pymupdf.open()
+    for page_number in range(12):
+        page = doc.new_page()
+        text = " ".join(f"Synthetic paragraph {page_number}-{n} about routine scheduling." for n in range(60))
+        page.insert_textbox(pymupdf.Rect(36, 36, 576, 756), text, fontsize=7)
+    doc.save(path)
+    return path
+
+
+def test_plain_conversion_creates_no_data_folder(tmp_path):
+    source = synthetic.build(synthetic.BY_NAME["note_txt"], tmp_path / "in")
+    data = tmp_path / "absent-data"
+    env = dict(os.environ, DOC2MD_DATA_DIR=str(data))
+    code = f"import doc2md; doc2md.convert({str(source)!r})"
+    subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env, check=True)
+    assert not data.exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["in"]
+
+
+def test_cancelled_ai_conversion_leaves_the_filesystem_untouched(tmp_path, monkeypatch, local_ai):
+    source = long_pdf(tmp_path / "in")
+    work = tmp_path / "cwd"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    watched = (tmp_path, tempfile.gettempdir(), core.DATA_DIR)
+    before = tree(*watched)
+    token = doc2md.CancelToken()
+
+    def progress(event):
+        if event.message.startswith("AI chunk 1/"):
+            token.cancel()
+    options = doc2md.ConvertOptions(ai=doc2md.AiOptions(model="llama-local"))
+    with pytest.raises(doc2md.Cancelled):
+        doc2md.convert(source, options, progress=progress, cancel=token)
+    assert local_ai == ["llama-local"]  # stopped after the first chunk
+    assert tree(*watched) == before
+
+
+def test_checkpoints_go_only_to_a_caller_owned_store(tmp_path, monkeypatch, local_ai):
+    source = long_pdf(tmp_path / "in")
+    monkeypatch.chdir(tmp_path)
+    before = tree(tmp_path)
+    store = checkpoints.MemoryCheckpointStore()
+    token = doc2md.CancelToken()
+
+    def progress(event):
+        if event.message.startswith("AI chunk 1/"):
+            token.cancel()
+    options = doc2md.ConvertOptions(ai=doc2md.AiOptions(model="llama-local"), checkpoint_store=store)
+    with pytest.raises(doc2md.Cancelled):
+        doc2md.convert(source, options, progress=progress, cancel=token)
+    assert store.saves == 1 and store.state["parts"] == ["cleaned chunk 1"]
+    assert tree(tmp_path) == before
+
+    # Resuming from the store skips the completed chunk.
+    result = doc2md.convert(source, options)
+    total = store.state["total_chunks"]
+    assert total > 2 and store.state["chunk_index"] == total
+    assert "cleaned chunk 1" in result.markdown and len(local_ai) == total  # chunk 1 ran once
+    assert tree(tmp_path) == before
+    assert doc2md.ConvertOptions(checkpoint_store=store).to_dict()["checkpoint_store"] == "MemoryCheckpointStore"
+
+
+def test_file_store_stages_privately_and_never_follows_links(tmp_path):
+    folder = tmp_path / "job"
+    folder.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("unrelated file")
+    # v2 staged at the fixed name checkpoint.json.tmp, which followed this link.
+    (folder / "checkpoint.json.tmp").symlink_to(outside)
+    store = checkpoints.FileCheckpointStore(folder)
+    store.save({"parts": ["private text"]})
+    assert outside.read_text() == "unrelated file"
+    assert stat.S_IMODE((folder / "checkpoint.json").stat().st_mode) == 0o600
+    assert store.load() == {"parts": ["private text"]}
+    assert sorted(p.name for p in folder.iterdir()) == ["checkpoint.json", "checkpoint.json.tmp"]
+
+    # A link planted at checkpoint.json is replaced, not written through, and
+    # never read as a checkpoint.
+    (folder / "checkpoint.json").unlink()
+    (folder / "checkpoint.json").symlink_to(outside)
+    assert store.load() is None
+    store.save({"parts": ["again"]})
+    assert outside.read_text() == "unrelated file"
+    assert not (folder / "checkpoint.json").is_symlink()
+
+    # A missing folder is created private, on first save only.
+    fresh = checkpoints.FileCheckpointStore(tmp_path / "later" / "job")
+    assert fresh.load() is None and not (tmp_path / "later").exists()
+    fresh.save({"parts": ["x"]})
+    assert stat.S_IMODE((tmp_path / "later" / "job").stat().st_mode) == 0o700
+
+
+def test_legacy_checkpoint_dir_keeps_the_v2_layout(tmp_path, local_ai):
+    converter = core.DocumentConverter()
+    client = core.LocalClient()
+    parts, _, _ = converter._run_ai_chunks(["one", "two"], client, "m", checkpoint_dir=tmp_path / "job")
+    state = json.loads((tmp_path / "job" / "checkpoint.json").read_text())
+    assert state["chunk_index"] == 2 and state["parts"] == parts
+    assert sorted(p.name for p in (tmp_path / "job").iterdir()) == ["checkpoint.json"]
+    legacy = doc2md.ConvertOptions.from_legacy(checkpoint_dir=tmp_path / "job")
+    assert isinstance(legacy.checkpoint_store, checkpoints.FileCheckpointStore)

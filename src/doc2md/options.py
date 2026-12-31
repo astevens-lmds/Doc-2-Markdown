@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
-from pathlib import Path
 from typing import Literal, Optional
 
 TableEngine = Literal["auto", "pdfplumber", "tabula", "off"]
@@ -44,8 +43,9 @@ class ConvertOptions:
     ``include_metadata`` Prepend YAML front matter (title, pages, source...).
     ``wrap_xml``       Wrap the output in ``<document name="...">``.
     ``ai``             Optional :class:`AiOptions`.
-    ``checkpoint_dir`` Where AI chunk checkpoints go. The only option that
-                       makes the core write anything, and only when ``ai`` is set.
+    ``checkpoint_store`` Caller-owned AI checkpoint store (``load``/``save``,
+                       see :mod:`doc2md.checkpoints`). The core itself never
+                       writes; without a store, AI progress is not persisted.
     """
 
     force_ocr: bool = False
@@ -56,7 +56,7 @@ class ConvertOptions:
     include_metadata: bool = True
     wrap_xml: bool = False
     ai: Optional[AiOptions] = None
-    checkpoint_dir: Optional[Path] = None
+    checkpoint_store: Optional[object] = None
 
     def __post_init__(self):
         if self.tables not in TABLE_ENGINES:
@@ -74,8 +74,8 @@ class ConvertOptions:
             "include_metadata": self.include_metadata,
             "wrap_xml": self.wrap_xml,
         }
-        if self.checkpoint_dir is not None:
-            kwargs["checkpoint_dir"] = Path(self.checkpoint_dir)
+        if self.checkpoint_store is not None:
+            kwargs["checkpoint_store"] = self.checkpoint_store
         return kwargs
 
     @classmethod
@@ -83,8 +83,12 @@ class ConvertOptions:
         """Build options from v2 ``convert_file`` keyword arguments."""
         mapping = {"use_ocr": "force_ocr", "use_pymupdf4llm": "fast_path", "use_tika": "use_tika",
                    "detect_headers": "detect_headers", "include_metadata": "include_metadata",
-                   "wrap_xml": "wrap_xml", "checkpoint_dir": "checkpoint_dir"}
+                   "wrap_xml": "wrap_xml"}
         values = {}
+        if kwargs.get("checkpoint_dir") is not None:
+            from .checkpoints import FileCheckpointStore
+            values["checkpoint_store"] = FileCheckpointStore(kwargs.pop("checkpoint_dir"))
+        kwargs.pop("checkpoint_dir", None)
         use_tables, use_tabula = kwargs.pop("use_tables", True), kwargs.pop("use_tabula", False)
         values["tables"] = "off" if not use_tables else "tabula" if use_tabula else "auto"
         for key, value in kwargs.items():
@@ -98,5 +102,5 @@ class ConvertOptions:
         data["ai"] = None if self.ai is None else {
             "model": self.ai.model, "provider": self.ai.provider, "base_url": self.ai.base_url,
             "vision": self.ai.vision, "custom_prompt": self.ai.prompt is not None}
-        data["checkpoint_dir"] = str(self.checkpoint_dir) if self.checkpoint_dir else None
+        data["checkpoint_store"] = type(self.checkpoint_store).__name__ if self.checkpoint_store else None
         return data

@@ -187,7 +187,8 @@ class EbookReader:
                 parts, total_input_tokens, total_output_tokens = self._run_ai_chunks(
                     self._split_text(raw_content), ai_client, ai_model, custom_prompt,
                     check_cancel=kwargs.get("check_cancel"), progress_callback=progress_callback,
-                    checkpoint_dir=kwargs.get("checkpoint_dir"))
+                    checkpoint_dir=kwargs.get("checkpoint_dir"),
+                    checkpoint_store=kwargs.get("checkpoint_store"))
                 final_content = "\n\n".join(parts)
 
             # Content retention check
