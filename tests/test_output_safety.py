@@ -1,0 +1,150 @@
+"""Batch and convert output safety (PR #9 review: blocking 2, high 6, high 7)."""
+import json
+import os
+import unicodedata
+
+import pytest
+
+import pdf_to_markdown as core
+from doc2md import cli
+from doc2md._paths import is_within
+from doc2md.lab import synthetic
+
+
+@pytest.fixture(autouse=True)
+def fake_ocr(monkeypatch):
+    monkeypatch.setattr(core.DocumentConverter, "ocr_page", synthetic.FakeOcr())
+
+
+def build(name, folder):
+    return synthetic.build(synthetic.BY_NAME[name], folder)
+
+
+def run(capsys, *argv):
+    code = cli.main([str(a) for a in argv])
+    out, err = capsys.readouterr()
+    return code, out, err
+
+
+def case_insensitive(folder):
+    probe = folder / "CaseProbe"
+    probe.mkdir()
+    try:
+        return (folder / "caseprobe").exists()
+    finally:
+        probe.rmdir()
+
+
+# --- blocking 2: directory aliases -------------------------------------------------
+
+def test_case_alias_output_is_the_input_and_is_refused(tmp_path, capsys):
+    if not case_insensitive(tmp_path):
+        pytest.skip("needs a case-insensitive volume (macOS default)")
+    folder = tmp_path / "Demo"
+    build("text_pdf", folder)
+    sibling = folder / "record.txt"
+    sibling.write_text("ORIGINAL SIBLING, not selected by -e .pdf")
+    with pytest.raises(SystemExit):
+        run(capsys, "batch", folder, "-o", tmp_path / "demo", "-e", ".pdf", "-f", "txt", "--overwrite")
+    assert sibling.read_text() == "ORIGINAL SIBLING, not selected by -e .pdf"
+    assert sorted(p.name for p in folder.iterdir()) == ["record.pdf", "record.txt"]
+
+
+def test_unicode_normalisation_alias_is_refused(tmp_path, capsys):
+    nfc = tmp_path / unicodedata.normalize("NFC", "Dossier Dé")
+    nfd = tmp_path / unicodedata.normalize("NFD", "Dossier Dé")
+    build("note_txt", nfc)
+    if not nfd.exists():
+        pytest.skip("volume distinguishes Unicode normalisation forms")
+    with pytest.raises(SystemExit):
+        run(capsys, "batch", nfc, "-o", nfd, "--overwrite")
+    assert sorted(p.name for p in nfc.iterdir()) == ["note.txt"]
+
+
+def test_identity_containment_helper(tmp_path):
+    root = tmp_path / "Root"
+    (root / "sub").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(root, target_is_directory=True)
+    assert is_within(root / "sub" / "not-yet" / "file.md", root)
+    assert is_within(tmp_path / "link" / "new", root)
+    assert not is_within(tmp_path / "elsewhere", root)
+    if case_insensitive(tmp_path):
+        assert is_within(tmp_path / "root" / "SUB" / "x", root)
+
+
+def test_markdown_link_to_the_input_root(tmp_path, capsys):
+    folder = tmp_path / "case"
+    build("text_pdf", folder)
+    build("note_txt", folder)
+    (folder / "markdown").symlink_to(folder, target_is_directory=True)
+    # As the default destination it is the input itself: refused.
+    with pytest.raises(SystemExit):
+        run(capsys, "batch", folder, "-r")
+    assert sorted(p.name for p in folder.iterdir()) == ["markdown", "note.txt", "record.pdf"]
+    # With an explicit destination it hides nothing.
+    code, out, _ = run(capsys, "batch", folder, "-r", "-o", tmp_path / "out", "--json")
+    data = json.loads(out)
+    assert code == 0 and data["succeeded"] == 2
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["note.md", "record.md"]
+
+
+# --- high 6: batch must not drop sources -------------------------------------------
+
+def test_sources_in_a_markdown_folder_are_converted(tmp_path, capsys):
+    folder = tmp_path / "case"
+    build("text_pdf", folder / "markdown")          # a genuine PDF the user filed there
+    build("scan_pdf", folder)
+    build("note_txt", folder / "markdown" / "memos")  # a genuine TXT, no matching source
+    exported = folder / "markdown" / "scan.txt"      # a previous default run's TXT export
+    exported.write_text("exported text of scan.pdf")
+    code, out, _ = run(capsys, "batch", folder, "-r", "-o", tmp_path / "out", "-e", ".pdf", ".txt", "--json")
+    data = json.loads(out)
+    converted = sorted(os.path.relpath(r["input"], folder) for r in data["results"])
+    assert code == 0 and converted == ["markdown/memos/note.txt", "markdown/record.pdf", "scan.pdf"]
+    assert (tmp_path / "out" / "markdown" / "record.md").is_file()
+    assert exported.read_text() == "exported text of scan.pdf"
+
+
+def test_only_the_selected_destination_is_excluded(tmp_path, capsys):
+    folder = tmp_path / "case"
+    build("note_txt", folder)
+    build("note_eml", folder / "converted")
+    code, out, _ = run(capsys, "batch", folder, "-r", "-o", folder / "converted", "--json")
+    data = json.loads(out)
+    assert code == 0 and [os.path.basename(r["input"]) for r in data["results"]] == ["note.txt"]
+
+
+# --- high 7: partial results never replace complete work ---------------------------
+
+def test_convert_partial_never_replaces_existing_output(tmp_path, capsys):
+    source = build("failed_ocr_pdf", tmp_path / "in")
+    target = tmp_path / "out" / "fax.md"
+    target.parent.mkdir()
+    target.write_text("complete reviewed transcript")
+    code, _, err = run(capsys, "convert", source, "-o", target, "--overwrite")
+    assert code == cli.EXIT_PARTIAL
+    assert target.read_text() == "complete reviewed transcript"
+    partial = tmp_path / "out" / "fax.partial.md"
+    assert "extraction failed" in partial.read_text() and "fax.partial.md" in err
+    # A second partial run never replaces the first partial file either.
+    code, _, _ = run(capsys, "convert", source, "-o", target, "--overwrite")
+    assert code == cli.EXIT_PARTIAL and (tmp_path / "out" / "fax.partial (2).md").is_file()
+    # Without an existing file the partial result goes to the target (v2 behaviour).
+    fresh = tmp_path / "fresh" / "fax.md"
+    fresh.parent.mkdir()
+    assert run(capsys, "convert", source, "-o", fresh)[0] == cli.EXIT_PARTIAL and fresh.is_file()
+
+
+def test_batch_partial_never_replaces_existing_output(tmp_path, capsys):
+    folder = tmp_path / "case"
+    build("failed_ocr_pdf", folder)
+    build("note_txt", folder)
+    existing = folder / "markdown" / "fax.md"
+    existing.parent.mkdir()
+    existing.write_text("complete reviewed transcript")
+    code, out, _ = run(capsys, "batch", folder, "--overwrite", "--json")
+    data = json.loads(out)
+    assert code == 1 and data["failed"] == 1 and data["succeeded"] == 1
+    partial = next(r for r in data["results"] if r["status"] == "partial")
+    assert partial["output"].endswith("fax.partial.md") and "fax.md kept" in partial["error"]
+    assert existing.read_text() == "complete reviewed transcript"

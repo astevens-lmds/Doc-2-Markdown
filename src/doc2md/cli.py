@@ -77,10 +77,15 @@ def cmd_convert(args):
         if target.is_dir():
             target = target / (Path(args.file).stem + suffix)
         try:
-            if result.failed_pages and target.exists() and not args.overwrite:
-                raise ValueError("Incomplete conversion. Existing output preserved.")
-            written = publish_output(args.file, target, result.markdown, args.format,
-                                     overwrite=args.overwrite)
+            if result.failed_pages and (target.exists() or target.is_symlink()):
+                # A partial result never replaces a file, even with --overwrite.
+                from .batch import partial_path
+                written = publish_output(args.file, partial_path(target), result.markdown, args.format,
+                                         unique=True)
+                print(f"Kept {target}; the partial result is in {written.name}", file=sys.stderr)
+            else:
+                written = publish_output(args.file, target, result.markdown, args.format,
+                                         overwrite=args.overwrite)
         except FileExistsError:
             return _error(f"{target} exists. Use --overwrite to replace it.")
         except (OSError, ValueError) as error:
@@ -222,7 +227,8 @@ def build_parser():
     p.add_argument("file")
     p.add_argument("-o", "--output", help="Output file or existing folder (never replaced unless --overwrite)")
     p.add_argument("-f", "--format", choices=["markdown", "html", "txt", "docx"], default="markdown")
-    p.add_argument("--overwrite", action="store_true", help="Replace an existing output file")
+    p.add_argument("--overwrite", action="store_true",
+                   help="Replace an existing output file (never with a partial result)")
     p.add_argument("--json", action="store_true", help="Print the ConversionResult as JSON")
     _add_conversion_options(p)
     p.set_defaults(func=cmd_convert)

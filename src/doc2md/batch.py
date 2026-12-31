@@ -4,10 +4,15 @@
 Output-safety rules from v2.4.2/2.4.3 hold unchanged:
 
 * output goes to a separate folder (default ``<input>/markdown``), never beside
-  the sources, and an output folder equal to the input is refused;
+  the sources, and an output folder that is the input (compared by filesystem
+  identity, so case and Unicode aliases count) is refused;
+* only the selected destination, and outputs a previous default run verifiably
+  generated, are left out of the inputs; every other source is converted;
 * the whole plan is validated before any work starts: case-insensitive name
   collisions and outputs that are hard links to inputs stop the run;
-* existing outputs are skipped unless ``--overwrite`` is given;
+* existing outputs are skipped unless ``--overwrite`` is given, and a partial
+  conversion never replaces an existing file, even with ``--overwrite``: it is
+  written beside it as ``<name>.partial.<ext>``;
 * every file is staged and published atomically without replacing anything
   (hard link, or an exclusive create on exFAT/FAT/SMB), see ``publish_output``.
 """
@@ -15,9 +20,11 @@ import argparse
 import json
 import sys
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from ._paths import identity, is_within
 from .api import SUPPORTED_EXTENSIONS as _SUPPORTED, convert
 from .errors import Doc2MdError
 from .options import ConvertOptions
@@ -98,13 +105,20 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
         converted = convert(input_path, options)
         result["warnings"] = list(converted.warnings)
         result["pages"] = [page.status for page in converted.pages]
-        if converted.failed_pages and out_path.exists() and not overwrite:
-            raise ValueError("Incomplete conversion. Existing output preserved.")
-        out_path = publish_output(input_path, out_path, converted.markdown, output_format,
-                                  overwrite=overwrite)
+        kept = None
+        if converted.failed_pages and (out_path.exists() or out_path.is_symlink()):
+            # Never replace a file with a partial result, even with --overwrite.
+            kept = out_path
+            out_path = publish_output(input_path, partial_path(out_path), converted.markdown,
+                                      output_format, unique=True)
+        else:
+            out_path = publish_output(input_path, out_path, converted.markdown, output_format,
+                                      overwrite=overwrite)
         if converted.failed_pages:
-            result.update(status="partial", output=str(out_path),
-                          error=f"Check pages {converted.failed_pages}")
+            message = f"Check pages {converted.failed_pages}"
+            if kept is not None:
+                message += f"; existing {kept.name} kept, partial result in {out_path.name}"
+            result.update(status="partial", output=str(out_path), error=message)
         else:
             result.update(status="success", output=str(out_path))
 
@@ -116,6 +130,26 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
 
     result['elapsed'] = round(time.time() - start, 2)
     return result
+
+
+def partial_path(target):
+    """``record.md`` -> ``record.partial.md``: where an incomplete result goes."""
+    target = Path(target)
+    return target.with_name(f"{target.stem}.partial{target.suffix}")
+
+
+def _generated_by_default_run(path, root, default_tree, extensions):
+    """True for ``<input>/markdown/<rel>/<stem>.<out>`` whose source
+    ``<input>/<rel>/<stem>.<ext>`` exists: an export a default run wrote."""
+    if path.suffix.lower() not in OUTPUT_SUFFIX.values():
+        return False
+    try:
+        relative = path.resolve().relative_to(Path(default_tree).resolve())
+    except ValueError:
+        return False
+    folder = Path(root) / relative.parent
+    return any((folder / (path.stem + ext)).is_file() and not is_within(folder / (path.stem + ext), default_tree)
+               for ext in extensions if ext != path.suffix.lower())
 
 
 def run(input_dir, output=None, output_format="markdown", recursive=False, workers=1,
@@ -134,16 +168,19 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
     files = find_convertible_files(input_dir, extensions=extensions or None, recursive=recursive)
 
     output_root = Path(output) if output else Path(input_dir) / "markdown"
-    root = Path(input_dir).resolve()
-    resolved_output = output_root.resolve()
-    if resolved_output == root:
+    root = Path(input_dir)
+    if is_within(root, output_root) and is_within(output_root, root):
         fail("Choose an output directory separate from the input")
-    if resolved_output.is_relative_to(root):
-        files = [f for f in files if not f.resolve().is_relative_to(resolved_output)]
-    if output and (root / "markdown").resolve() != resolved_output:
-        # A previous default run's output tree is not input either.
-        default_tree = (root / "markdown").resolve()
-        files = [f for f in files if not f.resolve().is_relative_to(default_tree)]
+    # Leave out the selected destination (when it lies inside the input),
+    # nothing else wholesale.
+    if is_within(output_root, root):
+        files = [f for f in files if not is_within(f, output_root)]
+    default_tree = root / "markdown"
+    if output and default_tree.is_dir() and not is_within(root, default_tree):
+        # A previous default run's exports (a .txt or .docx beside its source's
+        # stem) are not input. Genuine documents in that folder still are.
+        files = [f for f in files if not (is_within(f, default_tree) and _generated_by_default_run(
+            f, root, default_tree, SUPPORTED_EXTENSIONS))]
 
     if not files:
         print(f"No convertible files found in: {input_dir}", file=out)
@@ -155,20 +192,25 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
 
     def destination(source):
         folder = output_root / source.relative_to(input_dir).parent
-        if not folder.resolve().is_relative_to(resolved_output):
+        if not is_within(folder, output_root):
             fail("Output directory escapes the requested destination")
         return folder
 
     # Validate the complete plan before starting any worker, including case
     # collisions on the default macOS filesystem and links to other inputs.
-    inputs = {(f.stat().st_dev, f.stat().st_ino) for f in files}
+    inputs = {identity(f) for f in files}
     targets = set()
     planned = []
     skipped_paths = []
     for source in files:
         target = destination(source) / (source.stem + OUTPUT_SUFFIX[output_format])
-        key = str(target.resolve()).casefold()
-        if key in targets or (target.exists() and (target.stat().st_dev, target.stat().st_ino) in inputs):
+        key = unicodedata.normalize("NFD", str(target.resolve())).casefold()
+        clash = key in targets or (target.exists() and identity(target) in inputs)
+        # Whatever the filters selected, never write over a file that sits in
+        # the input folder outside the destination.
+        clash = clash or ((target.exists() or target.is_symlink()) and is_within(target, root)
+                          and not is_within(target, output_root))
+        if clash:
             print(f"Conflicting output: {target}", file=sys.stderr)
             return 1
         targets.add(key)
