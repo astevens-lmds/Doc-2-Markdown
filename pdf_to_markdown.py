@@ -675,8 +675,25 @@ class ClientFactory:
 
 
 
-def publish_output(source, target, content, output_format="markdown"):
-    """Validate and replace only a completed file on the destination filesystem."""
+def numbered_paths(target):
+    yield target
+    number = 2
+    while True:
+        yield target.with_name(f"{target.stem} ({number}){target.suffix}")
+        number += 1
+
+
+def new_images_directory(output_path):
+    for folder in numbered_paths(output_path.with_name(output_path.stem + "_images")):
+        try:
+            folder.mkdir(parents=True)
+            return folder
+        except FileExistsError:
+            continue
+
+
+def publish_output(source, target, content, output_format="markdown", *, overwrite=False, unique=False):
+    """Publish a complete file atomically, refusing collisions by default."""
     source, target = Path(source), Path(target)
     if source.resolve() == target.resolve() or (target.exists() and source.samefile(target)):
         raise ValueError("Input and output refer to the same file")
@@ -695,7 +712,17 @@ def publish_output(source, target, content, output_format="markdown"):
         if not staged.stat().st_size or (output_format != "docx" and
                                        not staged.read_text(encoding="utf-8").strip()):
             raise ValueError("Export produced an empty file")
-        os.replace(staged, target)
+        if overwrite:
+            os.replace(staged, target)
+            return target
+        # A preflight existence check alone races concurrent writers.
+        for candidate in numbered_paths(target):
+            try:
+                os.link(staged, candidate)
+                return candidate
+            except FileExistsError:
+                if not unique:
+                    raise
 
 
 class DocumentConverter:
@@ -941,8 +968,7 @@ class DocumentConverter:
             images_dir = None
 
             if extract_images and output_path:
-                images_dir = Path(output_path).parent / f"{Path(output_path).stem}_images"
-                images_dir.mkdir(exist_ok=True)
+                images_dir = new_images_directory(Path(output_path))
 
             if progress_callback:
                 progress_callback(0, 1, "Extracting with PyMuPDF4LLM...")
@@ -1216,8 +1242,7 @@ class DocumentConverter:
         # Create images directory if extracting images
         images_dir = None
         if extract_images and not pymupdf4llm_result:
-            images_dir = output_path.parent / f"{output_path.stem}_images"
-            images_dir.mkdir(exist_ok=True)
+            images_dir = new_images_directory(output_path)
 
         # Extract text from all pages
         all_text_parts = []
@@ -1295,7 +1320,7 @@ class DocumentConverter:
                         image_ext = base_image["ext"]
                         image_filename = f"page{page_num + 1}_img{img_idx + 1}.{image_ext}"
                         image_path = images_dir / image_filename
-                        with open(image_path, "wb") as img_file:
+                        with open(image_path, "xb") as img_file:
                             img_file.write(image_bytes)
                     except Exception:
                         pass
@@ -1948,7 +1973,8 @@ class DocumentConverter:
             if tempdir:
                 shutil.rmtree(tempdir, ignore_errors=True)
 
-    def convert_file(self, input_path, output_path=None, wrap_xml=False, output_format="markdown", **kwargs):
+    def convert_file(self, input_path, output_path=None, wrap_xml=False, output_format="markdown",
+                     *, unique_output=False, **kwargs):
         """Dispatch conversion based on file extension."""
         path = Path(input_path)
         ext = path.suffix.lower()
@@ -1986,9 +2012,9 @@ class DocumentConverter:
         if not cost_info.get("output_tokens"):
             cost_info["output_tokens"] = self.count_tokens(content)
             cost_info["estimated_tokens"] = True
-        if cost_info.get("failed_pages") and final_path.exists():
+        if not unique_output and cost_info.get("failed_pages") and final_path.exists():
             raise ValueError("Incomplete conversion. Existing output preserved.")
-        publish_output(path, final_path, content, output_format)
+        final_path = publish_output(path, final_path, content, output_format, unique=unique_output)
         return content, final_path, cost_info
 
     def _run_ai_chunks(self, chunks, ai_client, ai_model, custom_prompt=None,
@@ -2232,9 +2258,7 @@ class MasterIndexGenerator:
         index_content.insert(2, f"**Total Project Tokens:** {total_tokens}\n---\n")
 
         output_file = folder / "master_index.md"
-        publish_output(folder, output_file, "\n".join(index_content))
-            
-        return output_file
+        return publish_output(folder, output_file, "\n".join(index_content), unique=True)
 
 
 class PDFToMarkdownApp:
@@ -2268,6 +2292,7 @@ class PDFToMarkdownApp:
         self.is_paused = False
         self.cancel_requested = False
         self.last_output_folder = None
+        self.latest_outputs = {}
         self.conversion_queue = queue.Queue()
         self.preview_content = ""
 
@@ -3116,7 +3141,7 @@ class PDFToMarkdownApp:
         pdf_path = values[0]
 
         # Check if output already exists
-        output_path = Path(self.get_output_path(pdf_path))
+        output_path = self.latest_outputs.get(pdf_path) or Path(self.get_output_path(pdf_path))
         if output_path.exists():
             with open(output_path, 'r', encoding='utf-8') as f:
                 content = f.read()
@@ -3134,7 +3159,7 @@ class PDFToMarkdownApp:
             
         values = self.file_tree.item(selected[0])['values']
         pdf_path = values[0]
-        output_path = Path(self.get_output_path(pdf_path))
+        output_path = self.latest_outputs.get(pdf_path) or Path(self.get_output_path(pdf_path))
         
         if output_path.exists():
             try:
@@ -3229,7 +3254,7 @@ class PDFToMarkdownApp:
 
             final_content = "\n\n---\n\n".join(merged_content)
 
-            publish_output(pdf_path, output_file, final_content)
+            output_file = publish_output(pdf_path, output_file, final_content, unique=True)
 
             self.log(f"Merged {len(items)} files to: {output_file}")
             self.last_output_folder = str(Path(output_file).parent)
@@ -3770,7 +3795,7 @@ class PDFToMarkdownApp:
 
              md_content, out_path, cost_info = self.converter.convert_file(
                     input_path,
-                    output_path=output_path, output_format=self.output_format.get(),
+                    output_path=output_path, output_format=self.output_format.get(), unique_output=True,
                     extract_images=self.extract_images.get(),
                     detect_headers=True,
                     progress_callback=progress_cb,
@@ -3788,6 +3813,7 @@ class PDFToMarkdownApp:
                     use_tika=self.config.get("use_tika", False),
                     use_tabula=self.config.get("use_tabula", False)
                 )
+             self.latest_outputs[input_path] = out_path
              for warning in cost_info.get("warnings", []):
                  self.safe_update(lambda warning=warning: self.log(warning))
              if cost_info.get("failed_pages"):
@@ -3807,7 +3833,7 @@ class PDFToMarkdownApp:
                  self.safe_update(lambda: self.track_usage(cost, cost_info.get('input_tokens',0) + cost_info.get('output_tokens',0)))
              
              self.safe_update(lambda: self.update_item_status(item, "Done", f"${cost:.4f}", f"{cost_info.get('input_tokens',0)+cost_info.get('output_tokens',0)}"))
-             self.safe_update(lambda: self.log(f"Converted: {filename}"))
+             self.safe_update(lambda: self.log(f"Converted: {filename} → {out_path.name}"))
              return True, cost
 
         except Exception as e:

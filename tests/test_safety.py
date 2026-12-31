@@ -116,7 +116,7 @@ def test_disabled_switches_cannot_upload(tmp_path, monkeypatch):
 def test_failed_export_preserves_original(tmp_path, monkeypatch):
     path = tmp_path / "original.txt"
     path.write_text("original")
-    assert batch_convert.convert_file(path, output_format="txt")["status"] == "error"
+    assert batch_convert.convert_file(path, tmp_path, output_format="txt")["status"] == "error"
     assert path.read_text() == "original"
     out = path.with_suffix(".html")
     out.write_text("existing")
@@ -125,7 +125,7 @@ def test_failed_export_preserves_original(tmp_path, monkeypatch):
         Path(target).write_text("incomplete")
         return False
     monkeypatch.setattr(core.ExportManager, "to_html", fail)
-    assert batch_convert.convert_file(path, output_format="html")["status"] == "error"
+    assert batch_convert.convert_file(path, tmp_path, output_format="html")["status"] == "error"
     assert out.read_text() == "existing"
 
 
