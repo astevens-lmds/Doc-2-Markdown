@@ -1,0 +1,345 @@
+"""Private, durable page checkpoints.
+
+Layout under a caller-owned root (``doc2md`` itself never picks one)::
+
+    root/                         0700, owned by this user, never a link
+      <key>/                      one conversion: sha256(source digest, options, engine version)
+        manifest.json             page count, triage, route
+        w000001-000032.json       one window: its pages' Markdown (plaintext derived data)
+        .lock                     held (flock) while a conversion uses this key
+
+Every file is created exclusively with mode 0600 under a random name relative
+to a pinned folder descriptor, fsynced and renamed into place, so a crash
+leaves either the previous state or the new one and a planted link is never
+followed. Reads refuse links, hard links and files owned by someone else.
+Checkpoints are plaintext derived data: they follow the retention setting
+(:meth:`PageCheckpointStore.sweep`), are removed by :meth:`RunFolder.discard`
+once the caller has published the result, and are deleted with the owning
+job by the CLI, MCP and web front ends.
+"""
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+import os
+import re
+import secrets
+import stat
+import tempfile
+import time
+import weakref
+from pathlib import Path
+from typing import Optional
+
+from .model import ENGINE_VERSION, PageResult
+
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_WINDOW = re.compile(r"w(\d{6,7})-(\d{6,7})\.json")
+_KEY = re.compile(r"[0-9a-f]{64}")
+
+
+def checkpoint_key(source_sha256: str, fingerprint: dict) -> str:
+    """Key of one conversion: the source bytes, page-affecting options, engine version."""
+    identity = json.dumps([ENGINE_VERSION, source_sha256, fingerprint], sort_keys=True)
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def _open_private_dir(path, *, dir_fd=None, create=True):
+    """Open (creating 0700 if asked) a real, private folder; return its descriptor."""
+    if create:
+        try:
+            os.mkdir(path, 0o700, dir_fd=dir_fd)
+        except FileExistsError:
+            pass
+    fd = os.open(path, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=dir_fd)
+    info = os.fstat(fd)
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077):
+        os.close(fd)
+        raise PermissionError(errno.EPERM, "Checkpoint folder must be private (0700, owned by you)")
+    return fd
+
+
+def _remove_tree(fd_parent, name):
+    """Delete a checkpoint folder: regular files only, never through a link."""
+    try:
+        fd = os.open(name, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=fd_parent)
+    except OSError:
+        return False
+    try:
+        for entry in os.listdir(fd):
+            info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                os.unlink(entry, dir_fd=fd)
+    finally:
+        os.close(fd)
+    try:
+        os.rmdir(name, dir_fd=fd_parent)
+        return True
+    except OSError:
+        return False
+
+
+class RunFolder:
+    """The checkpoint folder of one conversion (one key)."""
+
+    def __init__(self, store: "PageCheckpointStore", key: str, fd: int, temporary: bool = False):
+        self.store, self.key, self.fd, self.temporary = store, key, fd, temporary
+        self._lock_fd = None
+        self.discarded = False
+
+    # -- locking: one live conversion per key (two MCP jobs on one file share pages, not writes)
+    def lock(self, wait=True):
+        import fcntl
+        if self._lock_fd is None:
+            self._lock_fd = os.open(".lock", os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600, dir_fd=self.fd)
+        flags = fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB)
+        fcntl.flock(self._lock_fd, flags)
+
+    def unlock(self):
+        if self._lock_fd is not None:
+            os.close(self._lock_fd)
+            self._lock_fd = None
+
+    # -- files
+    def write_json(self, name: str, data) -> None:
+        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        staged = f".tmp-{secrets.token_hex(8)}"
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600, dir_fd=self.fd)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.rename(staged, name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+            os.fsync(self.fd)
+        except BaseException:
+            try:
+                os.unlink(staged, dir_fd=self.fd)
+            except OSError:
+                pass
+            raise
+
+    def read_json(self, name: str):
+        try:
+            fd = os.open(name, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=self.fd)
+        except OSError:
+            return None
+        try:
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+                        or info.st_mode & 0o077):
+                    return None
+                return json.loads(stream.read().decode("utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    def names(self):
+        try:
+            return os.listdir(self.fd)
+        except OSError:
+            return []
+
+    # -- windows
+    @staticmethod
+    def window_name(first: int, last: int) -> str:
+        return f"w{first:06d}-{last:06d}.json"
+
+    def save_window(self, first, last, pages, warnings, engine):
+        self.write_json(self.window_name(first, last), {
+            "key": self.key, "first": first, "last": last, "engine": engine, "warnings": list(warnings),
+            "pages": [page.to_json() for page in pages]})
+
+    def load_window(self, name):
+        """``(first, last, engine, pages, warnings)`` or None if missing or invalid."""
+        match = _WINDOW.fullmatch(name)
+        data = self.read_json(name)
+        if not match or not isinstance(data, dict) or data.get("key") != self.key:
+            return None
+        first, last = int(match[1]), int(match[2])
+        try:
+            pages = [PageResult.from_json(item) for item in data.get("pages", [])]
+        except ValueError:
+            return None
+        warnings = data.get("warnings", [])
+        if ([page.number for page in pages] != list(range(first, last + 1)) or data.get("first") != first
+                or data.get("last") != last or not isinstance(warnings, list)
+                or not all(isinstance(w, str) for w in warnings) or not isinstance(data.get("engine"), str)):
+            return None
+        return first, last, data["engine"], pages, warnings
+
+    def windows(self):
+        """Valid saved windows: ``{(first, last): engine}``."""
+        found = {}
+        for name in self.names():
+            match = _WINDOW.fullmatch(name)
+            if match:
+                data = self.read_json(name)
+                if isinstance(data, dict) and data.get("key") == self.key and isinstance(data.get("engine"), str):
+                    found[(int(match[1]), int(match[2]))] = data["engine"]
+        return found
+
+    def remove_windows(self):
+        for name in self.names():
+            if _WINDOW.fullmatch(name):
+                try:
+                    os.unlink(name, dir_fd=self.fd)
+                except OSError:
+                    pass
+
+    def discard(self):
+        """Delete this conversion's checkpoints (after the caller published)."""
+        if self.discarded:
+            return
+        self.discarded = True
+        self.unlock()
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+        self.store._remove(self.key)
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def close(self):
+        self.unlock()
+        if not self.discarded:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.discarded = True
+
+
+class PageCheckpointStore:
+    """A private folder of page checkpoints, pinned by descriptor."""
+
+    def __init__(self, root, *, retention_days: Optional[int] = None):
+        self.root = Path(root)
+        self.retention_days = retention_days
+        self.temporary = False
+        self._fd = None
+
+    def _pin(self):
+        if self._fd is None:
+            parent = self.root.parent
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self._fd = _open_private_dir(str(self.root))
+        return self._fd
+
+    def open(self, key: str) -> RunFolder:
+        if not _KEY.fullmatch(key):
+            raise ValueError("Invalid checkpoint key")
+        root = self._pin()
+        self.sweep()
+        return RunFolder(self, key, _open_private_dir(key, dir_fd=root), self.temporary)
+
+    def exists(self, key: str) -> bool:
+        try:
+            return stat.S_ISDIR(os.stat(key, dir_fd=self._pin(), follow_symlinks=False).st_mode)
+        except OSError:
+            return False
+
+    def keys(self):
+        try:
+            return sorted(name for name in os.listdir(self._pin()) if _KEY.fullmatch(name))
+        except OSError:
+            return []
+
+    def _remove(self, key):
+        if self._fd is not None:
+            _remove_tree(self._fd, key)
+
+    def purge(self) -> int:
+        """Delete every checkpoint not in use. Returns the number removed."""
+        removed = 0
+        for key in self.keys():
+            if self._remove_if_idle(key):
+                removed += 1
+        return removed
+
+    def _remove_if_idle(self, key, older_than=None):
+        import fcntl
+        try:
+            fd = os.open(key, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=self._pin())
+        except OSError:
+            return False
+        try:
+            if older_than is not None and os.fstat(fd).st_mtime >= older_than:
+                return False
+            try:
+                lock = os.open(".lock", os.O_RDWR | _NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                lock = None
+            except OSError:
+                return False
+            try:
+                if lock is not None:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError:
+                        return False  # a live conversion
+                return _remove_tree(self._pin(), key)
+            finally:
+                if lock is not None:
+                    os.close(lock)
+        finally:
+            os.close(fd)
+
+    def sweep(self) -> int:
+        """Apply retention: delete idle checkpoints older than ``retention_days``."""
+        days = self.retention_days
+        if type(days) is not int or not 1 <= days <= 365:
+            return 0
+        cutoff = time.time() - days * 86400
+        return sum(1 for key in self.keys() if self._remove_if_idle(key, older_than=cutoff))
+
+    def close(self):
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class TemporaryPageStore(PageCheckpointStore):
+    """Private spool for callers without a store: removed when the result is released or collected."""
+
+    def __init__(self):
+        super().__init__(tempfile.mkdtemp(prefix="doc2md-pages-"))
+        self.temporary = True
+        self._finalizer = weakref.finalize(self, _remove_temporary, str(self.root))
+
+    def _pin(self):
+        if self._fd is None:
+            self._fd = _open_private_dir(str(self.root), create=False)
+        return self._fd
+
+    def remove(self):
+        self.close()
+        self._finalizer()
+
+
+def _remove_temporary(root):
+    import shutil
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def default_retention_days() -> Optional[int]:
+    """The user's retention setting, or None (never delete) if it cannot be read."""
+    try:
+        from .. import config
+        days = config.load_config()["retention_days"]
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        return None
+    return days if type(days) is int and 1 <= days <= 365 else None

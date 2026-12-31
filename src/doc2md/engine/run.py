@@ -1,0 +1,482 @@
+"""The page-window orchestrator: triage, routing, windows, checkpoints, resume.
+
+``convert_pdf_pages`` reproduces the v3.0 PDF path (fast path when every page
+has a text layer, otherwise the per-page path with OCR and tables) window by
+window, so its assembled output is byte-identical to the whole-document call.
+"""
+from __future__ import annotations
+
+import os
+import time
+from collections import deque
+from dataclasses import dataclass
+from typing import Optional
+
+from ..progress import ProgressEvent
+from .assemble import PageSet
+from .model import WindowContext
+from .route import Router
+from .slots import SlotPool, default_workers
+from .store import PageCheckpointStore, TemporaryPageStore, checkpoint_key
+
+# Seconds per page per worker, measured on an M-series Mac (see the lab bench).
+RATES = {"text": 0.04, "scan": 0.55, "faint": 0.55, "blank": 0.005}
+
+
+@dataclass
+class Execution:
+    """How to run a conversion. Never changes the output.
+
+    ``workers``       page-worker processes (None: cores minus ``reserve``;
+                      1: everything in this process).
+    ``window_pages``  pages per window (checkpoint granularity).
+    ``page_store``    caller-owned :class:`PageCheckpointStore`; without one,
+                      pages spool to a private temporary folder that is
+                      removed with the result.
+    ``resume``        reuse matching checkpoints (False: start over).
+    ``slots``         a :class:`SlotPool` shared with other conversions.
+    ``quiet_workers`` discard worker stderr too (MCP).
+    """
+
+    workers: Optional[int] = None
+    window_pages: int = 32
+    page_store: Optional[PageCheckpointStore] = None
+    resume: bool = True
+    slots: Optional[SlotPool] = None
+    quiet_workers: bool = False
+    reserve: int = 2
+    min_parallel_windows: int = 3
+
+    def worker_count(self, tasks: int) -> int:
+        if tasks < self.min_parallel_windows:
+            return 1   # spawning workers costs more than it saves on short documents
+        count = self.workers if self.workers else default_workers(self.reserve)
+        return max(1, min(int(count), tasks))
+
+
+def eligible(options) -> bool:
+    """Formats and options the page-window engine handles (PDF without AI or Tika)."""
+    return not (options.ai or options.use_tika)
+
+
+def fingerprint(options) -> dict:
+    """Options that change page results (assembly-only options are excluded)."""
+    return {"force_ocr": options.force_ocr, "tables": options.tables, "fast_path": options.fast_path,
+            "detect_headers": options.detect_headers,
+            "page_range": list(options.page_range) if options.page_range else None}
+
+
+def estimate_seconds(kinds, workers: int = 1) -> float:
+    total = sum(RATES.get(kind, RATES["text"]) for kind in kinds)
+    return total / max(1, workers)
+
+
+def describe_estimate(kinds, workers: int) -> str:
+    counts = {}
+    for kind in kinds:
+        counts[kind] = counts.get(kind, 0) + 1
+    scanned = counts.get("scan", 0) + counts.get("faint", 0)
+    seconds = estimate_seconds(kinds, workers)
+    when = f"{seconds / 60:.0f} min" if seconds >= 90 else f"{max(1, round(seconds))} s"
+    return (f"{len(kinds):,} pages: {counts.get('text', 0):,} text, {scanned:,} scanned, "
+            f"{counts.get('blank', 0):,} blank; about {when} with {workers} worker"
+            f"{'s' if workers != 1 else ''}")
+
+
+# --- worker side -----------------------------------------------------------------------------
+
+_worker_state = {}
+
+
+class _Stop(Exception):
+    pass
+
+
+def _init_worker(cancel_event, progress_queue, quiet, slot_folder, slot_count):
+    from .._hardening import harden_worker
+    harden_worker(quiet=quiet)
+    _worker_state.update(cancel=cancel_event, queue=progress_queue,
+                         slots=SlotPool(slot_folder, slot_count) if slot_folder else None)
+
+
+def _task(kind, engine, ctx, pages):
+    """Run in a page worker: one window (or one triage batch)."""
+    state = _worker_state
+    cancel, queue, slots = state["cancel"], state["queue"], state["slots"]
+
+    def check_cancel():
+        if cancel.is_set():
+            raise _Stop()
+
+    slot = slots.acquire(cancel.is_set) if slots else None
+    if slots and slot is None:
+        raise _Stop()
+    try:
+        def page_done(number):
+            queue.put(number)
+        if kind == "classify":
+            from .pdf_engines import classify
+            return classify(ctx.path, pages, check_cancel, page_done)
+        from .pdf_engines import run_window
+        return run_window(engine, ctx, pages, check_cancel, page_done)
+    finally:
+        SlotPool.release(slot)
+
+
+# --- parent side -----------------------------------------------------------------------------
+
+class _Runner:
+    """Runs tasks in this process or in a pool of hardened spawned workers."""
+
+    def __init__(self, execution: Execution, cancel, tasks: int):
+        self.execution, self.cancel = execution, cancel
+        self.workers = execution.worker_count(tasks)
+        self.pool = None
+
+    def cancelled(self):
+        return self.cancel is not None and self.cancel.cancelled
+
+    def _raise_if_cancelled(self):
+        if self.cancelled():
+            from ..errors import Cancelled
+            raise Cancelled("Conversion cancelled")
+
+    def _start_pool(self):
+        import multiprocessing
+        from concurrent.futures import ProcessPoolExecutor
+        context = multiprocessing.get_context("spawn")
+        self.cancel_event, self.queue = context.Event(), context.Queue()
+        slots = self.execution.slots
+        self.pool = ProcessPoolExecutor(
+            max_workers=self.workers, mp_context=context, initializer=_init_worker,
+            initargs=(self.cancel_event, self.queue, self.execution.quiet_workers,
+                      slots.folder if slots else None, slots.count if slots else 0))
+
+    def run(self, kind, jobs, on_result, on_page):
+        """``jobs``: [(engine, ctx, pages)]. Calls ``on_result(job, output)`` in
+        submission order and ``on_page(number)`` as pages finish."""
+        if self.workers <= 1 or len(jobs) <= 1 and self.pool is None:
+            return self._run_here(kind, jobs, on_result, on_page)
+        return self._run_pool(kind, jobs, on_result, on_page)
+
+    def _run_here(self, kind, jobs, on_result, on_page):
+        from .pdf_engines import classify, run_window
+        slots = self.execution.slots
+        for job in jobs:
+            self._raise_if_cancelled()
+            engine, ctx, pages = job
+            slot = slots.acquire(self.cancelled) if slots else None
+            if slots and slot is None:
+                self._raise_if_cancelled()
+            try:
+                if kind == "classify":
+                    output = classify(ctx.path, pages, self._raise_if_cancelled, on_page)
+                else:
+                    output = run_window(engine, ctx, pages, self._raise_if_cancelled, on_page)
+            finally:
+                SlotPool.release(slot)
+            if on_result(job, output) is False:
+                return False
+        return True
+
+    def _drain(self, on_page):
+        import queue as queue_module
+        while True:
+            try:
+                number = self.queue.get_nowait()
+            except (queue_module.Empty, OSError, ValueError):
+                return
+            on_page(number)
+
+    def _run_pool(self, kind, jobs, on_result, on_page):
+        from concurrent.futures import FIRST_COMPLETED, wait
+        from concurrent.futures.process import BrokenProcessPool
+        from ..errors import ConversionFailed
+        if self.pool is None:
+            self._start_pool()
+        pending, inflight, ready, order = deque(enumerate(jobs)), {}, {}, 0
+        limit = self.workers * 2  # bounded results in flight
+        try:
+            while pending or inflight:
+                while pending and len(inflight) < limit:
+                    index, (engine, ctx, pages) = pending.popleft()
+                    inflight[self.pool.submit(_task, kind, engine, ctx, pages)] = index
+                done, _ = wait(list(inflight), timeout=0.1, return_when=FIRST_COMPLETED)
+                self._drain(on_page)
+                if self.cancelled():
+                    self._stop()
+                    self._raise_if_cancelled()
+                for future in done:
+                    index = inflight.pop(future)
+                    try:
+                        ready[index] = future.result()
+                    except BrokenProcessPool as error:
+                        raise ConversionFailed("A page worker stopped unexpectedly. Resume to continue.") from error
+                    except _Stop:
+                        self._raise_if_cancelled()
+                        raise ConversionFailed("Page worker stopped")
+                # Results are handed over in page order.
+                while order in ready:
+                    if on_result(jobs[order], ready.pop(order)) is False:
+                        for future in inflight:
+                            future.cancel()
+                        return False
+                    order += 1
+            self._drain(on_page)
+            return True
+        except BaseException:
+            self._stop()
+            raise
+
+    def _stop(self):
+        """Stop workers fast: signal, cancel queued work, then terminate stragglers."""
+        if self.pool is None:
+            return
+        self.cancel_event.set()
+        processes = list(getattr(self.pool, "_processes", {}).values())
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        deadline = time.monotonic() + 0.5
+        for process in processes:
+            process.join(max(0.0, deadline - time.monotonic()))
+            if process.is_alive():
+                process.terminate()
+        for process in processes:
+            process.join(2)
+            if process.is_alive():
+                process.kill()
+        self.pool = None
+
+    def close(self):
+        if self.pool is not None:
+            self.pool.shutdown(wait=True)
+            self.pool = None
+
+
+def _open_document(path, shown_name):
+    """Open the private copy: page count and metadata, with v3.0's errors."""
+    from ..readers import DocumentConverter
+    from ..readers.pdf import _library_output_to_log
+    fitz = DocumentConverter().fitz
+    try:
+        with _library_output_to_log():
+            doc = fitz.open(path)
+    except Exception as error:
+        message = str(error)
+        if "encrypted" in message.lower() or "password" in message.lower():
+            raise PermissionError(f"PDF is password-protected: {path}. "
+                                  "Please provide an unprotected version of the file.") from error
+        raise ValueError(f"Unable to open PDF (file may be corrupt): {path}. Error: {error}") from error
+    with doc:
+        if doc.is_encrypted:
+            raise PermissionError(f"PDF is password-protected and cannot be opened: {path}. "
+                                  "Please provide an unprotected version of the file.")
+        count = len(doc)
+        if count == 0:
+            raise ValueError(f"PDF has no pages: {path}")
+        meta = doc.metadata or {}
+        metadata = {"title": meta.get("title", ""), "author": meta.get("author", ""),
+                    "creation_date": meta.get("creationDate", ""), "page_count": count}
+    return count, metadata
+
+
+def convert_pdf_pages(path, source_name: str, options, execution: Optional[Execution] = None,
+                      progress=None, cancel=None, source_sha256: str = "") -> PageSet:
+    """Convert the PDF at ``path`` (a private copy) into a :class:`PageSet`."""
+    from ..errors import ConversionFailed, InvalidOptions
+    execution = execution or Execution()
+    path = str(path)
+    page_count, metadata = _open_document(path, source_name)
+    if options.page_range:
+        start, end = options.page_range
+        if not 1 <= start <= end <= page_count:
+            raise InvalidOptions("Page range is outside the document")
+        selected = list(range(start, end + 1))
+        metadata["page_count"] = len(selected)
+    else:
+        selected = list(range(1, page_count + 1))
+    window = max(1, int(execution.window_pages))
+    store = execution.page_store
+    temporary = store is None
+    if temporary:
+        store = TemporaryPageStore()
+    key = checkpoint_key(source_sha256 or "unknown", fingerprint(options))
+    run = store.open(key)
+    try:
+        run.lock(wait=False)
+    except OSError:
+        # Another live conversion owns these checkpoints: work privately instead.
+        run.close()
+        store, temporary = TemporaryPageStore(), True
+        run = store.open(key)
+        run.lock(wait=False)
+    try:
+        return _convert(run, path, source_name, options, execution, progress, cancel,
+                        page_count, metadata, selected, window)
+    except BaseException:
+        if temporary:
+            run.discard()
+            store.remove()
+        else:
+            run.close()
+        raise
+
+
+def _emit(progress, current, total, message, phase):
+    if progress is not None:
+        progress(ProgressEvent(int(current), int(total), message, phase))
+
+
+def _convert(run, path, source_name, options, execution, progress, cancel, page_count, metadata,
+             selected, window):
+    from .._deps import HAS_PYMUPDF4LLM
+    from ..errors import ConversionFailed
+    from .pdf_engines import converter
+
+    total = len(selected)
+    if not execution.resume:
+        run.remove_windows()
+        run.write_json("manifest.json", {})
+    manifest = run.read_json("manifest.json") or {}
+    planned_windows = len(range(0, total, window))
+    runner = _Runner(execution, cancel, planned_windows)
+    try:
+        # 1. Triage (saved in the manifest, so a resume never repeats it).
+        kinds = manifest.get("kinds") if manifest.get("page_count") == page_count else None
+        if not (isinstance(kinds, dict) and set(map(str, selected)) <= set(kinds)):
+            found, done = {}, [0]
+            _emit(progress, 0, total, "Checking pages...", "classify")
+
+            def classified(number):
+                done[0] += 1
+                if done[0] == total or done[0] % 25 == 0:
+                    _emit(progress, done[0], total, "Checking pages...", "classify")
+            batch = max(window, 64)
+            jobs = [(None, WindowContext(path=path), selected[i:i + batch]) for i in range(0, total, batch)]
+            runner.run("classify", jobs, lambda job, out: found.update(out), classified)
+            kinds = {str(n): kind for n, kind in found.items()}
+            manifest = {"page_count": page_count, "kinds": kinds}
+            run.write_json("manifest.json", manifest)
+        page_kinds = {n: kinds[str(n)] for n in selected}
+
+        # 2. Blank-back preflight OCR (v3.0: only on the fast path, only if no page is a scan).
+        router = Router(options, HAS_PYMUPDF4LLM)
+        preflight = {int(k): tuple(v) for k, v in (manifest.get("preflight") or {}).items()}
+        if router.wants_preflight(page_kinds.values()) and not manifest.get("preflight_done"):
+            reader = converter()
+            with reader.fitz.open(path) as probe:
+                for number, kind in page_kinds.items():
+                    if kind == "faint":
+                        runner._raise_if_cancelled()
+                        preflight[number] = reader._try_ocr(probe[number - 1])
+            manifest.update(preflight={str(k): list(v) for k, v in preflight.items()}, preflight_done=True)
+            run.write_json("manifest.json", manifest)
+        for number, result in preflight.items():
+            if page_kinds.get(number) == "faint":
+                page_kinds[number] = "blank" if tuple(result) == ("", None) else "scan"
+
+        workers = runner.workers
+        _emit(progress, 0, total, describe_estimate(list(page_kinds.values()), workers), "estimate")
+
+        # 3. Route, then convert window by window.
+        route = manifest.get("route") or router.document_route(page_kinds.values())
+        ctx = WindowContext(path=path, force_ocr=options.force_ocr, tables=options.tables,
+                            detect_headers=options.detect_headers)
+        while True:
+            outcome = _run_route(run, runner, route, ctx, selected, window, page_kinds, preflight,
+                                 progress, total)
+            if outcome is not None:
+                break
+            route = router.fallback_route(route)  # the fast path could not handle the document
+            manifest["route"] = route
+            run.write_json("manifest.json", manifest)
+        statuses, bates, header_sizes, page_warnings, window_warnings, windows = outcome
+        if manifest.get("route") != route:
+            manifest["route"] = route
+            run.write_json("manifest.json", manifest)
+    finally:
+        runner.close()
+
+    # 4. Zero silent drops: every page of the document has exactly one status.
+    for number in range(1, page_count + 1):
+        if number not in statuses:
+            if number in page_kinds:
+                raise ConversionFailed(f"Page {number} has no result. Convert again.")
+            statuses[number] = "skipped"
+    warnings = list(dict.fromkeys(window_warnings))
+    for number in selected:
+        warnings.extend(page_warnings.get(number, ()))
+    method = "pymupdf4llm" if route == "pymupdf4llm" else "pymupdf"
+    return PageSet(run=run, page_count=page_count, windows=windows, statuses=statuses, bates=bates,
+                   header_sizes=header_sizes, method=method, source_name=source_name,
+                   metadata=metadata if options.include_metadata else None, wrap_xml=options.wrap_xml,
+                   warnings=warnings)
+
+
+def _run_route(run, runner, route, ctx, selected, window, page_kinds, preflight, progress, total):
+    """Convert every window with ``route``. Returns the collected results, or
+    None if the fast path proved unusable (the caller re-routes)."""
+    plan = [(selected[i], selected[min(i + window, len(selected)) - 1]) for i in range(0, len(selected), window)]
+    saved = run.windows()
+    statuses, bates, header_sizes, page_warnings, window_warnings = {}, {}, set(), {}, []
+    usable = [True]
+    done = [0]
+
+    def absorb(first, last, pages, warnings):
+        if route == "pymupdf4llm" and not all(p.kind == "blank" or p.nonempty for p in pages):
+            usable[0] = False   # v3.0: an empty non-blank page sends the whole document per page
+            return False
+        for page in pages:
+            statuses[page.number] = page.status
+            if page.bates:
+                bates[page.number] = page.bates
+            header_sizes.update(size for _, size in page.headers)
+            if page.warnings:
+                page_warnings[page.number] = list(page.warnings)
+        window_warnings.extend(warnings)
+        return True
+
+    todo = []
+    for first, last in plan:
+        loaded = run.load_window(run.window_name(first, last)) if saved.get((first, last)) == route else None
+        if loaded is not None and absorb(first, last, loaded[3], loaded[4]):
+            done[0] += last - first + 1
+            continue
+        if not usable[0]:
+            return None
+        todo.append((first, last))
+    if done[0]:
+        _emit(progress, done[0], total, f"Resumed: {done[0]:,} pages from checkpoints", "extract")
+
+    def page_finished(number):
+        done[0] += 1
+        _emit(progress, done[0], total, "Converting pages...", "extract")
+
+    def finished(job, output):
+        engine, ctx_window, pages = job
+        if route == "pymupdf4llm" and not output.fast_path_ok:
+            usable[0] = False
+            return False
+        if not absorb(pages[0], pages[-1], output.pages, output.warnings):
+            return False
+        run.save_window(pages[0], pages[-1], output.pages, output.warnings, route)
+        return True
+
+    jobs = []
+    for first, last in todo:
+        pages = list(range(first, last + 1))
+        window_ctx = WindowContext(
+            path=ctx.path, force_ocr=ctx.force_ocr, tables=ctx.tables, detect_headers=ctx.detect_headers,
+            kinds={n: page_kinds[n] for n in pages},
+            preflight={n: preflight[n] for n in pages if n in preflight})
+        jobs.append((route, window_ctx, pages))
+    if jobs and runner.run("window", jobs, finished, page_finished) is False or not usable[0]:
+        return None
+    # Drop windows of an earlier, different window size so the folder holds one layout.
+    keep = {run.window_name(first, last) for first, last in plan}
+    for name in list(run.names()):
+        if name.startswith("w") and name.endswith(".json") and name not in keep:
+            try:
+                os.unlink(name, dir_fd=run.fd)
+            except OSError:
+                pass
+    return statuses, bates, header_sizes, page_warnings, window_warnings, plan

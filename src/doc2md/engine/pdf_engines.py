@@ -1,0 +1,246 @@
+"""Page engines for PDFs. They run in the calling process or in page workers.
+
+* ``pymupdf4llm`` (fast path): ``pymupdf4llm.to_markdown(pages=window)``, with
+  heading levels deferred to assembly (see :func:`_capture_headers`).
+* ``pymupdf`` (per-page path): the v3.0 per-page loop, page by page, with the
+  window's own table pass and local OCR. It calls the same
+  ``DocumentConverter._page_text`` as the whole-document loop.
+"""
+from __future__ import annotations
+
+import re
+import threading
+
+from .model import PageResult, WindowContext, WindowOutput
+
+_converter = None
+_SENTINEL = 10_000             # a heading of size s is rendered as '#' * (_SENTINEL + s)
+_SENTINEL_RUN = re.compile("#{%d,} " % _SENTINEL)
+_capture = threading.local()
+_install_lock = threading.Lock()
+_rag_headers = {}              # path -> IdentifyHeaders (pre-layout pymupdf4llm only)
+
+
+def converter():
+    """One DocumentConverter per process (class attributes stay patchable)."""
+    global _converter
+    from ..readers import DocumentConverter
+    if _converter is None or type(_converter) is not DocumentConverter:
+        _converter = DocumentConverter()
+    return _converter
+
+
+# --- Bates numbers --------------------------------------------------------------------------
+
+_BATES = re.compile(r"(?<![A-Za-z0-9])([A-Z][A-Z0-9]{0,11}(?:[_-][A-Z0-9]{1,12}){0,2})[ _-]?(\d{5,10})(?![0-9])")
+_NOT_BATES = {"MRN", "DOB", "PAGE", "PG", "ZIP", "FAX", "TEL", "PHONE", "ACCT", "ACCOUNT", "ID", "NPI", "DEA",
+              "SSN", "CLAIM", "CASE", "INV", "INVOICE", "PO", "REF", "ICD", "CPT", "NDC", "RX", "LOT", "NO",
+              "DATE", "TIME", "ORDER", "VISIT", "ENC", "FIN", "CSN", "HAR", "EXT"}
+
+
+def find_bates(text: str):
+    """The Bates label on a page (``ABC0001234``, ``SMITH-MED 000123``), or None.
+
+    A heuristic: only the last six and first four non-empty lines are
+    searched (Bates stamps sit in a footer or header), common record labels
+    such as MRN or DOB are ignored, and the last match wins.
+    """
+    lines = [line for line in text.splitlines() if line.strip()]
+    for region in (lines[-6:], lines[:4]):
+        found = None
+        for line in region:
+            for match in _BATES.finditer(line.replace("*", "").replace("`", "")):
+                if match.group(1).upper() not in _NOT_BATES:
+                    found = match.group(1) + match.group(0)[len(match.group(1)):].strip(" ")
+        if found:
+            return found
+    return None
+
+
+# --- triage -------------------------------------------------------------------------------
+
+def classify(path: str, pages: list, check_cancel=lambda: None, page_done=lambda n: None) -> dict:
+    """Triage each page: ``{number: text|scan|faint|blank}`` (the v3.0 rule)."""
+    from ..readers.pdf import _library_output_to_log
+    reader = converter()
+    kinds = {}
+    with _library_output_to_log(), reader.fitz.open(path) as doc:
+        for number in pages:
+            check_cancel()
+            kinds[number] = reader._page_kind(doc[number - 1])
+            page_done(number)
+    return kinds
+
+
+# --- fast path ----------------------------------------------------------------------------
+
+def _install_header_capture():
+    """Make pymupdf4llm's Layout path leave heading levels open.
+
+    pymupdf4llm ranks heading font sizes over *all parsed pages* (the six
+    largest become ``#`` to ``######``). Called per window, that ranking would
+    depend on the window. While capture is on (thread-local), each heading is
+    rendered as a long run of ``#`` that encodes its font size; the run is
+    removed and recorded as ``[offset, size]``, and the level is assigned at
+    assembly from the whole document's sizes: the same rule, same result.
+    """
+    with _install_lock:
+        from pymupdf4llm.helpers import document_layout as layout
+        current = layout.update_header_tags
+        if getattr(current, "_doc2md", False):
+            return
+        original = current
+
+        def update_header_tags(pages, header_fontsizes):
+            if not getattr(_capture, "on", False):
+                return original(pages, header_fontsizes)
+            counts = _capture.counts
+            for page in pages:
+                for box in page.boxes:
+                    if box.boxclass in ("title", "section-header"):
+                        box.header_level = _SENTINEL + int(box.max_fontsize)
+                        counts[page.page_number] = counts.get(page.page_number, 0) + 1
+
+        update_header_tags._doc2md = True
+        layout.update_header_tags = update_header_tags
+
+
+def _split_headers(text):
+    """Remove heading sentinels: ``(text without them, [[offset, size], ...])``."""
+    headers, pieces, last, removed = [], [], 0, 0
+    for match in _SENTINEL_RUN.finditer(text):
+        size = match.end() - match.start() - 1 - _SENTINEL
+        pieces.append(text[last:match.start()])
+        headers.append([match.start() - removed, size])
+        removed += match.end() - match.start()
+        last = match.end()
+    pieces.append(text[last:])
+    return "".join(pieces), headers
+
+
+def apply_headers(text, headers, levels):
+    """Insert ``'#' * level + ' '`` at each recorded heading offset."""
+    if not headers:
+        return text
+    out, last = [], 0
+    for offset, size in headers:
+        out.append(text[last:offset])
+        out.append("#" * levels(size) + " ")
+        last = offset
+    out.append(text[last:])
+    return "".join(out)
+
+
+def header_levels(sizes):
+    """pymupdf4llm's rule: the six largest heading sizes are levels 1-6, smaller ones 6."""
+    ranked = sorted(set(sizes), reverse=True)[:6]
+
+    def level(size):
+        if ranked and size >= ranked[-1]:
+            return ranked.index(size) + 1
+        return 6
+    return level
+
+
+class FastPathEngine:
+    name = "pymupdf4llm"
+
+    def run_window(self, ctx: WindowContext, pages: list, check_cancel, page_done) -> WindowOutput:
+        from .._deps import get_pymupdf4llm
+        from ..readers.pdf import _library_output_to_log
+        check_cancel()
+        library = get_pymupdf4llm()
+        options = dict(page_chunks=True, use_ocr=False, write_images=False, embed_images=False,
+                       dpi=150, image_format="png")
+        layout = getattr(library, "_use_layout", False)
+        try:
+            with _library_output_to_log():
+                if layout:
+                    _install_header_capture()
+                    _capture.on, _capture.counts = True, {}
+                elif hasattr(library, "IdentifyHeaders"):
+                    # Without Layout, pymupdf4llm ranks font sizes per call too.
+                    if ctx.path not in _rag_headers:
+                        _rag_headers.clear()
+                        _rag_headers[ctx.path] = library.IdentifyHeaders(ctx.path)
+                    options["hdr_info"] = _rag_headers[ctx.path]
+                try:
+                    chunks = library.to_markdown(ctx.path, pages=[n - 1 for n in pages], **options)
+                finally:
+                    _capture.on = False
+        except Exception:
+            return WindowOutput(pages=[], fast_path_ok=False)
+        if not isinstance(chunks, list) or len(chunks) != len(pages) or not all(
+                isinstance(chunk, dict) for chunk in chunks):
+            return WindowOutput(pages=[], fast_path_ok=False)
+        counts = getattr(_capture, "counts", {}) if layout else {}
+        results = []
+        for number, chunk in zip(pages, chunks):
+            raw = chunk.get("text", "")
+            if not isinstance(raw, str):
+                raw = str(raw)
+            text, headers = _split_headers(raw) if layout else (raw, [])
+            page_number = (chunk.get("metadata") or {}).get("page_number", number)
+            if layout and len(headers) != counts.get(page_number, 0):
+                # Text that merely looks like a sentinel: never guess a level.
+                return WindowOutput(pages=[], fast_path_ok=False)
+            # The v3.0 validity rule looks at the rendered text, headings included.
+            nonempty = bool(apply_headers(text, headers, lambda size: 1).strip())
+            kind = ctx.kinds.get(number, "text")
+            results.append(PageResult(number=number, status="blank" if kind == "blank" else "ok",
+                                      engine=self.name, text=text, headers=headers, nonempty=nonempty,
+                                      kind=kind, bates=find_bates(text)))
+            page_done(number)
+        return WindowOutput(pages=results)
+
+
+# --- per-page path ------------------------------------------------------------------------
+
+class PerPageEngine:
+    name = "pymupdf"
+
+    def run_window(self, ctx: WindowContext, pages: list, check_cancel, page_done) -> WindowOutput:
+        from .._deps import HAS_PDFPLUMBER, HAS_TABULA
+        from ..readers.pdf import _library_output_to_log
+        reader = converter()
+        window_warnings, tables = [], {}
+        indices = [n - 1 for n in pages]
+        check_cancel()
+        with _library_output_to_log():
+            if ctx.tables != "off":
+                if ctx.tables == "tabula" and HAS_TABULA:
+                    with reader.fitz.open(ctx.path) as probe:
+                        total = len(probe)
+                    tables = reader.extract_tables_tabula(ctx.path, total, None, None, window_warnings,
+                                                          pages=indices)
+                elif HAS_PDFPLUMBER:
+                    tables = reader.extract_tables_pdfplumber(ctx.path, None, None, window_warnings,
+                                                              pages=indices)
+            results = []
+            with reader.fitz.open(ctx.path) as doc:
+                for number in pages:
+                    check_cancel()
+                    page = doc[number - 1]
+                    kind = ctx.kinds.get(number, "text")
+                    warnings, status, text = [], "ok", ""
+                    if kind == "blank":
+                        status = "blank"
+                    else:
+                        preflight = ctx.preflight.get(number)
+                        text, status = reader._page_text(
+                            page, number, kind, "", use_ocr=ctx.force_ocr, use_vision=False,
+                            detect_headers=ctx.detect_headers, use_ai=False,
+                            preflight=tuple(preflight) if preflight is not None else None,
+                            warnings=warnings)
+                    text = reader._with_tables(text, tables.get(number - 1))
+                    results.append(PageResult(number=number, status=status, engine=self.name, text=text,
+                                              warnings=warnings, kind=kind, bates=find_bates(text)))
+                    page_done(number)
+        return WindowOutput(pages=results, warnings=window_warnings)
+
+
+ENGINES = {FastPathEngine.name: FastPathEngine, PerPageEngine.name: PerPageEngine}
+
+
+def run_window(engine: str, ctx: WindowContext, pages: list, check_cancel, page_done) -> WindowOutput:
+    return ENGINES[engine]().run_window(ctx, pages, check_cancel, page_done)
