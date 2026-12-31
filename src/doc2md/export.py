@@ -606,13 +606,19 @@ def _index_for(path):
     return path.with_name(f"{match[1]}.index{path.suffix}") if match else None
 
 
-def verify_volume_set(path):
+def verify_volume_set(path, snapshot_sha256=None):
     """What a reader may trust about the split export that ``path`` (an index or a volume) belongs to.
 
     ``state`` is ``complete`` (sealed index, every listed volume present with
     its recorded digest), ``publishing`` (an interrupted replacement: do not
     rely on it), ``incomplete`` (a volume is missing or changed),
-    ``unverified`` (no intact doc2md index) or ``none`` (not part of a set).
+    ``unverified`` (no intact doc2md index, or the set changed while it was
+    checked) or ``none`` (not part of a set).
+
+    ``snapshot_sha256`` is the digest of the exact bytes a caller read from
+    ``path`` and is about to return. ``complete`` then also means those bytes
+    are the ones this index generation lists (for an index: the index
+    itself), and the index did not change while the set was checked.
     """
     index = _index_for(path)
     if index is None:
@@ -625,15 +631,27 @@ def verify_volume_set(path):
     if found["status"] == "publishing":
         return {"state": "publishing", "count": found["count"], "volumes": names,
                 "problems": [f"{index.name}: publishing was interrupted; the volumes may mix two conversions"]}
+    name = Path(path).name
     problems = []
-    for name in names:
-        digest = _file_sha256(index.with_name(name))
+    for volume in names:
+        digest = _file_sha256(index.with_name(volume))
         if digest is None:
-            problems.append(f"{name}: missing or not a regular file")
-        elif digest != found["volumes"][name]:
-            problems.append(f"{name}: changed since it was published")
-    if Path(path).name != index.name and Path(path).name not in found["volumes"]:
-        problems.append(f"{Path(path).name}: not part of the set {index.name} lists")
+            problems.append(f"{volume}: missing or not a regular file")
+        elif digest != found["volumes"][volume]:
+            problems.append(f"{volume}: changed since it was published")
+    if name != index.name and name not in found["volumes"]:
+        problems.append(f"{name}: not part of the set {index.name} lists")
+    unverified = []
+    if snapshot_sha256 is not None:
+        listed = found["digest"] if name == index.name else found["volumes"].get(name)
+        if listed is not None and snapshot_sha256 != listed:
+            unverified.append(f"{name}: the text read is not the version {index.name} lists "
+                              "(it changed while it was read); read it again")
+    again = read_volume_set(index)
+    if again is None or (again["identity"], again["digest"]) != (found["identity"], found["digest"]):
+        unverified.append(f"{index.name}: the set changed while it was checked; read it again")
+    if unverified:
+        return {"state": "unverified", "count": found["count"], "volumes": names, "problems": unverified + problems}
     return {"state": "incomplete" if problems else "complete", "count": found["count"], "volumes": names,
             "problems": problems}
 

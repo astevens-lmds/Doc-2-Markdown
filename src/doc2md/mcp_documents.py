@@ -1,5 +1,6 @@
 """MCP document operations. Only spawned workers open documents or publish files."""
 import base64
+import hashlib
 import os
 import re
 import stat
@@ -94,8 +95,10 @@ def examine(policy, egress, tool, args):
         if tool == "read_markdown":
             if path.suffix.lower() not in (".md", ".markdown"):
                 raise UnsupportedFormat()
-            data = window(copy.read_text("utf-8"), source_id, args)
-            volume_set = _volume_set(policy, path)
+            raw = copy.read_bytes()
+            data = window(raw.decode("utf-8"), source_id, args)
+            # Verified against the exact bytes returned, not the file as it is now.
+            volume_set = _volume_set(policy, path, hashlib.sha256(raw).hexdigest())
             if volume_set is not None:
                 data["volume_set"] = volume_set
             return data
@@ -131,8 +134,12 @@ def examine(policy, egress, tool, args):
                         trust="untrusted", png=base64.b64encode(data).decode("ascii"))
 
 
-def _volume_set(policy, path):
-    """Digest check of the split export ``path`` belongs to (None if it is not a volume or index)."""
+def _volume_set(policy, path, snapshot_sha256):
+    """Digest check of the split export ``path`` belongs to (None if it is not a volume or index).
+
+    ``complete`` only if ``snapshot_sha256`` (the bytes returned) is what one
+    unchanged, verified index generation lists for ``path``.
+    """
     from .export import _index_for
     index = _index_for(path)
     if index is None:
@@ -141,7 +148,7 @@ def _volume_set(policy, path):
         policy.check(index, missing=True)
     except (PathDenied, LimitExceeded):
         return dict(state="unverified", count=0, problems=["index not readable here"])
-    found = verify_volume_set(path)
+    found = verify_volume_set(path, snapshot_sha256)
     if found["state"] == "none":
         return None
     return dict(state=found["state"], count=found["count"], problems=found["problems"][:20])

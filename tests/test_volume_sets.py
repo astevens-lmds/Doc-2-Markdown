@@ -498,6 +498,86 @@ def test_publish_lock_holds_where_flock_is_unavailable(tmp_path, monkeypatch):
     assert (out / "b.md").exists()
 
 
+# -- MCP read_markdown: the state describes the bytes returned -------------------------------
+
+def _mcp(tmp_path, monkeypatch):
+    from doc2md.security import EgressPolicy, Limits, PathPolicy, private_dir
+    monkeypatch.setenv("DOC2MD_ALLOWED_ROOTS", str(tmp_path))
+    private = private_dir(tmp_path / "private")
+    return PathPolicy(private, Limits(), [tmp_path]), EgressPolicy(private)
+
+
+def _read(policy, egress, path):
+    from doc2md import mcp_documents
+    return mcp_documents.examine(policy, egress, "read_markdown", {"path": str(path), "offset": 0,
+                                                                   "max_chars": 1 << 20})
+
+
+def test_mcp_never_calls_a_truncated_snapshot_complete(tmp_path, monkeypatch):
+    from doc2md import mcp_documents
+    policy, egress = _mcp(tmp_path, monkeypatch)
+    out = tmp_path / "out"
+    out.mkdir()
+    source = note_pdf(tmp_path / "record.pdf", 6, "Original")
+    assert publish(source, out / "record.md", 2) == (0, "")
+    volume = out / "record.vol01.md"
+    original = volume.read_bytes()
+    assert _read(policy, egress, volume)["volume_set"]["state"] == "complete"
+
+    volume.write_bytes(original[:len(original) // 2])   # read mid-write...
+    real = mcp_documents.window
+
+    def then_restored(*args):
+        data = real(*args)
+        volume.write_bytes(original)                     # ...and finished before the check
+        return data
+    monkeypatch.setattr(mcp_documents, "window", then_restored)
+    data = _read(policy, egress, volume)
+    assert len(data["text"]) < len(original)            # the truncated text was returned
+    assert data["volume_set"]["state"] == "unverified"
+    assert "read it again" in data["volume_set"]["problems"][0]
+
+
+def test_mcp_never_pairs_old_text_with_a_new_generation(tmp_path, monkeypatch):
+    from doc2md import mcp_documents
+    policy, egress = _mcp(tmp_path, monkeypatch)
+    out = tmp_path / "out"
+    out.mkdir()
+    source = note_pdf(tmp_path / "record.pdf", 6, "Original")
+    assert publish(source, out / "record.md", 2) == (0, "")
+    note_pdf(source, 6, "Revised")
+    real = mcp_documents.window
+    replaced = []
+
+    def replaced_meanwhile(*args):
+        data = real(*args)
+        if not replaced:
+            replaced.append(publish(source, out / "record.md", 2))   # a concurrent replacement
+        return data
+    monkeypatch.setattr(mcp_documents, "window", replaced_meanwhile)
+    for name in ("record.vol02.md", "record.index.md"):       # a volume read and an index read
+        replaced.clear()
+        note_pdf(source, 6, "Original" if name == "record.index.md" else "Revised")
+        data = _read(policy, egress, out / name)
+        assert replaced == [(0, "")]
+        assert data["volume_set"]["state"] == "unverified", (name, data["volume_set"])
+
+    # The index changing while the volumes are hashed is caught too.
+    from doc2md import export
+    monkeypatch.setattr(mcp_documents, "window", real)
+    real_hash, swapped = export._file_sha256, []
+
+    def swap_during_check(path):
+        if not swapped:
+            note_pdf(source, 6, "Revised")
+            swapped.append(publish(source, out / "record.md", 2))
+        return real_hash(path)
+    monkeypatch.setattr(export, "_file_sha256", swap_during_check)
+    data = _read(policy, egress, out / "record.vol01.md")
+    assert swapped == [(0, "")] and data["volume_set"]["state"] == "unverified"
+    monkeypatch.setattr(export, "_file_sha256", real_hash)
+    assert _read(policy, egress, out / "record.vol01.md")["volume_set"]["state"] == "complete"
+
 
 def test_manifest_digest_is_never_used_as_a_path(tmp_path):
     """A forged manifest value must not steer where the old file is moved."""
