@@ -329,6 +329,7 @@ def test_progress_is_strictly_increasing_across_30_pages(tmp_path):
         assert result["status"] == "done" and result["files"][0]["page_count"] == 30
         events = client.progress
         assert len(events) >= 3
+        assert any(0 < e["progress"] < 99 for e in events)
         assert len({e["total"] for e in events}) == 1
         assert all(a["progress"] < b["progress"] for a, b in zip(events, events[1:]))
         assert events[-1]["progress"] == events[-1]["total"]

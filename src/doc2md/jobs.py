@@ -231,13 +231,21 @@ def _run(store, job_id, policy, egress, owner):
         folder = bool(spec.get("folder"))
         total = len(spec["items"]) if folder else 100
         last = 0
+        previous = 0.0
+        phase_start = 0
 
         def progress(event):
-            nonlocal last
-            # Readers can change units or restart numbering between phases.
-            # Leave completion for the durable result, after publication.
-            value = min(99, int(event.fraction * 100))
-            if not folder and value > last:
+            nonlocal last, previous, phase_start
+            if folder:
+                return
+            # The reader restarts page numbering for extraction after table
+            # detection and can restart again for AI chunks. Each pass gets
+            # half the remaining range, leaving 100 for durable publication.
+            if event.fraction < previous:
+                phase_start = last
+            previous = event.fraction
+            value = phase_start + int((100 - phase_start) * previous / 2)
+            if value > last:
                 store.update(job_id, "running", value, total)
                 last = value
 
