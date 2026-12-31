@@ -158,6 +158,13 @@ def _finish_convert(args, result, target, expected, record):
     from .export import publish_output, publish_volumes
     for warning in result.warnings:
         print(f"Warning: {warning}", file=sys.stderr)
+    if result.outcome == "failed":
+        # Pages failed and none converted: nothing is published, not even a .partial file.
+        error = result.all_failed()
+        if args.json:
+            print(json.dumps({"error": {"code": error.code, "message": str(error), **error.details}}))
+        print(result.accounting(), file=sys.stderr)
+        return _error(str(error))
 
     written = volumes = None
     if target is not None and args.split_pages:

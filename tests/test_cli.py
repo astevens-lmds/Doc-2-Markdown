@@ -68,8 +68,17 @@ def test_convert_output_never_clobbers(tmp_path, capsys):
 
 
 def test_convert_partial_and_errors(tmp_path, capsys):
+    (tmp_path / "p").mkdir()
+    code, out, err = run(capsys, "convert", str(synthetic.build_partial_fax(tmp_path / "p" / "fax.pdf")))
+    assert code == cli.EXIT_PARTIAL and "extraction failed" in out and "Partial: pages 1 failed" in err
+    # Every page failed: a failure, not a partial result, and nothing is written.
     code, out, err = run(capsys, "convert", str(build("failed_ocr_pdf", tmp_path / "f")))
-    assert code == cli.EXIT_PARTIAL and "extraction failed" in out and "Partial: pages 1" in err
+    assert code == cli.EXIT_FAILED and not out and "No page could be converted: pages 1 failed" in err
+    target = tmp_path / "f" / "fax.md"
+    code, out, err = run(capsys, "convert", str(tmp_path / "f" / "fax.pdf"), "-o", str(target), "--json")
+    assert code == cli.EXIT_FAILED and json.loads(out)["error"]["code"] == "ALL_PAGES_FAILED"
+    assert json.loads(out)["error"]["failed_ranges"] == "1"
+    assert sorted(p.name for p in target.parent.iterdir()) == ["fax.pdf"]
     code, out, _ = run(capsys, "convert", str(build("encrypted_pdf", tmp_path / "e")), "--json")
     assert code == 1 and json.loads(out)["error"]["code"] == "ENCRYPTED"
     code, _, err = run(capsys, "convert", str(tmp_path / "missing.pdf"))

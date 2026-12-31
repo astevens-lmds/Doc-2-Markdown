@@ -121,8 +121,13 @@ def test_only_the_selected_destination_is_excluded(tmp_path, capsys):
 
 # --- high 7: partial results never replace complete work ---------------------------
 
+def partial_fax(folder):
+    Path(folder).mkdir(parents=True, exist_ok=True)
+    return synthetic.build_partial_fax(Path(folder) / "fax.pdf")
+
+
 def test_convert_partial_never_replaces_existing_output(tmp_path, capsys):
-    source = build("failed_ocr_pdf", tmp_path / "in")
+    source = partial_fax(tmp_path / "in")
     target = tmp_path / "out" / "fax.md"
     target.parent.mkdir()
     target.write_text("complete reviewed transcript")
@@ -143,7 +148,7 @@ def test_convert_partial_never_replaces_existing_output(tmp_path, capsys):
 
 def test_batch_partial_never_replaces_existing_output(tmp_path, capsys):
     folder = tmp_path / "case"
-    build("failed_ocr_pdf", folder)
+    partial_fax(folder)
     build("note_txt", folder)
     existing = folder / "markdown" / "fax.md"
     existing.parent.mkdir()
@@ -241,7 +246,7 @@ def test_a_linked_manifest_is_ignored(tmp_path, capsys):
 
 def test_batch_fresh_partial_uses_the_partial_name(tmp_path, capsys):
     folder = tmp_path / "case"
-    build("failed_ocr_pdf", folder)
+    partial_fax(folder)
     code, out, _ = run(capsys, "batch", folder, "--json")
     data = json.loads(out)
     assert code == 1 and data["results"][0]["output"].endswith("fax.partial.md")
@@ -321,3 +326,17 @@ def test_edit_during_publication_keeps_same_inode(tmp_path, capsys, monkeypatch)
     monkeypatch.setattr(export.os, "rename", edit)
     assert run(capsys, "convert", source, "-o", target, "--overwrite")[0] == 1
     assert target.read_text() == "late edit"
+
+
+# --- PR #12 review, blocker 3: every page failed is a failure, never a partial -------
+
+def test_batch_all_pages_failed_writes_nothing(tmp_path, capsys):
+    folder = tmp_path / "case"
+    build("failed_ocr_pdf", folder)
+    code, out, _ = run(capsys, "batch", folder, "--json")
+    data = json.loads(out)
+    assert code == 1 and data["failed"] == 1
+    entry = data["results"][0]
+    assert entry["status"] == "error" and entry["error_code"] == "ALL_PAGES_FAILED" and entry["output"] is None
+    assert "pages 1 failed" in entry["error"]
+    assert not [p for p in (folder / "markdown").iterdir() if p.suffix == ".md"]

@@ -231,10 +231,11 @@ def test_cancel_resume_folder_and_limits(tmp_path):
 
 
 def test_partial_and_screen_warnings(tmp_path):
-    from doc2md.lab.synthetic import build_scan_pdf
+    from doc2md.lab.synthetic import build_partial_fax, build_scan_pdf
     root = tmp_path / "cases"
     root.mkdir()
-    build_scan_pdf(root / "fax.pdf")
+    build_partial_fax(root / "fax.pdf")   # page 1 needs OCR, which is unavailable here
+    build_scan_pdf(root / "scan.pdf")      # every page needs OCR
     target = root / "result.md"
     target.write_text("prior complete output")
     (root / "result.partial.md").write_text("prior partial")
@@ -248,6 +249,15 @@ def test_partial_and_screen_warnings(tmp_path):
         assert data["files"][0]["status"] == "partial"
         assert Path(data["output_path"]).name == "result.partial (2).md"
         assert target.read_text() == "prior complete output"
+        assert data["files"][0]["failed_ranges"] == "1"
+        # Every page failed: the file and the job fail, and nothing is published.
+        failed = client.call("convert_document", path="scan.pdf", output={"path": "scan.md"},
+                             error="ALL_PAGES_FAILED")
+        data = client.call("get_job", job_id=failed["job_id"], include_files=True)
+        assert data["status"] == "error" and data["error_code"] == "ALL_PAGES_FAILED"
+        assert data["files"][0]["status"] == "error" and data["files"][0]["failed_ranges"] == "1"
+        assert data["files"][0]["page_counts"] == {"ok": 0, "blank": 0, "failed": 1, "skipped": 0}
+        assert not list(root.glob("scan*.md"))
         data = client.call("screen_hidden_text", path="review.pdf")
         assert "text" not in data["warnings"][0]
         data = client.call("screen_hidden_text", path="review.pdf", include_text=True)

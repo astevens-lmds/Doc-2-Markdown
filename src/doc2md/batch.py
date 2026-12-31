@@ -126,6 +126,9 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
         converted = convert(input_path, options, execution=execution)
         result["warnings"] = list(converted.warnings)
         result["pages"] = [page.status for page in converted.pages]
+        if converted.outcome == "failed":
+            converted.release()
+            raise converted.all_failed()  # nothing converted: no output, not even .partial
         kept = None
         if converted.failed_pages:
             # A partial result is always published exclusively under a

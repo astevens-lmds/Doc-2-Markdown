@@ -169,3 +169,82 @@ def test_page_limit_is_not_resumable(web, tmp_path, monkeypatch):
     assert state["status"] == "error" and not state["resumable"] and "limit is 2" in state["error"]
     assert not (app.TEMP_DIR / job / "record.pdf").exists()
     assert web.post(f"/api/jobs/{job}/resume").status_code == 409
+
+
+# -- PR #12 review, blocker 3: status comes from the page accounting -------------
+
+def scan_ocr(monkeypatch, name, table):
+    """Fake OCR for ``name``: page -> text, or None for a failure (like a missing Tesseract)."""
+    import pdf_to_markdown as core
+    from doc2md.lab import synthetic
+    ocr = synthetic.FakeOcr(fixtures=[])
+    ocr.table = {(name, n): text for n, text in table.items()}
+    monkeypatch.setattr(core.DocumentConverter, "ocr_page", ocr)
+
+
+def stopped(job, seconds=60):
+    deadline = time.monotonic() + seconds
+    while job in app._CANCELS and time.monotonic() < deadline:
+        time.sleep(.02)
+    assert job not in app._CANCELS
+
+
+def test_web_never_reports_done_for_an_interrupted_or_failed_job(web, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    allow(web, tmp_path)
+    scan_ocr(monkeypatch, "scans.pdf", {1: None, 2: "Scanned intake two", 3: None, 4: "Scanned intake four"})
+    pdf = record_pdf(tmp_path / "scans.pdf", 4, scans={1, 2, 3, 4})
+    real_zip = app._volume_zip
+    # Killed on entry to ZIP creation: SystemExit ends the worker thread without any handler,
+    # after the Markdown exists but before the job is committed.
+    monkeypatch.setattr(app, "_volume_zip", Mock(side_effect=SystemExit))
+    job = by_path(web, pdf, split_pages="2").json["job_id"]
+    stopped(job)
+    folder = app.TEMP_DIR / job
+    assert (folder / "output.md").is_file()
+
+    restarted = fresh_server_jobs()[job]
+    assert restarted["status"] == "error" and restarted["resumable"], restarted
+    assert "interrupted" in restarted["error"]
+    app._JOBS.clear()
+    app.restore_jobs()
+    assert not (folder / "output.md").exists()  # uncommitted output removed
+    assert web.get("/api/download?job_id=" + job).status_code == 404
+
+    monkeypatch.setattr(app, "_volume_zip", real_zip)
+    assert web.post(f"/api/jobs/{job}/resume").status_code == 200
+    state = settled(web, job)
+    assert state["status"] == "partial" and state["failed_pages"] == [1, 3], state
+    assert state["download_name"] == "scans.partial.md" and state["volumes_name"] == "scans.partial.volumes.zip"
+    assert state["volumes"] == ["scans.partial.index.md", "scans.partial.vol01.md", "scans.partial.vol02.md"]
+    markdown = web.get("/api/download?job_id=" + job)
+    assert markdown.headers["Content-Disposition"].endswith("scans.partial.md")
+    archive = web.get(f"/api/download?part=volumes&job_id={job}")
+    assert archive.headers["Content-Disposition"].endswith("scans.partial.volumes.zip")
+    with zipfile.ZipFile(io.BytesIO(archive.data)) as bundle:
+        assert sorted(bundle.namelist()) == sorted(state["volumes"])
+        assert "Failed pages: 1, 3" in bundle.read("scans.partial.index.md").decode()
+    assert fresh_server_jobs()[job]["status"] == "partial"  # committed: survives a restart
+
+    # A changed artifact (or a planted hard link) is never served.
+    (folder / "output.md").write_text("tampered")
+    assert web.get("/api/download?job_id=" + job).status_code == 409
+    (folder / "output.md").unlink()
+    os.link(pdf, folder / "output.md")
+    assert web.get("/api/download?job_id=" + job).status_code == 404
+
+
+def test_web_all_pages_failed_is_a_failed_job(web, tmp_path, monkeypatch):
+    allow(web, tmp_path)
+    scan_ocr(monkeypatch, "scans.pdf", {n: None for n in range(1, 12)})
+    pdf = record_pdf(tmp_path / "scans.pdf", 11, scans=set(range(1, 12)))
+    job = by_path(web, pdf, split_pages="5").json["job_id"]
+    state = settled(web, job)
+    assert state["status"] == "error" and not state["resumable"], state
+    assert "No page could be converted: pages 1–11 failed" in state["error"]
+    assert state["failed_pages"] == list(range(1, 12))
+    assert web.get("/api/download?job_id=" + job).status_code == 404
+    assert web.post(f"/api/jobs/{job}/resume").status_code == 409
+    folder = app.TEMP_DIR / job
+    assert not (folder / "scans.pdf").exists() and not (folder / "output.md").exists()
+    assert fresh_server_jobs()[job]["status"] == "error"

@@ -414,7 +414,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const result = await api('/api/download?job_id=' + encodeURIComponent(state.job_id));
                 const link = document.createElement('a');
                 link.href = URL.createObjectURL(await result.blob());
-                link.download = state.filename;
+                link.download = state.download_name || state.filename;
                 link.click();
                 setTimeout(() => URL.revokeObjectURL(link.href), 30000);
             } catch (error) { showToast(error.message); }
@@ -431,7 +431,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     const result = await api('/api/download?part=volumes&job_id=' + encodeURIComponent(state.job_id));
                     const link = document.createElement('a');
                     link.href = URL.createObjectURL(await result.blob());
-                    link.download = state.filename.replace(/\.md$/, '') + '.volumes.zip';
+                    link.download = state.volumes_name || state.filename.replace(/\.md$/, '') + '.volumes.zip';
                     link.click();
                     setTimeout(() => URL.revokeObjectURL(link.href), 30000);
                 } catch (error) { showToast(error.message); }

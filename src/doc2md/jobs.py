@@ -377,7 +377,7 @@ def _run(store, job_id, policy, egress, owner):
                 raise
             except Exception as exc:
                 errors.append(error_code(exc))
-                result, body = {"status": "error", "error_code": errors[-1]}, None
+                result, body = {"status": "error", "error_code": errors[-1], **getattr(exc, "details", {})}, None
             store.complete(job_id, idx, result, body)
             if body is not None:
                 body.release()  # stored and published: drop this file's page checkpoints

@@ -359,6 +359,11 @@ def convert_one(policy, egress, spec, item, token, progress, checkpoint):
                     warnings.append({"code": "MORE_FINDINGS"})
                 low = [p.number + 1 + offset for p in doc if len(p.get_text().strip()) < 40]
         result = convert(copy, options, progress=progress, cancel=token, execution=execution)
+    if result.outcome == "failed":
+        # Pages failed and none converted: report the file as failed, publish nothing.
+        error = result.all_failed()
+        result.release()
+        raise error
     try:
         token.raise_if_cancelled()
         output, volumes = _publish(policy, spec, item, result) if item.get("target") else (None, [])

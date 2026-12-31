@@ -61,6 +61,13 @@ class TextBody:
         pass
 
 
+def outcome(ok: int, failed: int) -> str:
+    """``failed`` (pages failed, none converted), ``partial`` (some failed) or ``ok``."""
+    if failed and not ok:
+        return "failed"
+    return "partial" if failed else "ok"
+
+
 def ranges(numbers) -> str:
     """[1, 2, 3, 5] -> '1–3, 5'."""
     numbers, parts = sorted(numbers), []
@@ -140,6 +147,23 @@ class ConversionResult:
         for page in self.pages:
             counts[page.status] += 1
         return counts
+
+    @property
+    def outcome(self) -> str:
+        """What the CLI, MCP and web app report: ``failed`` when pages failed and
+        none produced text, ``partial`` when some pages failed, otherwise ``ok``.
+        (:attr:`status` keeps its v3.0 meaning, ``partial`` for any failure.)"""
+        counts = self.page_counts()
+        return outcome(counts["ok"], counts["failed"])
+
+    def all_failed(self):
+        """:class:`AllPagesFailed` for this result, with its page accounting."""
+        from .errors import AllPagesFailed
+        failed = self.failed_pages
+        return AllPagesFailed(f"No page could be converted: pages {ranges(failed)} failed. "
+                              "Nothing was written; review the original (is OCR installed?).",
+                              dict(failed_pages=failed, failed_ranges=ranges(failed),
+                                   page_counts=self.page_counts()))
 
     def accounting(self) -> str:
         """One line that accounts for every page, failed ranges collapsed."""

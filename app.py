@@ -30,6 +30,7 @@ from pdf_to_markdown import (
     cloud_allowed, cloud_model, ensure_data_dir, load_config, load_usage, local_url, provider_json,
     provider_models, save_config,
 )
+from doc2md.results import outcome, ranges
 
 app = Flask(__name__, static_folder=None, template_folder="frontend")
 SESSION_TOKEN = secrets.token_urlsafe(32)
@@ -326,7 +327,8 @@ _JOBS_LOCK = threading.Lock()
 ACTIVE = {"queued", "running"}
 JOB_FIELDS = {"status", "filename", "input_name", "updated_at", "model", "provider",
               "percent", "message", "cost_info", "warnings", "failed_pages", "error", "resumable",
-              "pages", "accounting", "page_counts", "volumes", "estimate"}
+              "pages", "accounting", "page_counts", "volumes", "estimate", "artifacts", "download_name",
+              "volumes_name"}
 # Cancel tokens of running jobs. A page job ("pages" in its state) keeps its
 # input copy and page checkpoints until it succeeds, so it can be resumed.
 _CANCELS = {}
@@ -382,21 +384,84 @@ def restore_jobs():
             if not isinstance(state.get("updated_at"), (int, float)):
                 state["updated_at"] = directory.stat().st_mtime
             state.setdefault("filename", f"recovered-{directory.name[:8]}.md")
-            if "output.md" in files:
+            if isinstance(state.get("pages"), dict):
+                _restore_page_job(directory, state)
+            elif "output.md" in files:
                 if state.get("status") not in ("done", "partial"):
                     state.update(status="done", percent=100,
                                  warnings=["Recovered output. Check against the original."])
             else:
-                paged = isinstance(state.get("pages"), dict) and _job_input(directory, state) is not None
-                state.update(status="error", resumable="checkpoint.json" in files or paged)
-                state.setdefault("error", "Conversion interrupted. " +
-                                 ("Resume to continue." if paged else "Re-upload to retry."))
+                state.update(status="error", resumable="checkpoint.json" in files)
+                state.setdefault("error", "Conversion interrupted. Re-upload to retry.")
             _JOBS[directory.name] = state
         except OSError:
             app.logger.warning("Unable to restore or expire a job")
 
 
-def _set_job(job_id, **patch):
+def _restore_page_job(directory, state):
+    """Recover a page job from its job record, the only commit point.
+
+    A page job is done or partial only if its record says so and every
+    artifact it lists is present with the recorded digest. Anything else was
+    interrupted before the commit: artifacts written before it are removed and
+    the job is resumable while its input copy is kept.
+    """
+    status = state.get("status")
+    if status in ("done", "partial"):
+        if _artifacts_intact(directory, state):
+            # Committed: finish the cleanup a crash may have cut short.
+            source = _job_input(directory, state)
+            if source is not None:
+                source.unlink(missing_ok=True)
+            shutil.rmtree(directory / "pages", ignore_errors=True)
+            return
+        state.update(status="error", resumable=False, volumes=[],
+                     error="The saved output is missing or changed. Convert the file again.")
+        return
+    for name in ("output.md", "volumes.zip"):
+        (directory / name).unlink(missing_ok=True)
+    kept = _job_input(directory, state) is not None
+    if status == "error":
+        state["resumable"] = bool(state.get("resumable")) and kept
+        return
+    state.update(status="error", resumable=kept, volumes=[],
+                 error="Conversion interrupted. " + ("Resume to continue." if kept else "Convert the file again."))
+
+
+def _artifacts_intact(directory, state):
+    """True if every artifact in the job record matches its recorded SHA-256."""
+    artifacts = state.get("artifacts")
+    if not isinstance(artifacts, dict) or "output.md" not in artifacts:
+        return False
+    for name, digest in artifacts.items():
+        if name not in ("output.md", "volumes.zip"):
+            return False
+        opened = _open_artifact(directory, name)
+        if opened is None:
+            return False
+        with opened:
+            if _hash_stream(opened) != digest:
+                return False
+    return True
+
+
+def _open_artifact(directory, name):
+    """Open a job artifact: a regular, single-link file in the real job folder, never a link."""
+    if directory.is_symlink() or directory.resolve().parent != TEMP_DIR.resolve():
+        return None
+    try:
+        fd = os.open(directory / name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        os.close(fd)
+        return None
+    return os.fdopen(fd, "rb")
+
+
+def _set_job(job_id, durable=False, **patch):
+    """Update a job. ``durable``: the job record must reach disk (else OSError)."""
     with _JOBS_LOCK:
         state = _JOBS.setdefault(job_id, {"job_id": job_id})
         state.update(patch)
@@ -406,6 +471,8 @@ def _set_job(job_id, **patch):
                 _save_job(state)
             except OSError:
                 app.logger.warning("Unable to save job history")
+                if durable:
+                    raise
                 state.setdefault("warnings", []).append("Could not save job history.")
 
 
@@ -458,6 +525,14 @@ def _run_conversion(job_id, input_path, output_path,
 
         failed = cost_info.get("failed_pages", [])
         (job_dir / "checkpoint.json").unlink(missing_ok=True)
+        count = cost_info.get("page_count")
+        if failed and type(count) is int and outcome(count - len(failed) - len(cost_info.get("blank_pages", [])),
+                                                    len(failed)) == "failed":
+            output_path.unlink(missing_ok=True)
+            _set_job(job_id, status="error", percent=100, resumable=False, failed_pages=failed,
+                     error=f"No page could be converted: pages {ranges(failed)} failed. Review the original.",
+                     warnings=cost_info.get("warnings", []))
+            return
         _set_job(job_id, status="partial" if failed else "done", percent=100,
                  message="Review failed pages" if failed else "Complete.",
                  cost_info=cost_info, failed_pages=failed,
@@ -499,34 +574,43 @@ def _job_input(directory, state):
 
 
 def _stage_file(directory, name, write):
-    """Write a private file in ``directory`` and atomically move it to ``name``."""
+    """Write a private file in ``directory``, move it to ``name`` atomically; return its SHA-256."""
     fd, staged = tempfile.mkstemp(dir=directory, prefix=".stage-")
     try:
         with os.fdopen(fd, "wb") as stream:
             write(stream)
+        with open(staged, "rb") as stream:
+            digest = _hash_stream(stream)
         os.replace(staged, directory / name)
+        return digest
     except BaseException:
         Path(staged).unlink(missing_ok=True)
         raise
 
 
 def _volume_zip(job_dir, source, result, split_pages, stem):
-    """Publish volumes + index into the job folder and bundle them as one zip."""
+    """Publish volumes + index into the job folder and bundle them as one zip.
+
+    Returns ``(member names, zip SHA-256)``. The set is verified against its
+    index digests before it is bundled.
+    """
     import zipfile
-    from doc2md.export import publish_volumes
+    from doc2md.export import publish_volumes, verify_volume_set
     folder = job_dir / "volumes"
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir(mode=0o700)
     published = publish_volumes(source, folder / (stem + ".md"), result.body, split_pages)
+    if verify_volume_set(published["index"])["state"] != "complete":
+        raise RuntimeError("Volume set failed verification")
     files = [published["index"], *published["volumes"]]
 
     def write(stream):
         with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as bundle:
             for path in files:
                 bundle.write(path, Path(path).name)
-    _stage_file(job_dir, "volumes.zip", write)
+    digest = _stage_file(job_dir, "volumes.zip", write)
     shutil.rmtree(folder, ignore_errors=True)
-    return [Path(path).name for path in files]
+    return [Path(path).name for path in files], digest
 
 
 def _page_error(exc, cancelled):
@@ -592,21 +676,36 @@ def _run_pages(job_id, job_dir):
         _set_job(job_id, status="running", message="Starting conversion...")
         result = convert_document(input_path, ConvertOptions(force_ocr=bool(spec.get("use_ocr"))),
                                   progress=progress, cancel=token, execution=execution)
-        _stage_file(job_dir, "output.md", result.write_markdown)
-        volumes = []
-        if spec.get("split_pages"):
-            volumes = _volume_zip(job_dir, input_path, result, spec["split_pages"], Path(state["filename"]).stem)
         failed = result.failed_pages
         warnings = list(result.warnings)
+        if result.outcome == "failed":
+            # Pages failed and none converted: a failed job, with nothing to download.
+            error = result.all_failed()
+            result.release()
+            input_path.unlink(missing_ok=True)
+            _set_job(job_id, status="error", percent=100, error=str(error), resumable=False,
+                     failed_pages=failed, warnings=warnings, accounting=result.accounting(),
+                     page_counts=result.page_counts(), volumes=[])
+            return
+        # A partial result is named .partial everywhere: download, archive, index and volumes.
+        stem = Path(state["filename"]).stem + (".partial" if failed else "")
+        artifacts = {"output.md": _stage_file(job_dir, "output.md", result.write_markdown)}
+        volumes = []
+        if spec.get("split_pages"):
+            volumes, artifacts["volumes.zip"] = _volume_zip(job_dir, input_path, result, spec["split_pages"], stem)
         cost_info = {"cost": 0, "input_tokens": 0, "output_tokens": result.usage.output_tokens,
                      "estimated_tokens": True, "method": result.method, "page_count": len(result.pages),
                      "failed_pages": failed, "blank_pages": result.blank_pages, "warnings": warnings}
-        result.release()
-        input_path.unlink(missing_ok=True)
-        _set_job(job_id, status="partial" if failed else "done", percent=100,
+        # Commit: the job record, with every artifact's digest, is written atomically after
+        # all artifacts exist. Only then are the input copy and page checkpoints removed.
+        _set_job(job_id, durable=True, status="partial" if failed else "done", percent=100,
                  message="Review failed pages" if failed else "Complete.", cost_info=cost_info,
                  failed_pages=failed, warnings=warnings, accounting=result.accounting(),
-                 page_counts=result.page_counts(), volumes=volumes, resumable=False, error=None)
+                 page_counts=result.page_counts(), volumes=volumes, resumable=False, error=None,
+                 artifacts=artifacts, download_name=stem + ".md",
+                 volumes_name=stem + ".volumes.zip" if volumes else None)
+        result.release()
+        input_path.unlink(missing_ok=True)
     except Exception as exc:
         app.logger.error("Conversion failed (job=%s, type=%s)", job_id, type(exc).__name__)
         error, resumable = _page_error(exc, token.cancelled)
@@ -1067,12 +1166,21 @@ def download():
         return jsonify(error="Unknown output"), 404
     directory = TEMP_DIR / job_id
     volumes = request.args.get("part") == "volumes"
-    output = directory / ("volumes.zip" if volumes else "output.md")
-    if (directory.is_symlink() or output.is_symlink() or not output.is_file()
-            or output.resolve().parent.parent != TEMP_DIR.resolve()):
+    artifact = "volumes.zip" if volumes else "output.md"
+    stream = _open_artifact(directory, artifact)
+    if stream is None:
         return jsonify(error="Unknown output"), 404
-    name = Path(state["filename"]).stem + ".volumes.zip" if volumes else state["filename"]
-    return send_file(output, download_name=name, as_attachment=True)
+    expected = (state.get("artifacts") or {}).get(artifact)
+    if expected is not None:
+        if _hash_stream(stream) != expected:
+            stream.close()
+            return jsonify(error="The saved output changed. Convert the file again."), 409
+        stream.seek(0)
+    stem = Path(state["filename"]).stem + (".partial" if state["status"] == "partial" else "")
+    name = (state.get("volumes_name") or stem + ".volumes.zip") if volumes else (
+        state.get("download_name") or stem + ".md")
+    return send_file(stream, download_name=name, as_attachment=True, mimetype=(
+        "application/zip" if volumes else "text/markdown"))
 
 
 # Restore last: restore_jobs needs every helper above (for example _job_input),
