@@ -75,7 +75,11 @@ def test_cancelled_ai_conversion_leaves_the_filesystem_untouched(tmp_path, monke
     work = tmp_path / "cwd"
     work.mkdir()
     monkeypatch.chdir(work)
-    watched = (tmp_path, tempfile.gettempdir(), core.DATA_DIR)
+    private_tmp = tmp_path / "systmp"  # tempfile's folder, watched without other processes' noise
+    private_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(private_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", str(private_tmp))
+    watched = (tmp_path, core.DATA_DIR)
     before = tree(*watched)
     token = doc2md.CancelToken()
 
