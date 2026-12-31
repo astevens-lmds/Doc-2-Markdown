@@ -319,3 +319,52 @@ def test_manifest_values_are_validated_before_reports(tmp_path, capsys, entry):
         code, out, err = run(capsys, "lab", "score", tmp_path / "a", *args)
         assert code == 1 and "Invalid snapshot manifest" in err
         assert "Private" not in out + err
+
+
+# --- PR #9 re-review, medium 3: lab fixtures under a concurrent writer --------------
+
+def test_fixtures_link_planted_at_the_real_open_changes_nothing(tmp_path, capsys, monkeypatch):
+    import dataclasses
+    canary = tmp_path / "canary.txt"
+    canary.write_text("CANARY unchanged")
+    out = tmp_path / "fixtures"
+
+    def plant_then_build(path):
+        # A concurrent writer slips a link in at the destination just before
+        # the TXT is written, after every up-front check has passed.
+        destination = out / "note_txt"
+        destination.mkdir(exist_ok=True)
+        (destination / "note.txt").symlink_to(canary)
+        synthetic.build_txt(path)
+    fixtures = [dataclasses.replace(f, build=plant_then_build) if f.name == "note_txt" else f
+                for f in synthetic.FIXTURES]
+    monkeypatch.setattr(synthetic, "FIXTURES", fixtures)
+    code, _, err = run(capsys, "lab", "fixtures", out)
+    assert code == 1
+    assert canary.read_text() == "CANARY unchanged"
+    assert (out / "note_txt" / "note.txt").is_symlink()  # the planted link, not written through
+
+
+def test_fixtures_publish_relative_to_a_held_folder(tmp_path, monkeypatch):
+    # The destination is swapped for a link to another folder mid-run: the
+    # remaining files still land in the folder that was created.
+    out, elsewhere = tmp_path / "fixtures", tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    import dataclasses
+    swapped = []
+
+    def swap_then_build(path):
+        if not swapped:
+            out.rename(tmp_path / "fixtures-held")
+            out.symlink_to(elsewhere, target_is_directory=True)
+            swapped.append(True)
+        synthetic.build_txt(path)
+    fixtures = [dataclasses.replace(f, build=swap_then_build) if f.name == "note_txt" else f
+                for f in synthetic.FIXTURES]
+    monkeypatch.setattr(synthetic, "FIXTURES", fixtures)
+    synthetic.write_fixtures(out)
+    assert list(elsewhere.iterdir()) == []
+    held = tmp_path / "fixtures-held"
+    assert sorted(p.name for p in held.iterdir()) == sorted(f.name for f in synthetic.FIXTURES)
+    assert (held / "note_txt" / "note.txt").read_text() == synthetic.TXT_BODY
+    assert {mode(p) for p in held.rglob("*") if p.is_file()} == {0o600}
