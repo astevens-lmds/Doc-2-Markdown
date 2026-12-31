@@ -12,8 +12,9 @@ import pymupdf
 import pytest
 
 import pdf_to_markdown as core
-from .golden import score as scoring
-from .golden import synthetic
+from doc2md.lab import score as scoring
+from doc2md.lab import expect as expect_module
+from doc2md.lab import synthetic
 
 CASES = Path(__file__).parent / "golden" / "cases"
 UPDATE = os.environ.get("DOC2MD_UPDATE_GOLDEN") == "1"
@@ -53,21 +54,11 @@ def observed_expectation(fixture, markdown, statuses, metrics):
     }
 
 
-def check_expectation(expect, markdown, statuses, metrics, reference):
-    assert expect["status"] == ("partial" if "failed" in statuses else "ok")
-    assert statuses == expect["pages"]
-    assert metrics.get("warnings", []) == expect["warnings"]
-    for needle in expect.get("contains", []):
-        assert needle in markdown
-    for needle in expect.get("absent", []):
-        assert needle not in markdown
-    scores = scoring.score(markdown, reference)
-    for key, value in expect.get("structure", {}).items():
-        assert scores[key] == value, key
-    for key, value in expect.get("min", {}).items():
-        assert scores[key] >= value, (key, scores[key])
-    for key, value in expect.get("max", {}).items():
-        assert scores[key] <= value, (key, scores[key])
+def check_expectation(expect, markdown, statuses, metrics, reference, method=None):
+    failures = expect_module.evaluate(expect, markdown=markdown, statuses=statuses,
+                                      warnings=metrics.get("warnings", []), method=method,
+                                      reference=reference)
+    assert failures == []
 
 
 @pytest.mark.parametrize("name", [f.name for f in synthetic.FIXTURES])
@@ -121,7 +112,6 @@ def test_golden_core_api(name, tmp_path, monkeypatch):
     assert result.markdown.encode("utf-8") == (CASES / name / "output.md").read_bytes()
     statuses = [page.status for page in result.pages]
     metrics = {"warnings": list(result.warnings)}
-    check_expectation(expect, result.markdown, statuses, metrics, fixture.reference)
+    check_expectation(expect, result.markdown, statuses, metrics, fixture.reference, result.method)
     assert result.status == expect["status"]
-    assert result.method == expect["method"]
     assert result.source.sha256 and result.source.size_bytes == source.stat().st_size

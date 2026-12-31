@@ -11,7 +11,7 @@ import pytest
 import doc2md
 import pdf_to_markdown as core
 from doc2md import options as options_module
-from .golden import synthetic
+from doc2md.lab import synthetic
 
 
 @pytest.fixture
