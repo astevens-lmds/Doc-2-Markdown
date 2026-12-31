@@ -1,4 +1,25 @@
 document.addEventListener('DOMContentLoaded', () => {
+    const token = document.querySelector('meta[name="session-token"]').content;
+    async function api(url, options = {}) {
+        const response = await fetch(url, {
+            ...options, mode: 'same-origin', redirect: 'error',
+            headers: {...options.headers, 'X-Session-Token': token},
+        });
+        if (!response.ok) {
+            const data = await response.json().catch(() => ({}));
+            throw new Error(data.error || 'Request failed (' + response.status + ')');
+        }
+        return response;
+    }
+    document.getElementById('view-logs').addEventListener('click', async event => {
+        event.preventDefault();
+        const logs = document.getElementById('recent-logs');
+        try {
+            logs.textContent = await (await api('/api/logs?lines=500')).text();
+            logs.classList.remove('hidden');
+        } catch (error) { showToast(error.message); }
+    });
+
     // Navigation
     const navConvert = document.getElementById('nav-convert');
     const navSettings = document.getElementById('nav-settings');
@@ -25,7 +46,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     // Backend status
-    fetch('/api/status')
+    api('/api/status')
         .then(res => res.json())
         .then(data => {
             if (data.status === 'online') {
@@ -52,7 +73,7 @@ document.addEventListener('DOMContentLoaded', () => {
         dropZone.addEventListener(ev, () => dropZone.classList.remove('dragover'), false);
     });
 
-    dropZone.addEventListener('click', () => fileInput.click());
+    dropZone.addEventListener('click', () => { if (!fileInput.disabled) fileInput.click(); });
     fileInput.addEventListener('change', function() {
         if (this.files.length > 0) startBatch([...this.files]);
         this.value = '';   // allow re-selecting the same file later
@@ -70,23 +91,15 @@ document.addEventListener('DOMContentLoaded', () => {
     const visionHint = document.getElementById('vision-hint');
     const jobsContainer = document.getElementById('jobs-container');
 
-    // ---- Cross-provider model picker on the upload screen ----
-    // Models are keyed as "<provider>::<model_id>" so we can dispatch each
-    // conversion to the correct API client. The dropdown shows a
-    // [Provider] prefix on each option so the user knows which key is
-    // about to be charged.
-    //
-    // Cache: { "vision?": { models: {compositeKey: meta}, defaultKey, providers, activeProvider } }
-    const modelCache = {};
-    let estimateMap = {};   // { compositeKey: {input_cost, output_cost, total_cost} }
-    let estimateLoadedOnce = false;
-
+    const destination = document.getElementById('destination');
+    let revision = 0;
+    let models = {};
+    let ready = false;
+    let saving = false;
+    let estimateMap = {};
     const PROVIDER_LABEL = {
-        datalab: 'Datalab',
-        openrouter: 'OpenRouter',
-        openai: 'OpenAI',
-        anthropic: 'Anthropic',
-        google: 'Google',
+        local: 'Local', datalab: 'DataLabs', openrouter: 'OpenRouter',
+        openai: 'OpenAI', anthropic: 'Anthropic', google: 'Google',
     };
 
     function fmtRate(rate) {
@@ -115,130 +128,71 @@ document.addEventListener('DOMContentLoaded', () => {
         const visionBadge = meta.vision ? '  👁' : '';
         return `[${provLabel}] ${display} — ${rate}${estPart}${visionBadge}`;
     }
-    function cacheKey() {
-        return useOcrToggle.checked ? 'v' : 'a';
-    }
-    function refreshModelOptions() {
-        const cached = modelCache[cacheKey()];
-        if (!cached) return;
-        const models = cached.models || {};
-        const ids = Object.keys(models);
-        const prev = uploadModel.value;
-        uploadModel.innerHTML = '';
-        if (ids.length === 0) {
-            const opt = document.createElement('option');
-            opt.textContent = useOcrToggle.checked
-                ? '(no vision-capable models — add a provider key in Settings)'
-                : '(no providers configured — add an API key in Settings)';
-            opt.disabled = true;
-            uploadModel.appendChild(opt);
-            uploadModelCost.textContent = '';
-            return;
+    function updateChoice() {
+        const ai = useAiToggle.checked;
+        const key = uploadModel.value;
+        const meta = ready && Object.hasOwn(models, key) && models[key];
+        fileInput.disabled = saving || (ai && !meta);
+        dropZone.setAttribute('aria-disabled', String(fileInput.disabled));
+        uploadModel.disabled = !ai || !ready || saving;
+        visionHint.classList.toggle('hidden', !useOcrToggle.checked);
+        uploadModelCost.textContent = '';
+        if (!ai) {
+            destination.textContent = 'Local conversion on this computer' +
+                (useOcrToggle.checked ? ' with Tesseract' : '');
+        } else if (meta) {
+            const { provider, modelId } = parseCompositeKey(key);
+            const scope = provider === 'datalab' ? 'whole PDF' :
+                (useOcrToggle.checked ? 'page images' : 'extracted text');
+            destination.textContent = [PROVIDER_LABEL[provider], modelId, scope].join(' · ');
+            if (estimateMap[key]) uploadModelCost.textContent = 'Est. ' + fmtEst(estimateMap[key].total_cost);
+        } else {
+            destination.textContent = ready ? 'Choose a compatible model or configure one in Settings.' :
+                'Waiting for models…';
         }
+    }
 
-        // Group options by provider for clarity
-        const byProvider = {};
-        ids.forEach(k => {
-            const { provider } = parseCompositeKey(k);
-            (byProvider[provider] = byProvider[provider] || []).push(k);
-        });
-        const providerOrder = ['datalab', 'anthropic', 'openai', 'google', 'openrouter']
-            .filter(p => byProvider[p]);
-        providerOrder.forEach(prov => {
-            const grp = document.createElement('optgroup');
-            grp.label = PROVIDER_LABEL[prov] || prov;
-            byProvider[prov].forEach(k => {
-                const opt = document.createElement('option');
-                opt.value = k;
-                opt.textContent = modelLabel(k, models[k]);
-                grp.appendChild(opt);
-            });
-            uploadModel.appendChild(grp);
-        });
-
-        // Prefer (a) what the user had selected, (b) the active-provider's
-        // default model, (c) the first option.
-        let target = ids.includes(prev) ? prev : null;
-        if (!target && cached.activeProvider) {
-            const activeDefault = cached.defaultKey;
-            if (activeDefault && ids.includes(activeDefault)) target = activeDefault;
-            else {
-                const fromActive = ids.find(k => parseCompositeKey(k).provider === cached.activeProvider);
-                if (fromActive) target = fromActive;
+    async function loadUploadModels() {
+        const current = ++revision;
+        ready = false;
+        models = {};
+        uploadModel.replaceChildren();
+        updateChoice();
+        if (!useAiToggle.checked || saving) return;
+        try {
+            const url = '/api/models?all_providers=true&vision_only=' + useOcrToggle.checked;
+            const data = await (await api(url)).json();
+            if (current !== revision) return;
+            models = data.models;
+            uploadModel.add(new Option('Choose a model', ''));
+            for (const [key, meta] of Object.entries(models)) {
+                uploadModel.add(new Option(modelLabel(key, meta), key));
             }
+            const key = data.active_provider + '::' + data.default;
+            uploadModel.value = Object.hasOwn(models, key) ? key : '';
+            ready = true;
+            updateChoice();
+        } catch (error) {
+            if (current === revision) destination.textContent = error.message;
         }
-        if (!target) target = ids[0];
-        uploadModel.value = target;
-        updateCostBadge();
     }
-    function updateCostBadge() {
-        const k = uploadModel.value;
-        const cached = modelCache[cacheKey()];
-        if (!cached || !cached.models[k]) {
-            uploadModelCost.textContent = '';
-            return;
-        }
-        const meta = cached.models[k];
-        const rates = `${fmtRate(meta.input)} / ${fmtRate(meta.output)} per 1M`;
-        const est = estimateMap[k];
-        uploadModelCost.innerHTML = est
-            ? `${rates}<span class="estimate">~${fmtEst(est.total_cost)}</span>`
-            : rates;
-    }
-    uploadModel.addEventListener('change', updateCostBadge);
-
-    function loadUploadModels(forceRefresh) {
-        const visionOnly = useOcrToggle.checked;
-        const key = visionOnly ? 'v' : 'a';
-        if (!forceRefresh && modelCache[key]) {
-            refreshModelOptions();
-            return Promise.resolve();
-        }
-        const url = `/api/models?all_providers=true`
-                  + (visionOnly ? '&vision_only=true' : '');
-        return Promise.all([fetch('/api/config').then(r => r.json()),
-                            fetch(url).then(r => r.json())])
-            .then(([cfg, data]) => {
-                const activeProvider = cfg.active_provider || data.active_provider;
-                const defaultKey = activeProvider && cfg.default_model
-                    ? `${activeProvider}::${cfg.default_model}` : null;
-                modelCache[key] = {
-                    models: data.models || {},
-                    providers: data.providers || [],
-                    activeProvider,
-                    defaultKey,
-                };
-                refreshModelOptions();
-            })
-            .catch(err => console.error('loadUploadModels failed', err));
-    }
-
-    useOcrToggle.addEventListener('change', () => {
-        if (useOcrToggle.checked) visionHint.classList.remove('hidden');
-        else visionHint.classList.add('hidden');
-        loadUploadModels();
-    });
-
+    uploadModel.addEventListener('change', updateChoice);
+    useAiToggle.addEventListener('change', loadUploadModels);
+    useOcrToggle.addEventListener('change', loadUploadModels);
     loadUploadModels();
 
-    // ---- Cost estimation (cross-provider) ----
-    function estimateForFile(file) {
-        // One estimate per session — token counts of subsequent files in a
-        // batch are similar enough that re-estimating per file is wasteful.
-        if (estimateLoadedOnce) return Promise.resolve();
-        estimateLoadedOnce = true;
+    async function estimateForFile(file) {
+        const current = revision;
         const fd = new FormData();
         fd.append('file', file);
         fd.append('all_providers', 'true');
-        return fetch('/api/estimate', { method: 'POST', body: fd })
-            .then(r => r.json())
-            .then(data => {
-                if (data && data.estimates) {
-                    estimateMap = data.estimates;
-                    refreshModelOptions();
-                }
-            })
-            .catch(err => console.warn('estimate failed', err));
+        try {
+            const data = await (await api('/api/estimate', { method: 'POST', body: fd })).json();
+            if (current === revision) {
+                estimateMap = data.estimates;
+                updateChoice();
+            }
+        } catch (error) { showToast(error.message); }
     }
 
     // ---- Job card UI ----
@@ -273,8 +227,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // ---- Batch upload ----
     function startBatch(files) {
-        // Fire estimate once per provider per session (covers the whole batch)
-        if (files[0]) estimateForFile(files[0]);
+        if (fileInput.disabled) return showToast('Wait for settings or select a valid model.');
+        if (useAiToggle.checked && files.length === 1) estimateForFile(files[0]);
         files.forEach(file => startOne(file));
     }
 
@@ -290,7 +244,7 @@ document.addEventListener('DOMContentLoaded', () => {
         formData.append('use_ai', useAiToggle.checked);
         formData.append('use_ocr', useOcrToggle.checked);
         // Composite key "<provider>::<model_id>" — split before sending.
-        if (uploadModel.value) {
+        if (useAiToggle.checked && uploadModel.value) {
             const { provider, modelId } = parseCompositeKey(uploadModel.value);
             if (provider) formData.append('provider', provider);
             if (modelId) formData.append('model', modelId);
@@ -301,57 +255,39 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }
 
-        fetch('/api/convert', { method: 'POST', body: formData })
+        api('/api/convert', { method: 'POST', body: formData })
             .then(r => r.json())
             .then(data => {
                 if (data.error || !data.job_id) {
-                    renderError(card, data.error || 'Failed to start conversion', data.log_file);
+                    renderError(card, data.error || 'Failed to start conversion');
                     return;
                 }
-                pollJob(data.job_id, card, fill, statusEl, messageEl, actionsEl, file.name);
+                pollJob(data.job_id, card, fill, statusEl, messageEl, actionsEl);
             })
-            .catch(err => renderError(card, 'Connection error: ' + err.message, null));
+            .catch(err => renderError(card, err.message));
     }
 
-    function pollJob(jobId, card, fill, statusEl, messageEl, actionsEl, originalName) {
-        let lastMessage = '';
-        const iv = setInterval(() => {
-            fetch(`/api/convert/status/${encodeURIComponent(jobId)}`)
-                .then(r => r.json())
-                .then(state => {
-                    if (state.status === 'done') {
-                        clearInterval(iv);
-                        card.classList.add('done');
-                        fill.style.width = '100%';
-                        fill.style.animation = 'none';
-                        statusEl.textContent = 'Done';
-                        messageEl.textContent = state.cost_info
-                            ? `Tokens: ${state.cost_info.input_tokens.toLocaleString()} in / ${state.cost_info.output_tokens.toLocaleString()} out  •  $${(state.cost_info.cost || 0).toFixed(4)}`
-                            : 'Complete.';
-                        renderDownload(actionsEl, card, state);
-                        return;
-                    }
-                    if (state.status === 'error') {
-                        clearInterval(iv);
-                        renderError(card, state.error || 'Unknown error', state.log_file);
-                        return;
-                    }
-                    // running / queued
-                    const pct = typeof state.percent === 'number' ? state.percent : 0;
-                    fill.style.width = pct + '%';
-                    statusEl.textContent = (state.current != null && state.total)
-                        ? `${pct}%  (${state.current}/${state.total})`
-                        : pct + '%';
-                    if (state.message && state.message !== lastMessage) {
-                        messageEl.textContent = state.message;
-                        lastMessage = state.message;
-                    }
-                })
-                .catch(err => {
-                    // Don't kill the poller on transient network errors
-                    console.warn('poll error', err);
-                });
-        }, 700);
+    async function pollJob(jobId, card, fill, statusEl, messageEl, actionsEl) {
+        try {
+            const state = await (await api('/api/convert/status/' + encodeURIComponent(jobId))).json();
+            const effective = state.model ? state.provider + ' / ' + state.model : 'Local';
+            if (state.status === 'error') return renderError(card, effective + ' · ' + state.error);
+            fill.style.width = (state.percent || 0) + '%';
+            statusEl.textContent = (state.percent || 0) + '%';
+            messageEl.textContent = state.message;
+            if (state.status === 'done' || state.status === 'partial') {
+                const partial = state.status === 'partial';
+                card.classList.add(partial ? 'error' : 'done');
+                fill.style.animation = 'none';
+                statusEl.textContent = partial ? 'Partial · check pages ' + state.failed_pages.join(', ') : 'Done';
+                const info = state.cost_info || {};
+                const tokens = (info.estimated_tokens ? 'Approx. ' : '') + (info.output_tokens || 0).toLocaleString();
+                messageEl.textContent = [effective, tokens + ' output tokens',
+                    info.cost ? '$' + info.cost.toFixed(4) : '', ...(state.warnings || [])].filter(Boolean).join(' · ');
+                return renderDownload(actionsEl, card, state);
+            }
+            setTimeout(() => pollJob(jobId, card, fill, statusEl, messageEl, actionsEl), 700);
+        } catch (error) { renderError(card, error.message); }
     }
 
     function renderDownload(actionsEl, card, state) {
@@ -359,10 +295,15 @@ document.addEventListener('DOMContentLoaded', () => {
         const btn = document.createElement('button');
         btn.className = 'btn btn-primary';
         btn.textContent = 'Download';
-        btn.addEventListener('click', () => {
-            if (state.path) {
-                window.location.href = `/api/download?path=${encodeURIComponent(state.path)}`;
-            }
+        btn.addEventListener('click', async () => {
+            try {
+                const result = await api('/api/download?job_id=' + encodeURIComponent(state.job_id));
+                const link = document.createElement('a');
+                link.href = URL.createObjectURL(await result.blob());
+                link.download = state.filename;
+                link.click();
+                setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+            } catch (error) { showToast(error.message); }
         });
         actionsEl.appendChild(btn);
 
@@ -387,7 +328,7 @@ document.addEventListener('DOMContentLoaded', () => {
         actionsEl.appendChild(toggle);
     }
 
-    function renderError(card, msg, logFile) {
+    function renderError(card, msg) {
         card.classList.add('error');
         const statusEl = card.querySelector('.job-card-status');
         const fill = card.querySelector('.progress-bar-fill');
@@ -396,89 +337,98 @@ document.addEventListener('DOMContentLoaded', () => {
         fill.style.background = '#ff453a';
         const err = document.createElement('div');
         err.className = 'job-card-error';
-        err.textContent = msg + (logFile ? `\nFull traceback in: ${logFile}` : '');
+        err.textContent = msg;
         card.appendChild(err);
     }
 
     // ---- Settings View ----
     const providerSelect = document.getElementById('setting-provider');
     const modelSelect = document.getElementById('setting-model');
-    const providers = ['datalab', 'openrouter', 'openai', 'anthropic', 'google'];
+    const localUrl = document.getElementById('local-url');
+    const localModel = document.getElementById('local-model');
+    const localVision = document.getElementById('local-vision');
+    const saveButton = document.getElementById('btn-save-settings');
+    const keyInputs = [...document.querySelectorAll('[id^="setting-key-"]')];
+    let settingsRevision = 0;
 
-    function populateModels(provider, selectedModel) {
-        return fetch(`/api/models?provider=${encodeURIComponent(provider)}`)
-            .then(res => res.json())
-            .then(data => {
-                modelSelect.innerHTML = '';
-                const models = data.models || {};
-                const ids = Object.keys(models);
-                if (ids.length === 0) {
-                    const opt = document.createElement('option');
-                    opt.textContent = '(no models for this provider)';
-                    opt.disabled = true;
-                    modelSelect.appendChild(opt);
-                    return;
-                }
-                ids.forEach(id => {
-                    const opt = document.createElement('option');
-                    opt.value = id;
-                    opt.textContent = models[id].name ? `${models[id].name} — ${id}` : id;
-                    modelSelect.appendChild(opt);
-                });
-                const target = (selectedModel && ids.includes(selectedModel))
-                    ? selectedModel
-                    : (data.default && ids.includes(data.default) ? data.default : ids[0]);
-                modelSelect.value = target;
-            });
+    function updateSave() {
+        saveButton.disabled = saving || providerSelect.disabled ||
+            (providerSelect.value !== 'local' && !modelSelect.value);
     }
 
-    providerSelect.addEventListener('change', (e) => {
-        populateModels(e.target.value);
-    });
+    async function populateModels(selectedModel = '') {
+        const current = ++settingsRevision;
+        const provider = providerSelect.value;
+        modelSelect.replaceChildren();
+        document.getElementById('default-model-group').hidden = provider === 'local';
+        updateSave();
+        if (provider === 'local') return;
+        try {
+            const url = '/api/models?provider=' + encodeURIComponent(provider);
+            const data = await (await api(url)).json();
+            if (current !== settingsRevision) return;
+            modelSelect.add(new Option('Choose a model', ''));
+            for (const [id, meta] of Object.entries(data.models)) {
+                modelSelect.add(new Option(meta.name + ' — ' + id, id));
+            }
+            modelSelect.value = Object.hasOwn(data.models, selectedModel) ? selectedModel : '';
+            updateSave();
+        } catch (error) {
+            if (current === settingsRevision) showToast(error.message);
+        }
+    }
+    providerSelect.addEventListener('change', () => populateModels());
+    modelSelect.addEventListener('change', updateSave);
 
-    function loadSettings() {
-        fetch('/api/config')
-            .then(res => res.json())
-            .then(data => {
-                const provider = data.active_provider || 'openrouter';
-                providerSelect.value = provider;
-                if (data.api_keys) {
-                    providers.forEach(p => {
-                        const input = document.getElementById(`setting-key-${p}`);
-                        if (input && data.api_keys[p]) input.value = data.api_keys[p];
-                    });
-                }
-                populateModels(provider, data.default_model);
-            });
+    async function loadSettings() {
+        if (saving) return;
+        const current = ++settingsRevision;
+        saveButton.disabled = providerSelect.disabled = true;
+        try {
+            const data = await (await api('/api/config')).json();
+            if (current !== settingsRevision) return;
+            providerSelect.value = data.active_provider;
+            localUrl.value = data.local_base_url;
+            localModel.value = data.local_model;
+            localVision.checked = data.local_vision;
+            for (const input of keyInputs) {
+                input.value = '';
+                input.placeholder = data.api_keys[input.id.slice(12)] ? 'Saved · leave blank to keep' : 'No key saved';
+            }
+            providerSelect.disabled = false;
+            await populateModels(data.default_model);
+        } catch (error) { showToast(error.message); }
     }
 
-    document.getElementById('btn-save-settings').addEventListener('click', () => {
+    saveButton.addEventListener('click', async () => {
         const apiKeys = {};
-        providers.forEach(p => {
-            const input = document.getElementById(`setting-key-${p}`);
-            if (input) apiKeys[p] = input.value;
-        });
+        for (const input of keyInputs) {
+            if (input.value.trim()) apiKeys[input.id.slice(12)] = input.value.trim();
+        }
         const payload = {
             active_provider: providerSelect.value,
             api_keys: apiKeys,
-            default_model: modelSelect.value,
+            default_model: providerSelect.value === 'local' ? localModel.value.trim() : modelSelect.value,
+            local_base_url: localUrl.value.trim(),
+            local_model: localModel.value.trim(),
+            local_vision: localVision.checked,
         };
-        fetch('/api/config', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify(payload)
-        })
-            .then(res => res.json())
-            .then(data => {
-                if (data && data.config && data.config.default_model) {
-                    modelSelect.value = data.config.default_model;
-                }
-                // Invalidate upload-screen model cache so provider switch is reflected
-                Object.keys(modelCache).forEach(k => delete modelCache[k]);
-                loadUploadModels(true);
-                showToast('Settings saved.');
-            })
-            .catch(() => showToast('Error saving settings'));
+        saving = true;
+        saveButton.disabled = providerSelect.disabled = true;
+        loadUploadModels();
+        try {
+            await api('/api/config', {
+                method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload),
+            });
+            estimateMap = {};
+            keyInputs.forEach(input => { input.value = ''; });
+            showToast('Settings saved.');
+        } catch (error) { showToast(error.message); }
+        finally {
+            saving = providerSelect.disabled = false;
+            updateSave();
+            loadUploadModels();
+        }
     });
 
     function showToast(msg) {

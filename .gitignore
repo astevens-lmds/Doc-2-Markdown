@@ -66,3 +66,30 @@ test_output/
 
 # Null file (Windows artifact)
 nul
+
+# Local secrets, documents, generated outputs and installers
+.env
+.env.*
+!.env.example
+*.dmg
+.build_staging.*
+build_staging/
+logs/
+custom_prompts.json
+prompts/
+jobs/
+uploads/
+output/
+user_data/
+data/
+chroma/
+.chroma/
+vector_store*/
+*.pdf
+*.docx
+*.msg
+*.eml
+*.epub
+*.mobi
+*.txt
+!requirements.txt

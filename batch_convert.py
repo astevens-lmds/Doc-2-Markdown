@@ -12,7 +12,6 @@ Usage:
 """
 
 import argparse
-import os
 import sys
 import time
 from pathlib import Path
@@ -21,18 +20,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # Ensure project root is on path
 sys.path.insert(0, str(Path(__file__).parent))
 
-# Suppress tkinter for CLI usage
-from unittest.mock import MagicMock
-for mod in ['tkinter', 'tkinter.filedialog', 'tkinter.messagebox',
-            'tkinter.ttk', 'tkinter.scrolledtext', 'tkinter.simpledialog',
-            'tkinterdnd2']:
-    if mod not in sys.modules:
-        sys.modules[mod] = MagicMock()
-
-from pdf_to_markdown import DocumentConverter, ExportManager, _check_availability
+from pdf_to_markdown import DocumentConverter, _check_availability
 
 # Supported input extensions
-SUPPORTED_EXTENSIONS = {'.pdf', '.docx', '.txt', '.msg', '.eml', '.epub'}
+SUPPORTED_EXTENSIONS = {'.pdf', '.docx', '.txt', '.msg', '.eml', '.epub', '.mobi'}
+OUTPUT_SUFFIX = {'markdown': '.md', 'html': '.html', 'txt': '.txt'}
 
 
 def find_convertible_files(directory: str, extensions: list = None, recursive: bool = False) -> list:
@@ -93,42 +85,13 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
         out_dir = Path(output_dir) if output_dir else input_path.parent
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        ext_map = {'markdown': '.md', 'html': '.html', 'txt': '.txt'}
-        out_ext = ext_map.get(output_format, '.md')
-        out_path = out_dir / (input_path.stem + out_ext)
-
-        # Convert based on input type
-        suffix = input_path.suffix.lower()
-        markdown_text = None
-
-        if suffix == '.pdf':
-            markdown_text = converter.convert_pdf_to_markdown(str(input_path))
-        elif suffix == '.docx':
-            markdown_text = converter.convert_docx_to_markdown(str(input_path))
-        elif suffix == '.txt':
-            markdown_text = converter.convert_txt_to_markdown(str(input_path))
-        elif suffix == '.msg':
-            markdown_text = converter.convert_msg_to_markdown(str(input_path))
-        elif suffix == '.eml':
-            markdown_text = converter.convert_eml_to_markdown(str(input_path))
-        elif suffix == '.epub':
-            markdown_text = converter.convert_epub_to_markdown(str(input_path))
-        else:
-            result['error'] = f"Unsupported format: {suffix}"
+        out_path = out_dir / (input_path.stem + OUTPUT_SUFFIX[output_format])
+        _, _, metrics = converter.convert_file(
+            input_path, out_path, output_format=output_format, use_ai=use_ai)
+        if metrics.get("failed_pages"):
+            result.update(status="partial", output=str(out_path),
+                          error=f"Check pages {metrics['failed_pages']}")
             return result
-
-        if not markdown_text:
-            result['error'] = "Conversion returned empty result"
-            return result
-
-        # Export to desired format
-        if output_format == 'html':
-            ExportManager.to_html(markdown_text, str(out_path))
-        elif output_format == 'txt':
-            ExportManager.to_txt(markdown_text, str(out_path))
-        else:
-            with open(out_path, 'w', encoding='utf-8') as f:
-                f.write(markdown_text)
 
         result['output'] = str(out_path)
         result['status'] = 'success'
@@ -186,12 +149,32 @@ Examples:
             print(f"  {f}")
         return 0
 
+    def destination(source):
+        if not args.output:
+            return source.parent
+        folder = Path(args.output) / source.relative_to(args.input_dir).parent
+        if not folder.resolve().is_relative_to(Path(args.output).resolve()):
+            parser.error("Output directory escapes the requested destination")
+        return folder
+
+    # Validate the complete plan before starting any worker, including case
+    # collisions on the default macOS filesystem and links to other inputs.
+    inputs = {(f.stat().st_dev, f.stat().st_ino) for f in files}
+    targets = set()
+    for source in files:
+        target = destination(source) / (source.stem + OUTPUT_SUFFIX[args.format])
+        key = str(target.resolve()).casefold()
+        if key in targets or (target.exists() and (target.stat().st_dev, target.stat().st_ino) in inputs):
+            print(f"Conflicting output: {target}", file=sys.stderr)
+            return 1
+        targets.add(key)
+
     # Convert
     results = []
     if args.workers > 1:
         with ThreadPoolExecutor(max_workers=args.workers) as executor:
             futures = {
-                executor.submit(convert_file, str(f), args.output, args.format): f
+                executor.submit(convert_file, str(f), destination(f), args.format): f
                 for f in files
             }
             for future in as_completed(futures):
@@ -202,7 +185,7 @@ Examples:
                       + (f" - {r['error']}" if r['error'] else ""))
     else:
         for f in files:
-            r = convert_file(str(f), args.output, args.format)
+            r = convert_file(str(f), destination(f), args.format)
             results.append(r)
             status = '✓' if r['status'] == 'success' else '✗'
             print(f"  {status} {f.name} ({r['elapsed']}s)"

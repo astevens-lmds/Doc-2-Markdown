@@ -15,33 +15,36 @@ BUNDLE_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # Writable data dir for venv, config.json, usage.json, prompts, etc.
 APP_SUPPORT="$HOME/Library/Application Support/Doc-2-Markdown"
-VENV_DIR="$APP_SUPPORT/.venv"
+VENV_DIR="$APP_SUPPORT/.venv-3.12"
 mkdir -p "$APP_SUPPORT"
 
 # Port — default 5005. 5000 is reserved on recent macOS for AirPlay Receiver
 # (Control Center) and will return HTTP 403 if AirPlay Receiver is enabled.
 PORT="${DOC2MD_PORT:-5005}"
 
-# First-run venv creation in the user-writable location.
-if [ ! -d "$VENV_DIR" ]; then
-    echo "Creating Python virtual environment (one-time setup)..."
-    python3 -m venv "$VENV_DIR"
+# Finder does not inherit the interactive Homebrew PATH.
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+PYTHON=/opt/homebrew/bin/python3.12
+if [[ ! -x "$PYTHON" ]]; then
+    PYTHON="$(command -v python3.12 || true)"
+fi
+if [[ -z "$PYTHON" ]]; then
+    echo "Install Python 3.12 to run Doc-2-Markdown." >&2
+    exit 1
+fi
+if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+    "$PYTHON" -m venv "$VENV_DIR"
+fi
+PYTHON="$VENV_DIR/bin/python"
+if ! cmp -s "$BUNDLE_DIR/requirements.txt" "$VENV_DIR/installed-requirements.txt"; then
+    "$PYTHON" -m pip install -r "$BUNDLE_DIR/requirements.txt"
+    cp "$BUNDLE_DIR/requirements.txt" "$VENV_DIR/installed-requirements.txt"
 fi
 
-# Activate the venv.
-# shellcheck disable=SC1091
-source "$VENV_DIR/bin/activate"
-
-# Ensure pip is current and deps are installed. Keeping this cheap on warm
-# starts — only re-install when flask is missing.
-python3 -m pip install --upgrade pip > /dev/null 2>&1 || true
-if ! python3 -c "import flask" &> /dev/null; then
-    echo "Installing requirements (one-time setup)..."
-    python3 -m pip install -r "$BUNDLE_DIR/requirements.txt"
+if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null; then
+    echo "Port $PORT is in use. Set DOC2MD_PORT to a free port." >&2
+    exit 1
 fi
-
-# Clear any leftover server on our port.
-lsof -ti:"$PORT" | xargs kill -9 2>/dev/null || true
 
 # Tell the Python app where to put runtime data and which port to bind.
 export DOC2MD_DATA_DIR="$APP_SUPPORT"
@@ -49,13 +52,20 @@ export DOC2MD_PORT="$PORT"
 
 # Run from the writable dir so relative side-effects land somewhere safe.
 cd "$APP_SUPPORT"
-python3 "$BUNDLE_DIR/app.py" &
+"$PYTHON" "$BUNDLE_DIR/app.py" &
 APP_PID=$!
+trap 'kill "$APP_PID" 2>/dev/null || true' INT TERM EXIT
 
-sleep 1.5
-open "http://127.0.0.1:$PORT"
-
-echo "Web App is running on http://127.0.0.1:$PORT"
-echo "Keep this window open or press CTRL+C to stop the server."
-
-wait $APP_PID
+for attempt in {1..60}; do
+    kill -0 "$APP_PID" 2>/dev/null || { echo "Startup failed." >&2; exit 1; }
+    if curl --noproxy '*' --max-time 1 -fs "http://127.0.0.1:$PORT/api/status" | grep -q '"online"'; then
+        open "http://127.0.0.1:$PORT"
+        echo "Keep this window open. Press CTRL+C to stop the server."
+        wait "$APP_PID"
+        trap - EXIT
+        exit 0
+    fi
+    sleep 0.5
+done
+echo "Timed out waiting for Doc-2-Markdown." >&2
+exit 1

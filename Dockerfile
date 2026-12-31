@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 # Install system dependencies for PDF processing and OCR
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -13,11 +13,11 @@ WORKDIR /app
 
 # Install Python dependencies
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt pytest
+RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application code
-COPY . .
+COPY batch_convert.py pdf_to_markdown.py rag_module.py ./
 
 # Default: run batch converter
 ENTRYPOINT ["python", "batch_convert.py"]
-CMD ["--help"]
+CMD ["/input", "--output", "/output", "--recursive"]

@@ -10,21 +10,17 @@ cd "$(dirname "$0")"
 APP_NAME="Doc-2-Markdown"
 VERSION=$(python3 -c "import re; m=re.search(r'__version__\s*=\s*\"([^\"]+)\"', open('pdf_to_markdown.py').read()); print(m.group(1) if m else 'dev')")
 DMG_NAME="${APP_NAME}-${VERSION}-macOS.dmg"
-STAGING_DIR="build_staging"
+STAGING_DIR="$(mktemp -d "$PWD/.build_staging.XXXXXXXX")"
+trap 'rm -rf "$STAGING_DIR"' EXIT
 
-# Sanity check: bundled launcher and core deps must exist before we ship.
-for required in start_mac.sh app.py pdf_to_markdown.py requirements.txt frontend/index.html; do
-    if [ ! -e "$required" ]; then
-        echo "❌ Missing required file: $required" >&2
+runtime=(start_mac.sh app.py pdf_to_markdown.py rag_module.py requirements.txt
+         frontend/index.html frontend/app.js frontend/index.css)
+for file in "${runtime[@]}"; do
+    if [[ ! -f "$file" || -L "$file" || -L frontend ]]; then
+        echo "Invalid runtime file $file" >&2
         exit 1
     fi
 done
-
-echo "🧹 Cleaning up previous builds (building version ${VERSION})..."
-rm -rf "$STAGING_DIR"
-# Remove ALL prior DMGs in this dir (un-versioned legacy + prior versions)
-rm -f "${APP_NAME}"*.dmg
-mkdir -p "$STAGING_DIR"
 
 echo "🍎 Building AppleScript Wrapper App..."
 cat << 'EOF' > "$STAGING_DIR/launcher.applescript"
@@ -40,30 +36,14 @@ osacompile -o "$STAGING_DIR/${APP_NAME}.app" "$STAGING_DIR/launcher.applescript"
 
 echo "📦 Bundling application files..."
 APP_RESOURCES_DIR="$STAGING_DIR/${APP_NAME}.app/Contents/Resources/app"
-mkdir -p "$APP_RESOURCES_DIR"
-
-# Rsync files specifically needed to run.
-# config.json and usage.json are user-generated at runtime and may contain
-# real API keys / spend history — exclude them so the DMG ships clean.
-rsync -aP \
-    --exclude='.git' \
-    --exclude='.venv' \
-    --exclude='venv' \
-    --exclude='build_staging' \
-    --exclude='*.dmg' \
-    --exclude='__pycache__' \
-    --exclude='.DS_Store' \
-    --exclude='tests' \
-    --exclude='config.json' \
-    --exclude='usage.json' \
-    ./ "$APP_RESOURCES_DIR/"
-
-# Make sure the startup script is executable in the bundle
+mkdir -p "$APP_RESOURCES_DIR/frontend"
+for file in "${runtime[@]}"; do
+    cp "$file" "$APP_RESOURCES_DIR/$file"
+done
 chmod +x "$APP_RESOURCES_DIR/start_mac.sh"
 
-echo "💿 Creating DMG Disk Image..."
-hdiutil create -volname "$APP_NAME" -srcfolder "$STAGING_DIR/${APP_NAME}.app" -ov -format UDZO "$DMG_NAME"
-
-echo "✨ Done! Installer created at: $(pwd)/$DMG_NAME"
-# Clean up staging dir
-rm -rf "$STAGING_DIR"
+echo "Creating installer..."
+hdiutil create -volname "$APP_NAME" -srcfolder "$STAGING_DIR/${APP_NAME}.app" -format UDZO "$STAGING_DIR/$DMG_NAME"
+hdiutil verify "$STAGING_DIR/$DMG_NAME"
+mv -f "$STAGING_DIR/$DMG_NAME" "$DMG_NAME"
+echo "Installer created at $(pwd)/$DMG_NAME"

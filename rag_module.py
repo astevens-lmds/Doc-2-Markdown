@@ -13,6 +13,7 @@ Version: 1.1.0
 """
 
 import re
+from pdf_to_markdown import require_cloud
 import json
 import hashlib
 import logging
@@ -188,11 +189,6 @@ class RAGChunker:
     def __init__(self):
         """Initialize the chunker."""
         self.tokenizer = None
-        if HAS_TIKTOKEN:
-            try:
-                self.tokenizer = tiktoken.encoding_for_model("gpt-4")
-            except Exception:
-                self.tokenizer = tiktoken.get_encoding("cl100k_base")
 
     def count_tokens(self, text: str) -> int:
         """Count tokens in text."""
@@ -865,12 +861,13 @@ class EmbeddingClient:
             api_key: OpenAI API key
             model: Model name (default: text-embedding-3-large)
         """
+        require_cloud()
         if not HAS_OPENAI:
             raise ImportError("openai package not installed. Run: pip install openai")
 
         self.api_key = api_key
         self.model = model
-        self.client = OpenAI(api_key=api_key)
+        self.client = OpenAI(api_key=api_key, timeout=45, max_retries=2)
         self.model_info = self.MODELS.get(model, self.MODELS['text-embedding-3-large'])
 
         # Track usage
@@ -897,6 +894,7 @@ class EmbeddingClient:
         if len(text) > max_chars:
             text = text[:max_chars]
 
+        require_cloud()
         response = self.client.embeddings.create(
             model=self.model,
             input=text
@@ -936,6 +934,7 @@ class EmbeddingClient:
             max_chars = self.model_info['max_tokens'] * 4
             batch = [t[:max_chars] if len(t) > max_chars else t for t in batch]
 
+            require_cloud()
             response = self.client.embeddings.create(
                 model=self.model,
                 input=batch
@@ -1016,7 +1015,7 @@ class LocalEmbeddingClient:
             raise ImportError("sentence-transformers not installed. Run: pip install sentence-transformers")
 
         self.model_name = model
-        self.model = SentenceTransformer(model)
+        self.model = SentenceTransformer(model, local_files_only=True)
         self.model_info = self.MODELS.get(model, self.MODELS['all-MiniLM-L6-v2'])
 
         # Track usage (free, so just counts)

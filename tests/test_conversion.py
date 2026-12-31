@@ -3,29 +3,14 @@ Tests for the PDF-to-Markdown conversion pipeline.
 Tests DocumentConverter, ExportManager, and error handling.
 """
 
-import os
 import sys
-import json
 import tempfile
-import struct
-import zlib
 from pathlib import Path
-from unittest.mock import patch, MagicMock
 
 import pytest
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
-
-# We need to handle the tkinter import in pdf_to_markdown gracefully
-# since tests run headless. We patch it before importing.
-sys.modules.setdefault('tkinter', MagicMock())
-sys.modules.setdefault('tkinter.filedialog', MagicMock())
-sys.modules.setdefault('tkinter.messagebox', MagicMock())
-sys.modules.setdefault('tkinter.ttk', MagicMock())
-sys.modules.setdefault('tkinter.scrolledtext', MagicMock())
-sys.modules.setdefault('tkinter.simpledialog', MagicMock())
-sys.modules.setdefault('tkinterdnd2', MagicMock())
 
 from pdf_to_markdown import (
     DocumentConverter,
@@ -81,69 +66,6 @@ This is a **bold** paragraph with *italic* text.
 """
 
 
-def _create_minimal_pdf(path):
-    """Create a minimal valid PDF file for testing."""
-    pdf_content = b"""%PDF-1.4
-1 0 obj
-<< /Type /Catalog /Pages 2 0 R >>
-endobj
-2 0 obj
-<< /Type /Pages /Kids [3 0 R] /Count 1 >>
-endobj
-3 0 obj
-<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]
-   /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>
-endobj
-4 0 obj
-<< /Length 44 >>
-stream
-BT /F1 12 Tf 100 700 Td (Hello World) Tj ET
-endstream
-endobj
-5 0 obj
-<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
-endobj
-xref
-0 6
-0000000000 65535 f 
-0000000009 00000 n 
-0000000058 00000 n 
-0000000115 00000 n 
-0000000266 00000 n 
-0000000360 00000 n 
-trailer
-<< /Size 6 /Root 1 0 R >>
-startxref
-441
-%%EOF"""
-    with open(path, 'wb') as f:
-        f.write(pdf_content)
-
-
-def _create_password_pdf(path):
-    """Create a file that looks like a password-protected PDF."""
-    # Minimal PDF with /Encrypt dictionary signals password protection
-    pdf_content = b"""%PDF-1.4
-1 0 obj
-<< /Type /Catalog /Pages 2 0 R >>
-endobj
-2 0 obj
-<< /Type /Pages /Kids [] /Count 0 >>
-endobj
-xref
-0 3
-0000000000 65535 f 
-0000000009 00000 n 
-0000000058 00000 n 
-trailer
-<< /Size 3 /Root 1 0 R /Encrypt << /Filter /Standard /V 2 /R 3 /O (xxxx) /U (yyyy) /P -3904 >> >>
-startxref
-115
-%%EOF"""
-    with open(path, 'wb') as f:
-        f.write(pdf_content)
-
-
 # ============================================================================
 # DocumentConverter Tests
 # ============================================================================
@@ -159,15 +81,15 @@ class TestDocumentConverter:
         """TXT files convert to markdown."""
         txt_file = tmp_dir / "test.txt"
         txt_file.write_text("Hello World\nThis is a test.", encoding="utf-8")
-        result = converter.convert_txt_to_markdown(str(txt_file))
+        result, metrics = converter.convert_txt_to_markdown(str(txt_file))
+        assert "input_tokens" in metrics
         assert "Hello World" in result
         assert "This is a test" in result
 
     def test_extract_metadata_nonexistent(self, converter):
         """Metadata extraction handles missing files gracefully."""
-        meta = converter.extract_metadata("/nonexistent/file.pdf")
-        # Should return dict (possibly empty) without crashing
-        assert isinstance(meta, dict)
+        with pytest.raises(FileNotFoundError):
+            converter.extract_metadata("/nonexistent/file.pdf")
 
     def test_table_to_markdown(self, converter):
         """Table data converts to markdown table format."""
@@ -276,16 +198,12 @@ class TestErrorHandling:
     def test_password_protected_pdf(self, converter, tmp_dir):
         """Password-protected PDFs produce a clear error."""
         pdf_path = tmp_dir / "protected.pdf"
-        _create_password_pdf(pdf_path)
-        # Should raise or return error message, not crash silently
-        try:
-            result = converter.convert_pdf_to_markdown(str(pdf_path))
-            # If it returns instead of raising, the result should indicate failure
-            # (some implementations return error text)
-        except Exception as e:
-            error_msg = str(e).lower()
-            # Just ensure it doesn't crash with an unhandled exception type
-            assert isinstance(e, Exception)
+        with converter.fitz.open() as doc:
+            doc.new_page()
+            doc.save(pdf_path, encryption=converter.fitz.PDF_ENCRYPT_AES_256,
+                     user_pw="synthetic", owner_pw="test")
+        with pytest.raises(PermissionError, match="password-protected"):
+            converter.convert_pdf_to_markdown(pdf_path)
 
 
 # ============================================================================

@@ -3,144 +3,36 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-A desktop application for converting PDF documents to Markdown format, optimized for legal professionals and document management.
+**Version 2.4.2 · Internal firm use only.** Convert PDF, DOCX, TXT, MSG, EML, EPUB and MOBI documents to Markdown on this computer.
 
-## Features
+## Local processing
 
-- **AI-Enhanced Conversion**: Uses LLMs (OpenRouter, OpenAI, Anthropic, Google) to improve markdown quality
-- **Resumable Conversions**: Interrupted AI enhancement can be resumed chunk-by-chunk after a crash, lost connection, or killed process — re-upload the same file and conversion picks up where it left off
-- **RAG Support**: Built-in vector database for semantic search across your converted documents
-- **Multiple Input Formats**: PDF, DOCX, TXT, MSG, EML, EPUB, MOBI
-- **Multiple Output Formats**: Markdown, HTML, DOCX
-- **OCR Support**: Extract text from scanned PDFs using Tesseract
-- **Table Detection**: Advanced table extraction with pdfplumber and tabula-py
-- **Batch Processing**: Convert multiple files with parallel workers
-- **Drag & Drop**: Simple file selection interface
-- **Cost Tracking**: Monitor API usage and stay within budget
+AI starts off. Ordinary conversion and local OCR require no provider, key or network connection. Install Tesseract for scans. A partial result lists unreadable PDF pages for review. Keep the originals.
+
+For optional AI, run a trusted local inference server with remote forwarding disabled. In Settings enter its OpenAI-compatible base URL (for example `http://127.0.0.1:11434/v1`), the exact installed model ID and whether that model accepts images. Save, then enable AI on the Convert screen. The app accepts only loopback addresses, bypasses environment proxies and rejects redirects. It cannot control what an independently installed server does with its input.
+
+AI enhancement supports PDF and EPUB. Force OCR is PDF-only. With AI off, it uses local Tesseract. With AI on, it sends page images to the selected vision model and falls back to Tesseract if vision fails. Check the destination before selecting a file.
+
+Cloud integrations are disabled unless the process environment explicitly sets `DOC2MD_ALLOW_CLOUD` to `1`. No shipped launcher or setting enables them. Keep this variable unset for firm documents. With the gate open, a selected cloud provider can receive extracted text, page images or, for DataLabs, an entire PDF. The optional desktop OpenAI embedding client uses the same gate.
 
 ## Installation
 
-### Prerequisites
+Use Python 3.12. On macOS with Homebrew Python 3.12 installed, run `./start_mac.sh`. It creates a separate environment on first launch. To run from source on other systems or in an existing checkout, use the following commands.
 
-- Python 3.10 or higher
-- (Optional) Java JDK 11+ for Tika/Tabula enhanced extraction
-- (Optional) Tesseract OCR for scanned document support
-
-### Setup
-
-1. Clone this repository:
-   ```bash
-   git clone https://github.com/YOUR_USERNAME/pdf-md-converter.git
-   cd pdf-md-converter
-   ```
-
-2. Create a virtual environment:
-   ```bash
-   python -m venv .venv
-
-   # Windows
-   .venv\Scripts\activate
-
-   # macOS/Linux
-   source .venv/bin/activate
-   ```
-
-3. Install dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-4. Copy the example config and add your API key:
-   ```bash
-   cp config.example.json config.json
-   ```
-
-   Edit `config.json` and add your OpenRouter API key (get one free at [openrouter.ai](https://openrouter.ai))
-
-5. Run the application (Local Web App for macOS):
-   ```bash
-   ./start_mac.sh
-   ```
-   This will automatically start the Flask backend server and open the premium web interface in your default browser.
-
-### Optional: Legacy Desktop GUI Mode
-If you prefer the original tkinter desktop application, you can still run:
 ```bash
-python pdf_to_markdown.py
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python app.py
 ```
 
-## Configuration
+On Windows, activate with `.venv\Scripts\activate`. Open `http://127.0.0.1:5005/`. The legacy desktop command `python pdf_to_markdown.py` also requires Python's Tk extension. Optional Tika parsing uses an already running server at `127.0.0.1:9998`.
 
-Edit `config.json` to customize:
-
-| Setting | Description |
-|---------|-------------|
-| `monthly_budget` | Maximum monthly spend on API calls |
-| `default_model` | LLM model for AI enhancement |
-| `api_keys.openrouter` | Your OpenRouter API key |
-| `use_ocr` | Enable Tesseract OCR for scanned PDFs |
-| `use_table_detection` | Enable advanced table extraction |
-| `parallel_workers` | Number of parallel conversion threads |
-| `java_path` | Path to java.exe (for Tika/Tabula) |
-
-### RAG Settings
-
-The `rag_settings` section configures the built-in vector database:
-
-| Setting | Description |
-|---------|-------------|
-| `enabled` | Enable RAG functionality |
-| `auto_vectorize` | Automatically index after conversion |
-| `embedding_provider` | Embedding service (openai, local) |
-| `embedding_model` | Model for generating embeddings |
-| `vector_db_path` | Location for vector database storage |
-
-## Legal Document Optimization
-
-The default prompt is optimized for legal documents:
-
-- Preserves page numbers as `[[PAGE_START: X]]` anchors for citation
-- Maintains footnote references and content
-- Removes running headers while keeping structural headers
-- Proper hierarchy with nested markdown headers
-- Blockquotes for case extracts and quoted material
-
-## Supported High-End Conversion Models (Updated April 2026)
-
-### DataLabs OCR (Best for Layout Analysis)
-- Datalab Marker OCR Engine (Direct End-to-End Extraction)
-
-### OpenRouter (Recommended for AI Augmentation)
-- Google Gemini 3.1 Pro (fast, state-of-the-art vision)
-- Anthropic Claude Opus 4.7 (most capable)
-- Anthropic Claude Sonnet 4.6 (balanced logic)
-- OpenAI GPT-6 Omni (versatile multi-modal)
-- DeepSeek V4 Chat (reasoning)
-
-### Direct API Access
-- OpenAI models (GPT-6, GPT-5.5 Mini - requires OpenAI API key)
-- Anthropic Claude (Claude Opus 4.7, Claude Sonnet 4.6 - requires Anthropic API key)
-- Google Gemini (Gemini 3.1 Pro, 3.0 Flash - requires Google API key)
-
-## Dependencies
-
-Core requirements:
-- PyMuPDF - PDF parsing
-- pdfplumber - Table extraction
-- tkinter - GUI framework
-- tiktoken - Token counting
-
-Optional:
-- pytesseract - OCR support
-- python-docx - DOCX export
-- chromadb - Vector database
-- sentence-transformers - Local embeddings
-
-See `requirements.txt` for full list.
+Direct launches store settings, logs and jobs in the source directory unless `DOC2MD_DATA_DIR` specifies another directory. Keep this directory private and outside synced folders. The web UI displays whether a key is saved. Saved keys are stored in the local settings file.
 
 ## Usage Examples
 
-### GUI Mode (Default)
+### Legacy desktop mode
 
 ```bash
 python pdf_to_markdown.py
@@ -151,7 +43,7 @@ This launches the desktop GUI where you can drag & drop files or browse to selec
 ### Batch Processing (CLI)
 
 ```bash
-python batch_convert.py --input ./pdfs --output ./markdown --workers 4
+python batch_convert.py ./pdfs --recursive --output ./markdown --workers 4
 ```
 
 Convert an entire directory of documents in parallel.
@@ -161,9 +53,9 @@ Convert an entire directory of documents in parallel.
 | Format | Extension | Notes |
 |--------|-----------|-------|
 | PDF | `.pdf` | Native text + OCR for scanned |
-| Word | `.docx` | Preserves headings and tables |
+| Word | `.docx` | Extracts paragraphs and headings |
 | Plain Text | `.txt` | Direct conversion |
-| Email | `.msg`, `.eml` | Extracts body + attachments |
+| Email | `.msg`, `.eml` | Extracts headers and message body |
 | eBook | `.epub`, `.mobi` | Chapter-aware conversion |
 
 ### Output Sample
@@ -282,7 +174,7 @@ of experience at City Hospital...
 
 The macOS launcher (`start_mac.sh`, and the `Doc-2-Markdown.app` bundle built from it) stores its Python virtual environment and runtime data in `~/Library/Application Support/Doc-2-Markdown/` — not inside the app bundle. This lets the launcher work the same way whether you run it from a source checkout, from `/Applications`, or directly from a mounted `.dmg` (whose filesystem is read-only).
 
-If you ever need a clean slate, delete that directory and the next launch will rebuild the venv.
+The launcher uses a dedicated Python 3.12 environment in that directory. Deleting the whole directory also removes settings, results and checkpoints.
 
 The web UI listens on **port 5005** by default. Port 5000 is avoided because recent macOS versions bind it to AirPlay Receiver (via Control Center), which will return HTTP 403 to any other listener. Override with the `DOC2MD_PORT` environment variable if needed:
 
@@ -292,41 +184,20 @@ DOC2MD_PORT=8080 ./start_mac.sh
 
 ### Resuming an Interrupted Conversion
 
-Long AI-enhanced conversions are checkpointed chunk-by-chunk to the system temp directory. If the process is killed, the network drops, or the browser closes mid-run, the partial work is preserved on disk.
+The web app gives each upload a new job ID and an isolated folder under `jobs/`. Re-uploading the same document can reuse completed text-enhancement chunks if the input, model, endpoint, prompt and converter version match. Vision and whole-PDF processing do not resume. Outputs and interrupted checkpoints can contain document content and remain on disk until removed.
 
-#### How it works
-
-1. Each upload is hashed (sha256 of file content → `job_id`). Same file = same job.
-2. After every completed AI chunk the backend atomically writes `checkpoint.json` to `<tmp>/doc2md_uploads/<job_id>/` containing: input-content hash, chunks completed, accumulated token totals, and the joined partial markdown.
-3. On a later upload of the same file, the backend detects the matching checkpoint and resumes from the first incomplete chunk.
-4. Changing settings (OCR, vision, provider) between runs changes the extracted chunks, the input hash no longer matches, and the stale checkpoint is discarded — the run starts fresh.
-
-#### Inspect in-progress jobs
-
-```bash
-curl http://127.0.0.1:5000/api/jobs
-```
-
-Returns an array with `job_id`, input filenames, `chunk_index` / `total_chunks` progress, and running token totals.
-
-#### Discard a partial job
-
-```bash
-curl -X DELETE http://127.0.0.1:5000/api/jobs/<job_id>
-```
-
-**Note on OpenRouter**: OpenRouter itself has no server-side resume — each API request is independent. Recovery is implemented entirely on the app side. What OpenRouter provides is the per-request retry loop (3 attempts with exponential backoff on network errors and 5xx responses); that retry now lives *inside* the checkpointed loop, so a chunk that survives the retries is persisted before work moves on.
+The served page supplies a per-launch token through a meta element. API clients must send it in the `X-Session-Token` header for protected routes. `POST /api/convert` returns a queued job ID. Poll `GET /api/convert/status/<job_id>` and download complete or partial results with `GET /api/download?job_id=<job_id>`. `GET /api/jobs` lists checkpoints. `DELETE /api/jobs/<job_id>` removes an inactive job and its files.
 
 ### Docker Usage
 
 ```bash
 docker build -t pdf-md-converter .
-docker run -v $(pwd)/input:/input -v $(pwd)/output:/output pdf-md-converter
+docker run --network none -v "$PWD/input:/input:ro" -v "$PWD/output:/output" pdf-md-converter
 ```
 
 ## License
 
-MIT License - See LICENSE file for details.
+This build is for internal firm use only. PyMuPDF and pymupdf4llm are AGPL-3.0 dependencies. The project source license is in [LICENSE](LICENSE).
 
 ## Contributing
 

@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Doc-2-Markdown - macOS Edition</title>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&display=swap" rel="stylesheet">
+    <meta name="session-token" content="{{ session_token }}">
     <link rel="stylesheet" href="index.css">
 </head>
 <body>
@@ -59,14 +59,14 @@
 
                 <div class="conversion-settings">
                     <label class="toggle-switch">
-                        <input type="checkbox" id="use-ai-toggle" checked>
+                        <input type="checkbox" id="use-ai-toggle">
                         <span class="slider"></span>
                         <span class="label-text">Use AI Enhancement</span>
                     </label>
                     <label class="toggle-switch">
                         <input type="checkbox" id="use-ocr-toggle">
                         <span class="slider"></span>
-                        <span class="label-text">Force OCR (vision)</span>
+                        <span class="label-text">Force OCR (PDF)</span>
                     </label>
                 </div>
 
@@ -76,9 +76,10 @@
                     <span class="model-cost-badge" id="upload-model-cost"></span>
                 </div>
                 <div class="vision-hint hidden" id="vision-hint">
-                    Force OCR on — only vision-capable models shown. The selected model reads each page as an image to extract boxes, charts, and tables.
+                    With AI off, OCR uses local Tesseract. With AI on, the selected vision model receives page images.
                 </div>
 
+                <p class="form-hint" id="destination">Local conversion on this computer</p>
                 <div id="jobs-container"></div>
             </section>
 
@@ -86,21 +87,32 @@
             <section id="view-settings" class="view-section">
                 <header class="view-header">
                     <h1>Configuration</h1>
-                    <p>Manage API keys and local settings.</p>
+                    <p>Configure optional AI processing. Leave AI off for standard conversion.</p>
                 </header>
 
                 <div class="settings-form" id="settings-form">
                     <div class="form-group">
                         <label>Default Provider</label>
                         <select id="setting-provider">
+                            <option value="local">Local (OpenAI-compatible)</option>
+                            {% if cloud %}
                             <option value="datalab">DataLabs OCR API (High-End)</option>
                             <option value="openrouter">OpenRouter</option>
                             <option value="openai">OpenAI</option>
                             <option value="anthropic">Anthropic</option>
                             <option value="google">Google Gemini</option>
+                            {% endif %}
                         </select>
-                        <p class="form-hint">Used as the default selection on the Convert screen. You can pick models from any provider that has a key below, per file.</p>
                     </div>
+                    <div class="form-group">
+                        <label for="local-url">Local API base URL</label>
+                        <input id="local-url" type="text" placeholder="http://127.0.0.1:11434/v1">
+                        <label for="local-model">Installed model ID</label>
+                        <input id="local-model" type="text" placeholder="Enter the exact ID from your local server">
+                        <label><input type="checkbox" id="local-vision"> This model accepts images</label>
+                        <p class="form-hint">Use a local inference server with remote forwarding disabled.</p>
+                    </div>
+                    {% if cloud %}
                     <div class="form-group" id="group-datalab">
                         <label>DataLabs API Key</label>
                         <input type="password" id="setting-key-datalab" placeholder="datalabs-...">
@@ -121,13 +133,15 @@
                         <label>Google Gemini API Key</label>
                         <input type="password" id="setting-key-google" placeholder="AIza...">
                     </div>
-                    <div class="form-group">
+                    {% endif %}
+                    <div class="form-group" id="default-model-group">
                         <label>Default Model (for the selected provider above)</label>
                         <select id="setting-model"></select>
                     </div>
-                    <button class="btn btn-primary" id="btn-save-settings">Save Settings</button>
+                    <button class="btn btn-primary" id="btn-save-settings" disabled>Save Settings</button>
+                    <pre id="recent-logs" class="hidden"></pre>
                     <p style="margin-top:24px;font-size:13px;opacity:0.7;">
-                        Server log: <a href="/api/logs?lines=500" target="_blank" style="color:inherit;text-decoration:underline;">view recent entries</a>
+                        Server log: <a id="view-logs" href="#" style="color:inherit;text-decoration:underline;">view recent entries</a>
                     </p>
                 </div>
             </section>
