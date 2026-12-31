@@ -133,10 +133,11 @@ def test_convert_partial_never_replaces_existing_output(tmp_path, capsys):
     # A second partial run never replaces the first partial file either.
     code, _, _ = run(capsys, "convert", source, "-o", target, "--overwrite")
     assert code == cli.EXIT_PARTIAL and (tmp_path / "out" / "fax.partial (2).md").is_file()
-    # Without an existing file the partial result goes to the target (v2 behaviour).
+    # Without an existing file the partial result still goes to a .partial name.
     fresh = tmp_path / "fresh" / "fax.md"
     fresh.parent.mkdir()
-    assert run(capsys, "convert", source, "-o", fresh)[0] == cli.EXIT_PARTIAL and fresh.is_file()
+    assert run(capsys, "convert", source, "-o", fresh)[0] == cli.EXIT_PARTIAL
+    assert sorted(p.name for p in fresh.parent.iterdir()) == ["fax.partial.md"]
 
 
 def test_batch_partial_never_replaces_existing_output(tmp_path, capsys):
@@ -233,3 +234,72 @@ def test_a_linked_manifest_is_ignored(tmp_path, capsys):
     code, out, _ = run(capsys, "batch", folder, "-r", "-o", tmp_path / "out", "--json")
     data = json.loads(out)
     assert code == 0 and data["exports"] == [] and len(data["results"]) == 2
+
+
+# --- PR #9 re-review, high 7: partials always exclusive; replace only what was seen -
+
+def test_batch_fresh_partial_uses_the_partial_name(tmp_path, capsys):
+    folder = tmp_path / "case"
+    build("failed_ocr_pdf", folder)
+    code, out, _ = run(capsys, "batch", folder, "--json")
+    data = json.loads(out)
+    assert code == 1 and data["results"][0]["output"].endswith("fax.partial.md")
+    assert sorted(p.name for p in (folder / "markdown").iterdir()) == [".doc2md-exports.json", "fax.partial.md"]
+    # A second run numbers the next partial; nothing is replaced.
+    code, out, _ = run(capsys, "batch", folder, "--overwrite", "--json")
+    assert json.loads(out)["results"][0]["output"].endswith("fax.partial (2).md")
+
+
+def _create_during_conversion(monkeypatch, module, target, text="completed by another writer"):
+    import doc2md
+    original = doc2md.api.convert
+
+    def converting(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if target.exists():
+            target.unlink()  # replaced by a different file (new inode)
+        target.write_text(text)
+        return result
+    monkeypatch.setattr(module, "convert", converting)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_convert_overwrite_replaces_only_the_file_it_checked(tmp_path, capsys, monkeypatch, existing):
+    import doc2md
+    source = build("note_txt", tmp_path / "in")
+    target = tmp_path / "out" / "note.md"
+    target.parent.mkdir()
+    if existing:
+        target.write_text("the file present when the command started")
+    _create_during_conversion(monkeypatch, doc2md, target)
+    code, _, err = run(capsys, "convert", source, "-o", target, "--overwrite")
+    assert code == 1 and "changed during conversion" in err
+    assert target.read_text() == "completed by another writer"
+    assert sorted(p.name for p in target.parent.iterdir()) == ["note.md"]
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_batch_overwrite_replaces_only_the_file_it_checked(tmp_path, capsys, monkeypatch, existing):
+    from doc2md import batch
+    folder = tmp_path / "case"
+    build("note_txt", folder)
+    target = folder / "markdown" / "note.md"
+    target.parent.mkdir()
+    if existing:
+        target.write_text("the file present when the plan was made")
+    _create_during_conversion(monkeypatch, batch, target)
+    code, out, _ = run(capsys, "batch", folder, "--overwrite", "--json")
+    data = json.loads(out)
+    assert code == 1 and data["failed"] == 1 and "changed during conversion" in data["results"][0]["error"]
+    assert target.read_text() == "completed by another writer"
+    assert sorted(p.name for p in target.parent.iterdir()) == ["note.md"]
+
+
+def test_overwrite_still_replaces_the_checked_file(tmp_path, capsys):
+    source = build("note_txt", tmp_path / "in")
+    target = tmp_path / "out" / "note.md"
+    target.parent.mkdir()
+    target.write_text("old")
+    code, _, _ = run(capsys, "convert", source, "-o", target, "--overwrite")
+    assert code == 0 and "Telephone note" in target.read_text()
+    assert sorted(p.name for p in target.parent.iterdir()) == ["note.md"]

@@ -17,9 +17,12 @@ Output-safety rules from v2.4.2/2.4.3 hold unchanged:
   stems and folder names prove nothing;
 * the whole plan is validated before any work starts: case-insensitive name
   collisions and outputs that are hard links to inputs stop the run;
-* existing outputs are skipped unless ``--overwrite`` is given, and a partial
-  conversion never replaces an existing file, even with ``--overwrite``: it is
-  written beside it as ``<name>.partial.<ext>``;
+* existing outputs are skipped unless ``--overwrite`` is given, which replaces
+  only the file seen when the plan was made (same device and inode): a file
+  created or swapped in during conversion is kept and reported;
+* a partial conversion is always published exclusively as
+  ``<name>.partial.<ext>`` (numbered on collision), even with no existing file,
+  and never replaces anything;
 * every file is staged and published atomically without replacing anything
   (hard link, or an exclusive create on exFAT/FAT/SMB), see ``publish_output``.
 """
@@ -43,6 +46,7 @@ from .options import ConvertOptions
 # Supported input extensions
 SUPPORTED_EXTENSIONS = set(_SUPPORTED)
 OUTPUT_SUFFIX = {'markdown': '.md', 'html': '.html', 'txt': '.txt', 'docx': '.docx'}
+_UNCHECKED = object()
 
 
 def find_convertible_files(directory: str, extensions: list = None, recursive: bool = False) -> list:
@@ -74,7 +78,7 @@ def find_convertible_files(directory: str, extensions: list = None, recursive: b
 
 def convert_file(input_path: str, output_dir: str = None, output_format: str = 'markdown',
                  use_ai: bool = False, *, options: ConvertOptions = None,
-                 overwrite: bool = False) -> dict:
+                 overwrite: bool = False, expected=_UNCHECKED) -> dict:
     """
     Convert a single file and return result info.
 
@@ -85,12 +89,14 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
         use_ai: Kept for v2 compatibility. Batch AI needs a configured provider,
             which this entry point never had, so it is refused.
         options: ConvertOptions for the conversion.
-        overwrite: Replace an existing output file.
+        overwrite: Replace an existing output file: only the one whose
+            ``file_identity`` is ``expected`` (taken when the plan was made;
+            None means nothing was there). Default: the file there now.
 
     Returns:
         Dict with 'input', 'output', 'status', 'error', 'warnings', 'pages', 'elapsed'.
     """
-    from .export import publish_output
+    from .export import file_identity, publish_output
 
     start = time.time()
     input_path = Path(input_path)
@@ -113,22 +119,30 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
         out_dir.mkdir(parents=True, exist_ok=True)
 
         out_path = out_dir / (input_path.stem + OUTPUT_SUFFIX[output_format])
+        if expected is _UNCHECKED:
+            expected = file_identity(out_path)
         converted = convert(input_path, options)
         result["warnings"] = list(converted.warnings)
         result["pages"] = [page.status for page in converted.pages]
         kept = None
-        if converted.failed_pages and (out_path.exists() or out_path.is_symlink()):
-            # Never replace a file with a partial result, even with --overwrite.
-            kept = out_path
+        if converted.failed_pages:
+            # A partial result is always published exclusively under a
+            # .partial name and never replaces anything, even with --overwrite.
+            if os.path.lexists(out_path):
+                kept = out_path
             out_path = publish_output(input_path, partial_path(out_path), converted.markdown,
                                       output_format, unique=True)
         else:
-            out_path = publish_output(input_path, out_path, converted.markdown, output_format,
-                                      overwrite=overwrite)
+            try:
+                out_path = publish_output(input_path, out_path, converted.markdown, output_format,
+                                          overwrite=overwrite, expected=expected)
+            except FileExistsError:
+                raise FileExistsError(f"{out_path.name} changed during conversion; kept it. Convert again."
+                                      if overwrite else f"{out_path.name} exists; kept it") from None
         if converted.failed_pages:
-            message = f"Check pages {converted.failed_pages}"
+            message = f"Check pages {converted.failed_pages}; partial result in {out_path.name}"
             if kept is not None:
-                message += f"; existing {kept.name} kept, partial result in {out_path.name}"
+                message += f"; existing {kept.name} kept"
             result.update(status="partial", output=str(out_path), error=message)
         else:
             result.update(status="success", output=str(out_path))
@@ -287,9 +301,11 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
 
     # Validate the complete plan before starting any worker, including case
     # collisions on the default macOS filesystem and links to other inputs.
+    from .export import file_identity
     inputs = {identity(f) for f in files}
     targets = set()
     planned = []
+    expected = {}
     skipped_paths = []
     for source in files:
         target = destination(source) / (source.stem + OUTPUT_SUFFIX[output_format])
@@ -316,6 +332,8 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
             print(f"  {source} → {target}", file=out)
         else:
             planned.append(source)
+            # --overwrite replaces only the file seen now (None: none there).
+            expected[source] = file_identity(target)
 
     if dry_run:
         return 0
@@ -324,7 +342,7 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
 
     def one(source):
         return convert_file(str(source), destination(source), output_format,
-                            options=options, overwrite=overwrite)
+                            options=options, overwrite=overwrite, expected=expected[source])
 
     # Convert. Every published file goes into the destination's manifest, so a
     # later run can verify it as an export rather than guess.

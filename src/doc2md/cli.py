@@ -15,6 +15,7 @@ _os.environ["ORT_DISABLE_TELEMETRY"] = "1"
 import argparse
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -67,6 +68,16 @@ def cmd_convert(args):
         if args.verbose:
             print(f"[{event.current}/{event.total}] {event.message}", file=sys.stderr)
 
+    from .export import file_identity
+
+    target = expected = None
+    if args.output:
+        target = Path(args.output)
+        suffix = {"markdown": ".md", "html": ".html", "txt": ".txt", "docx": ".docx"}[args.format]
+        if target.is_dir():
+            target = target / (Path(args.file).stem + suffix)
+        # --overwrite replaces only this file, as it is now.
+        expected = file_identity(target)
     try:
         result = doc2md.convert(args.file, _options(args), progress=progress)
     except doc2md.Doc2MdError as error:
@@ -77,22 +88,22 @@ def cmd_convert(args):
         print(f"Warning: {warning}", file=sys.stderr)
 
     written = None
-    if args.output:
-        target = Path(args.output)
-        suffix = {"markdown": ".md", "html": ".html", "txt": ".txt", "docx": ".docx"}[args.format]
-        if target.is_dir():
-            target = target / (Path(args.file).stem + suffix)
+    if target is not None:
         try:
-            if result.failed_pages and (target.exists() or target.is_symlink()):
-                # A partial result never replaces a file, even with --overwrite.
+            if result.failed_pages:
+                # A partial result is always published exclusively under a
+                # .partial name; it never replaces anything, even with --overwrite.
                 from .batch import partial_path
                 written = publish_output(args.file, partial_path(target), result.markdown, args.format,
                                          unique=True)
-                print(f"Kept {target}; the partial result is in {written.name}", file=sys.stderr)
+                kept = f"Kept {target}; the" if os.path.lexists(target) else "The"
+                print(f"{kept} partial result is in {written.name}", file=sys.stderr)
             else:
                 written = publish_output(args.file, target, result.markdown, args.format,
-                                         overwrite=args.overwrite)
+                                         overwrite=args.overwrite, expected=expected)
         except FileExistsError:
+            if args.overwrite:
+                return _error(f"{target} changed during conversion; kept it. Convert again.")
             return _error(f"{target} exists. Use --overwrite to replace it.")
         except (OSError, ValueError) as error:
             return _error(str(error))

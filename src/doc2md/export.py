@@ -1,4 +1,5 @@
 """No-clobber atomic publishing and Markdown export (moved from pdf_to_markdown.py)."""
+import errno
 import os
 import re
 import shutil
@@ -24,8 +25,29 @@ def new_images_directory(output_path):
             continue
 
 
-def publish_output(source, target, content, output_format="markdown", *, overwrite=False, unique=False):
-    """Publish a complete file atomically, refusing collisions by default."""
+_CURRENT = object()
+
+
+def file_identity(path):
+    """``(st_dev, st_ino)`` of whatever is at ``path`` (a link itself, not its
+    target), or None if nothing is there."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    return st.st_dev, st.st_ino
+
+
+def publish_output(source, target, content, output_format="markdown", *, overwrite=False, unique=False,
+                   expected=_CURRENT):
+    """Publish a complete file atomically, refusing collisions by default.
+
+    With ``overwrite``, only the file the caller checked is replaced:
+    ``expected`` is its :func:`file_identity` from before the conversion
+    (None: nothing was there, so the file is created exclusively). A file
+    created or swapped in meanwhile is kept and ``FileExistsError`` is raised.
+    Without ``expected`` the identity is taken now.
+    """
     source, target = Path(source), Path(target)
     if source.resolve() == target.resolve() or (target.exists() and source.samefile(target)):
         raise ValueError("Input and output refer to the same file")
@@ -45,7 +67,9 @@ def publish_output(source, target, content, output_format="markdown", *, overwri
                                        not staged.read_text(encoding="utf-8").strip()):
             raise ValueError("Export produced an empty file")
         if overwrite:
-            os.replace(staged, target)
+            if expected is _CURRENT:
+                expected = file_identity(target)
+            _replace_verified(staged, target, expected, Path(stage))
             return target
         # A preflight existence check alone races concurrent writers.
         for candidate in numbered_paths(target):
@@ -55,6 +79,52 @@ def publish_output(source, target, content, output_format="markdown", *, overwri
             except FileExistsError:
                 if not unique:
                     raise
+
+
+def _replace_verified(staged, target, expected, stage):
+    """Replace ``target`` with ``staged`` only if it is still ``expected``.
+
+    The current file is first renamed into the private stage folder (atomic),
+    then checked there. Anything other than the expected file is put back;
+    the verified file is removed with the stage folder only once the new file
+    is published.
+    """
+    if expected is None:
+        try:
+            _create_exclusive(staged, target)
+        except FileExistsError:
+            raise FileExistsError(errno.EEXIST, "Output changed during conversion", str(target)) from None
+        return
+    aside = stage / ".replaced"
+    try:
+        os.rename(target, aside)
+    except FileNotFoundError:
+        raise FileExistsError(errno.EEXIST, "Output changed during conversion", str(target)) from None
+    if file_identity(aside) != tuple(expected):
+        _put_back(aside, target)
+        raise FileExistsError(errno.EEXIST, "Output changed during conversion", str(target))
+    try:
+        _create_exclusive(staged, target)
+    except BaseException:
+        _put_back(aside, target)
+        raise
+
+
+def _put_back(aside, target):
+    """Return a file moved aside to ``target`` (or a numbered name beside it,
+    if something else has appeared there meanwhile). Nothing is replaced."""
+    for candidate in numbered_paths(Path(target)):
+        try:
+            os.link(aside, candidate, follow_symlinks=False)
+            return candidate
+        except FileExistsError:
+            continue
+        except OSError:
+            # No hard links here (exFAT, folders): rename to a free name.
+            if os.path.lexists(candidate):
+                continue
+            os.rename(aside, candidate)
+            return candidate
 
 
 def _create_exclusive(staged, candidate):
