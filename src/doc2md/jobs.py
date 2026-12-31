@@ -1,6 +1,5 @@
 """Durable MCP queue and isolated spawned workers. No document bytes in futures or logs."""
 import asyncio
-import ipaddress
 import json
 import logging
 import multiprocessing
@@ -17,10 +16,12 @@ from pathlib import Path
 
 import psutil
 
+from ._hardening import local_network
 from .errors import Cancelled, Doc2MdError, InvalidOptions
 from .security import private_dir, private_file, sweep_snapshots
 
 ACTIVE = ("queued", "running")
+SEGMENT_PAGES = 100   # pages per stored Markdown segment (read_markdown pages through them)
 RESUMABLE = ("cancelled", "interrupted", "error")
 
 
@@ -63,6 +64,10 @@ class JobStore:
                 CREATE TABLE IF NOT EXISTS files(
                     job TEXT, idx INTEGER, result TEXT, markdown TEXT, checkpoint TEXT,
                     PRIMARY KEY(job, idx));
+                CREATE TABLE IF NOT EXISTS segments(
+                    job TEXT, idx INTEGER, seg INTEGER, first_page INTEGER, last_page INTEGER,
+                    start INTEGER, chars INTEGER, markdown TEXT,
+                    PRIMARY KEY(job, idx, seg));
             """)
             # Serialize the migration and recovery with concurrent claims and resumes.
             db.execute("BEGIN IMMEDIATE")
@@ -74,7 +79,20 @@ class JobStore:
                     db.execute("UPDATE jobs SET status='interrupted',updated=? WHERE id=?",
                                (time.time(), row["id"]))
 
-            self._expire(db)
+            expired = self._expire(db) or []
+        self.remove_page_checkpoints(expired)
+        self._sweep_orphan_pages()
+
+    def _sweep_orphan_pages(self):
+        """Page checkpoints whose job no longer exists (crash between delete and cleanup)."""
+        folder = self.folder / "pages"
+        if not folder.is_dir() or folder.is_symlink():
+            return
+        with self.connect() as db:
+            known = {row[0] for row in db.execute("SELECT id FROM jobs")}
+        orphans = {name.split("-", 1)[0] for name in os.listdir(folder)} - known
+        if orphans:
+            self.remove_page_checkpoints(orphans)
 
     @staticmethod
     def _expire(db):
@@ -91,7 +109,39 @@ class JobStore:
         expired = db.execute("SELECT id FROM jobs WHERE updated < ? AND status NOT IN ('running','queued')",
                              (cutoff,)).fetchall()
         db.executemany("DELETE FROM files WHERE job=?", expired)
+        db.executemany("DELETE FROM segments WHERE job=?", expired)
         db.executemany("DELETE FROM jobs WHERE id=?", expired)
+        return [row[0] for row in expired]
+
+    def page_store(self, job_id, idx):
+        """Private page checkpoints of one file of one job (deleted with the job)."""
+        from .engine.store import PageCheckpointStore
+        return PageCheckpointStore(self.folder / "pages" / f"{job_id}-{idx}")
+
+    def remove_page_checkpoints(self, job_ids):
+        """Delete page checkpoints of expired jobs (plaintext derived data)."""
+        from .engine.store import _remove_tree
+        folder = self.folder / "pages"
+        try:
+            fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            return
+        try:
+            wanted = set(job_ids)
+            for name in os.listdir(fd):
+                if name.split("-", 1)[0] in wanted:
+                    child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    try:
+                        for key in os.listdir(child):
+                            _remove_tree(child, key)
+                    finally:
+                        os.close(child)
+                    try:
+                        os.rmdir(name, dir_fd=fd)
+                    except OSError:
+                        pass
+        finally:
+            os.close(fd)
 
     @contextmanager
     def connect(self):
@@ -176,20 +226,68 @@ class JobStore:
             return {row[0]: json.loads(row[1]) for row in db.execute(
                 "SELECT idx,result FROM files WHERE job=? AND result IS NOT NULL ORDER BY idx", (job_id,))}
 
-    def complete(self, job_id, idx, result, markdown):
+    def complete(self, job_id, idx, result, body):
+        """Store a file's result. ``body`` (a result body or None) is stored as
+        page-aligned segments so reads never load the whole document."""
+        if isinstance(body, str):
+            from .results import TextBody
+            body = TextBody(body)
         with self.connect() as db:
+            db.execute("DELETE FROM segments WHERE job=? AND idx=?", (job_id, idx))
+            start = 0
+            if body is not None:
+                for seg, (first, last, text) in enumerate(body.segments(SEGMENT_PAGES)):
+                    db.execute("INSERT INTO segments VALUES(?,?,?,?,?,?,?,?)",
+                               (job_id, idx, seg, first, last, start, len(text), text))
+                    start += len(text)
             db.execute("""INSERT INTO files(job,idx,result,markdown) VALUES(?,?,?,?)
                           ON CONFLICT(job,idx) DO UPDATE SET result=excluded.result,
                           markdown=excluded.markdown,
                           checkpoint=CASE WHEN excluded.markdown IS NULL THEN checkpoint END""",
-                       (job_id, idx, json.dumps(result), markdown))
+                       (job_id, idx, json.dumps(result), None if body is None else ""))
+
+    def segments(self, job_id, idx):
+        """``[(seg, first_page, last_page, start, chars)]``; empty for v3.0 rows."""
+        with self.connect() as db:
+            return [tuple(row) for row in db.execute(
+                "SELECT seg,first_page,last_page,start,chars FROM segments WHERE job=? AND idx=? ORDER BY seg",
+                (job_id, idx))]
+
+    def segment_text(self, job_id, idx, seg):
+        with self.connect() as db:
+            row = db.execute("SELECT markdown FROM segments WHERE job=? AND idx=? AND seg=?",
+                             (job_id, idx, seg)).fetchone()
+        if not row:
+            raise JobNotFound()
+        return row[0]
 
     def markdown(self, job_id, idx):
+        """The whole stored Markdown (v3.0 rows kept it in ``files.markdown``)."""
+        segments = self.segments(job_id, idx)
+        if segments:
+            return "".join(self.segment_text(job_id, idx, seg[0]) for seg in segments)
         with self.connect() as db:
             row = db.execute("SELECT markdown FROM files WHERE job=? AND idx=?", (job_id, idx)).fetchone()
-            if not row or row[0] is None:
+            if not row or not row[0]:
                 raise JobNotFound()
             return row[0]
+
+    def head(self, job_id, idx, chars):
+        """The first ``chars`` characters, reading only the segments needed."""
+        parts, total = [], 0
+        segments = self.segments(job_id, idx)
+        if not segments:
+            with self.connect() as db:
+                row = db.execute("SELECT substr(markdown,1,?) FROM files WHERE job=? AND idx=?",
+                                 (chars, job_id, idx)).fetchone()
+            return row[0] if row and row[0] else ""
+        for seg, _, _, _, size in segments:
+            if total >= chars:
+                break
+            text = self.segment_text(job_id, idx, seg)[:chars - total]
+            parts.append(text)
+            total += len(text)
+        return "".join(parts)
 
 
 class Checkpoint:
@@ -238,6 +336,17 @@ def _run(store, job_id, policy, egress, owner):
             nonlocal last, previous, phase_start
             if folder:
                 return
+            if event.phase in ("classify", "extract", "estimate"):
+                # Page-window engine: triage 0-10, pages 10-99, publication 100.
+                if event.phase == "estimate":
+                    return
+                value = (int(10 * event.fraction) if event.phase == "classify"
+                         else 10 + int(89 * event.fraction))
+                if value > last:
+                    store.update(job_id, "running", value, total)
+                    last = phase_start = value
+                    previous = 1.0
+                return
             # The reader restarts page numbering for extraction after table
             # detection and can restart again for AI chunks. Each pass gets
             # half the remaining range, leaving 100 for durable publication.
@@ -260,16 +369,18 @@ def _run(store, job_id, policy, egress, owner):
                 if item.get("error") == "OUTPUT_EXISTS":
                     raise FileExistsError()
                 if item.get("skip"):
-                    result, markdown = {"status": "skipped", "error_code": item.get("reason")}, None
+                    result, body = {"status": "skipped", "error_code": item.get("reason")}, None
                 else:
-                    result, markdown = convert_one(policy, egress, spec, item, token, progress,
-                                                   Checkpoint(store, job_id, idx))
+                    result, body = convert_one(policy, egress, spec, item, token, progress,
+                                               Checkpoint(store, job_id, idx))
             except Cancelled:
                 raise
             except Exception as exc:
                 errors.append(error_code(exc))
-                result, markdown = {"status": "error", "error_code": errors[-1]}, None
-            store.complete(job_id, idx, result, markdown)
+                result, body = {"status": "error", "error_code": errors[-1]}, None
+            store.complete(job_id, idx, result, body)
+            if body is not None:
+                body.release()  # stored and published: drop this file's page checkpoints
         if errors and not folder:
             store.update(job_id, "error", error=errors[0])
         else:
@@ -280,17 +391,8 @@ def _run(store, job_id, policy, egress, owner):
         store.update(job_id, "error", error=error_code(exc))
 
 
-def _local_network(event, args):
-    if event in ("socket.connect", "socket.sendto", "socket.getaddrinfo", "socket.gethostbyname"):
-        address = args[0] if event.startswith("socket.get") else args[-1]
-        if isinstance(address, tuple):
-            address = address[0]
-        try:
-            if ipaddress.ip_address(address).is_loopback:
-                return
-        except ValueError:
-            pass
-        raise PermissionError("External network disabled")
+# Bound at import: an audit hook must never import (imports raise audit events).
+_local_network = local_network
 
 
 def _watch_parent():

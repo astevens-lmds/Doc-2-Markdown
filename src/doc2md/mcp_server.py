@@ -25,7 +25,7 @@ from . import SUPPORTED_EXTENSIONS, __version__
 from .config import DATA_DIR
 from .errors import CloudDisabled, Doc2MdError, InvalidOptions
 from .jobs import ACTIVE, RESUMABLE, JobNotFound, JobStore, Runner, error_code
-from .mcp_documents import examine, plan, window
+from .mcp_documents import examine, plan, stored_window
 from .mcp_schemas import TOOLS, Read
 from .security import EgressPolicy, Limits, PathDenied, PathPolicy, opaque, untrusted
 
@@ -87,7 +87,7 @@ def _read_job(store, policy, args):
         raise JobNotFound()
     source = items[index]["source"]
     EgressPolicy(store.folder).audit("read_markdown", source)
-    return window(store.markdown(job_id, index), opaque(source), args)
+    return stored_window(store, job_id, index, opaque(source), args)
 
 
 def _display_path(path):
@@ -115,6 +115,8 @@ class Service:
                     entry["resource_uri"] = _uri(job_id, i)
                 if entry.get("output_path"):
                     entry["output_path"] = _display_path(entry["output_path"])
+                if entry.get("volumes"):
+                    entry["volumes"] = [_display_path(v) for v in entry["volumes"]]
                 source_id = items[i].get("source_id") or opaque(items[i]["source"])
                 data["files"].append(dict(file_index=i, source_id=source_id, **entry))
             if offset + limit < len(items):
@@ -148,9 +150,7 @@ class Service:
             cap = args["max_inline_chars"]
             if args["return_content"] == "summary":
                 cap = min(1500, cap)
-            with self.store.connect() as db:
-                snippet = db.execute("SELECT substr(markdown,1,?) FROM files WHERE job=? AND idx=0",
-                                     (cap, job_id)).fetchone()[0]
+            snippet = self.store.head(job_id, 0, cap)
             data["markdown"] = untrusted(data["files"][0]["source_id"], snippet)
             data["truncated"] = data["files"][0]["chars"] > len(snippet)
         return data
