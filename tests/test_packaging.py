@@ -11,11 +11,13 @@ def test_installer_manifest(tmp_path):
     root = Path(__file__).resolve().parents[1]
     allowed = {"start_mac.sh", "app.py", "pdf_to_markdown.py", "rag_module.py", "requirements.txt",
                "frontend/index.html", "frontend/app.js", "frontend/index.css"}
+    allowed |= {str(p.relative_to(root)) for p in (root / "src/doc2md").rglob("*.py")}
     for name in allowed | {"build_mac_installer.sh"}:
-        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(root / name, tmp_path / name)
     for name in [".env", "frontend/.env", "logs/server.log", "vector_db/private", "config.json",
-                 "custom_prompts.json", "user_data/sample.pdf", "jobs/result.md"]:
+                 "custom_prompts.json", "user_data/sample.pdf", "jobs/result.md",
+                 "src/doc2md/__pycache__/core.cpython-312.pyc", "src/doc2md/.env", "src/doc2md/notes.md"]:
         (tmp_path / name).parent.mkdir(exist_ok=True)
         (tmp_path / name).write_text("synthetic canary")
     # Stop immediately after staging, before invoking any disk-image tool.

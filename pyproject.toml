@@ -1,0 +1,56 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lmds-doc2md"  # distribution name; the import name is `doc2md`
+dynamic = ["version"]
+description = "Local-first conversion of legal and medical documents (PDF, DOCX, MSG, EML, EPUB, MOBI, TXT) to Markdown"
+readme = "README.md"
+license = { file = "LICENSE" }
+# 3.11 is the oldest CPython the code and dependencies are tested on. The
+# upper bound tracks the heavy dependencies: chromadb/onnxruntime (the [rag]
+# extra) and next phase's Docling/torch publish wheels months after a CPython
+# release, and Homebrew's newest Python ships without Tk. Raise it only after
+# the golden gate passes on the new version.
+requires-python = ">=3.11,<3.14"
+dependencies = [
+  # PyMuPDF and pymupdf4llm are AGPL-3.0: fine for internal firm use, but
+  # distribution outside the firm needs counsel's review or a commercial licence.
+  "PyMuPDF>=1.24.3",
+  "pymupdf4llm>=0.0.17",
+  "Pillow>=10.0.0",
+  "pdfplumber>=0.10.0",
+  "pytesseract>=0.3.10",          # plus `brew install tesseract`
+  "python-docx>=1.2.0",
+  "extract-msg>=0.45.0",
+  "ebooklib>=0.18",
+  "beautifulsoup4>=4.12",
+  "mobi>=0.3.3",
+  "standard-imghdr>=3.13; python_version >= '3.13'",  # mobi imports imghdr, removed in 3.13
+  "markdown>=3.5.0",
+  "requests>=2.31.0",
+]
+
+[project.optional-dependencies]
+# Retrieval (chromadb pulls onnxruntime). Never in the default install.
+rag = ["chromadb>=0.4.0", "rank-bm25>=0.2.2", "numpy", "openai>=1.0.0", "tiktoken>=0.5.0", "PyYAML>=6.0"]
+# Tika and Tabula need a Java runtime.
+java = ["tika>=2.6.0", "tabula-py>=2.9.0"]
+web = ["flask>=3.0.0"]
+# The legacy desktop app also needs a Python built with Tk.
+gui = ["tkinterdnd2>=0.3.0"]
+dev = ["pytest>=8", "pyflakes>=3"]
+all = ["lmds-doc2md[rag,java,web,gui]"]
+
+[tool.hatch.version]
+path = "src/doc2md/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/doc2md"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/doc2md", "README.md", "CHANGELOG.md", "LICENSE", "pyproject.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
