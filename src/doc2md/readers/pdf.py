@@ -4,8 +4,11 @@ Moved verbatim from ``DocumentConverter`` in pdf_to_markdown.py; the methods
 are mixed back into :class:`doc2md.readers.converter.DocumentConverter`.
 """
 import base64
+import contextlib
 import logging
 import re
+import sys
+import threading
 from pathlib import Path
 
 from .._deps import (
@@ -18,6 +21,58 @@ from ..export import new_images_directory, publish_output
 from ..providers import DatalabClient, LocalClient, OpenRouterClient, validated_text
 
 logger = logging.getLogger(__name__)
+
+
+class _LogStream:
+    """File-like object that sends whatever a library prints to a logger."""
+
+    def __init__(self, log):
+        self.log = log
+
+    def write(self, text):
+        text = text.rstrip()
+        if text:
+            self.log.debug("%s", text)
+        return len(text)
+
+    def flush(self):
+        pass
+
+
+_library_log = _LogStream(logging.getLogger("doc2md.pymupdf"))
+_stdout_lock = threading.Lock()
+_stdout_depth = 0
+_stdout_saved = None
+
+
+@contextlib.contextmanager
+def _library_output_to_log():
+    """Keep stdout clean (MCP stdio, ``--json``): pymupdf4llm prints a parser
+    banner and notices to stdout. Route them to logging for the duration of the
+    call; PyMuPDF's own messages go to logging from the first conversion on.
+
+    Reference-counted under a lock so concurrent conversions in threads always
+    restore the real ``sys.stdout``.
+    """
+    global _stdout_depth, _stdout_saved
+    try:
+        import pymupdf
+        pymupdf.set_messages(stream=_library_log)
+    except (ImportError, AttributeError):
+        pass
+    with _stdout_lock:
+        if _stdout_depth == 0:
+            _stdout_saved = sys.stdout
+            sys.stdout = _library_log
+        _stdout_depth += 1
+    try:
+        yield
+    finally:
+        with _stdout_lock:
+            _stdout_depth -= 1
+            if _stdout_depth == 0:
+                sys.stdout = _stdout_saved
+                _stdout_saved = None
 
 class PdfReader:
     def extract_metadata(self, pdf_path):
@@ -269,7 +324,8 @@ class PdfReader:
 
             # Extract markdown using PyMuPDF4LLM
             _pymupdf4llm = get_pymupdf4llm()
-            result = _pymupdf4llm.to_markdown(str(pdf_path), **extract_options)
+            with _library_output_to_log():
+                result = _pymupdf4llm.to_markdown(str(pdf_path), **extract_options)
 
             if progress_callback:
                 progress_callback(1, 1, "PyMuPDF4LLM extraction complete")
@@ -304,7 +360,8 @@ class PdfReader:
                 }
 
         except Exception as e:
-            print(f"PyMuPDF4LLM extraction error: {e}")
+            logger.warning("PyMuPDF4LLM extraction failed (%s); using the per-page extractor.",
+                           type(e).__name__)
             return None
 
     def extract_text_from_page(self, page):

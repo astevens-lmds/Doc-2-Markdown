@@ -194,3 +194,45 @@ def test_legacy_shims_import_without_heavy_modules():
     out = subprocess.run([sys.executable, "-c", code.replace(", rag_module as _r", "")],
                          capture_output=True, text=True, check=True, cwd=Path(__file__).parents[1])
     assert out.stdout.strip() == ""
+
+
+def test_stdout_stays_clean(tmp_path):
+    """No banner or print() may reach stdout during conversion (MCP stdio, --json).
+
+    pymupdf4llm prints a "Document parser messages" banner through print() and
+    pymupdf.message(); simulate both so the test does not depend on its version.
+    """
+    path = build("text_pdf", tmp_path)
+    code = ("import logging, sys, pymupdf, pymupdf4llm, doc2md\n"
+            "logging.basicConfig(level=logging.DEBUG, stream=sys.stderr)\n"
+            "original = pymupdf4llm.to_markdown\n"
+            "def noisy(*a, **k):\n"
+            "    print()\n"
+            "    pymupdf.message('=== Document parser messages ===')\n"
+            "    print('Warning: RapidOCR is missing.')\n"
+            "    return original(*a, **k)\n"
+            "pymupdf4llm.to_markdown = noisy\n"
+            f"r = doc2md.convert({str(path)!r})\n"
+            "assert r.method == 'pymupdf4llm' and sys.stdout is sys.__stdout__\n")
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                            cwd=Path(__file__).parents[1])
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    assert "Document parser messages" in result.stderr  # kept, as a DEBUG log record
+
+
+def test_library_output_redirect_is_thread_safe():
+    import threading
+    from doc2md.readers import pdf
+    real, barrier = sys.stdout, threading.Barrier(4)
+
+    def work():
+        with pdf._library_output_to_log():
+            barrier.wait()
+            print("noise from a library")
+    threads = [threading.Thread(target=work) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sys.stdout is real
