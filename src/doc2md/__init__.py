@@ -7,6 +7,12 @@ torch. Heavy modules load on first use.
     result = convert("record.pdf", ConvertOptions())
     print(result.status, [p.status for p in result.pages])
 """
+import os as _os
+# Local-only: ONNX Runtime (pulled in by PyMuPDF layout and ChromaDB) enables
+# Microsoft 1DS telemetry by default on macOS. It must be off before any import
+# that can load onnxruntime. Set unconditionally; do not let callers re-enable it.
+_os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+
 import logging
 
 __version__ = "3.0.0a1"

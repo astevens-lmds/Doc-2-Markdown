@@ -8,6 +8,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
+# Local-only: keep ONNX Runtime telemetry off.
+ENV ORT_DISABLE_TELEMETRY=1
+
 # Install the doc2md package (default extras only: no chromadb, torch or tika).
 COPY pyproject.toml README.md LICENSE ./
 COPY src/doc2md ./src/doc2md
