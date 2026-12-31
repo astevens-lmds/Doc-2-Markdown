@@ -11,8 +11,7 @@ import threading
 import queue
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk, scrolledtext, simpledialog
+import shutil
 from datetime import datetime
 import os
 import sys
@@ -116,14 +115,8 @@ def _check_availability():
     HAS_MOBI = importlib.util.find_spec("mobi") is not None
     HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 
-    # Check RAG module availability
-    try:
-        from rag_module import HAS_CHROMADB as RAG_HAS_CHROMADB, HAS_NUMPY as RAG_HAS_NUMPY
-        HAS_RAG = True
-        HAS_CHROMADB = RAG_HAS_CHROMADB
-        HAS_NUMPY = RAG_HAS_NUMPY
-    except ImportError:
-        HAS_RAG = False
+    HAS_RAG = importlib.util.find_spec("rag_module") is not None
+    HAS_CHROMADB = importlib.util.find_spec("chromadb") is not None
 
 # Run availability check at startup (fast)
 _check_availability()
@@ -140,8 +133,7 @@ def get_pytesseract():
 def get_pil_image():
     """Get PIL.Image module (lazy loaded)."""
     if HAS_TESSERACT:
-        pil = _lazy_import("PIL")
-        return pil.Image if pil else None
+        return _lazy_import("PIL.Image")
     return None
 
 def get_docx():
@@ -205,26 +197,6 @@ def get_rag_module():
             pass
     return None
 
-# For backward compatibility - these will be set when modules are first used
-pdfplumber = None
-pytesseract = None
-Image = None
-Document = None
-extract_msg = None
-tiktoken = None
-ebooklib = None
-epub = None
-mobi = None
-
-# TkinterDnD must be imported at module level for GUI startup
-TkinterDnD = None
-DND_FILES = None
-if HAS_DND:
-    try:
-        from tkinterdnd2 import DND_FILES, TkinterDnD
-    except ImportError:
-        HAS_DND = False
-
 import email
 from email import policy
 from email.parser import BytesParser
@@ -248,7 +220,7 @@ def check_dependencies():
     for module, package in required.items():
         try:
             if module == 'pymupdf':
-                import fitz
+                import pymupdf as fitz
             elif module == 'python-docx':
                 import docx
             elif module == 'extract-msg':
@@ -860,30 +832,19 @@ class DocumentConverter:
 
     def __init__(self):
         try:
-            import fitz
+            import pymupdf as fitz
             self.fitz = fitz
         except ImportError:
             raise ImportError("PyMuPDF is required. Install with: pip install PyMuPDF")
 
     def count_tokens(self, text, model="gpt-4o"):
-        """Count tokens in text using tiktoken."""
-        if not HAS_TIKTOKEN:
-            return len(text) // 4  # Rough estimate
-        try:
-            tk = get_tiktoken()
-            if tk is None:
-                return len(text) // 4
-            encoding = tk.encoding_for_model(model)
-            return len(encoding.encode(text))
-        except:
-            tk = get_tiktoken()
-            if tk is None:
-                return len(text) // 4
-            encoding = tk.get_encoding("cl100k_base")
-            return len(encoding.encode(text))
+        """Estimate locally. Loading a cold tokenizer can download its vocabulary."""
+        return (len(text) + 3) // 4
 
     def extract_metadata(self, pdf_path):
         """Extract PDF metadata."""
+        if not Path(pdf_path).exists():
+            raise FileNotFoundError(pdf_path)
         doc = self.fitz.open(str(pdf_path))
         metadata = doc.metadata
         page_count = len(doc)
@@ -972,19 +933,19 @@ class DocumentConverter:
 
     def extract_text_tika(self, pdf_path):
         """Extract text using Apache Tika."""
-        if not HAS_TIKA:
-            return None
-        
-        try:
-            # parser.from_file handles the server startup
-            parsed = parser.from_file(str(pdf_path))
-            content = parsed.get('content', '')
-            if content:
-                # Tika adds a lot of newlines
-                return re.sub(r'\n{3,}', '\n\n', content).strip()
-        except Exception as e:
-            print(f"Tika extraction error: {e}")
-        return None
+        parser = get_tika_parser()
+        if not parser:
+            raise ImportError("Install tika and start a local server on port 9998")
+        # Never start/download a JAR or inherit an external Tika endpoint.
+        from tika import tika
+        tika.TikaClientOnly = True
+        parsed = parser.from_buffer(
+            Path(pdf_path).read_bytes(), serverEndpoint="http://127.0.0.1:9998",
+            requestOptions={"timeout": (3, 60), "allow_redirects": False,
+                            "proxies": {"http": "", "all": ""}})
+        if not (parsed.get("content") or "").strip():
+            raise ValueError("Local Tika returned no text")
+        return re.sub(r'\n{3,}', '\n\n', parsed["content"]).strip()
 
     def extract_tables_tabula(self, pdf_path, total_pages, progress_callback=None, check_cancel=None):
         """Extract tables using Tabula-py."""
@@ -1495,7 +1456,7 @@ class DocumentConverter:
 
         # Tika Logic
         tika_content = None
-        if use_tika and HAS_TIKA:
+        if use_tika:
             if progress_callback:
                 progress_callback(0, total_pages, "Extracting text with Tika...")
             tika_content = self.extract_text_tika(pdf_path)
@@ -1674,8 +1635,9 @@ class DocumentConverter:
 
     def convert_docx_to_markdown(self, docx_path):
         """Convert DOCX to Markdown."""
-        if not HAS_DOCX:
-            return "Python-docx not installed.", {}
+        Document = get_docx()
+        if not Document:
+            raise ImportError("Install python-docx for Word documents")
 
         try:
             doc = Document(docx_path)
@@ -1734,7 +1696,9 @@ class DocumentConverter:
 
     def convert_msg_to_markdown(self, msg_path):
         """Convert Outlook MSG to Markdown."""
-        if not HAS_MSG:
+        extract_msg = get_extract_msg()
+        msg = None
+        if not extract_msg:
             raise Exception("extract-msg not installed.")
             
         try:
@@ -1753,10 +1717,12 @@ class DocumentConverter:
             body = msg.body
             content.append(body)
             
-            msg.close()
             return "\n\n".join(content), {'input_tokens': 0, 'output_tokens': 0}
         except Exception as e:
             raise Exception(f"MSG conversion failed: {str(e)}")
+        finally:
+            if msg is not None:
+                msg.close()
 
     def convert_eml_to_markdown(self, eml_path):
         """Convert EML to Markdown."""
@@ -2184,7 +2150,9 @@ class DocumentConverter:
 
     def convert_mobi_to_markdown(self, mobi_path):
         """Convert MOBI to Markdown."""
-        if not HAS_MOBI:
+        mobi = get_mobi()
+        tempdir = None
+        if not mobi:
             raise Exception("mobi library not installed.")
 
         try:
@@ -2198,6 +2166,8 @@ class DocumentConverter:
             content = []
             html_file = Path(tempdir) / filepath
 
+            if html_file.suffix.lower() == ".epub":
+                return self.convert_epub_to_markdown(str(html_file))
             if html_file.exists():
                 with open(html_file, 'r', encoding='utf-8', errors='ignore') as f:
                     html_content = f.read()
@@ -2258,6 +2228,9 @@ class DocumentConverter:
             return "\n\n".join(content), {'input_tokens': 0, 'output_tokens': 0}
         except Exception as e:
             raise Exception(f"MOBI conversion failed: {str(e)}")
+        finally:
+            if tempdir:
+                shutil.rmtree(tempdir, ignore_errors=True)
 
     def convert_file(self, input_path, output_path=None, wrap_xml=False, **kwargs):
         """Dispatch conversion based on file extension."""
@@ -2474,7 +2447,8 @@ class ExportManager:
     @staticmethod
     def to_docx(markdown_content, output_path):
         """Convert markdown to DOCX."""
-        if not HAS_DOCX:
+        Document = get_docx()
+        if not Document:
             raise Exception("python-docx is required for DOCX export. Install with: pip install python-docx")
 
         try:
@@ -2561,15 +2535,6 @@ class MasterIndexGenerator:
                     
                 # Rough token count
                 tokens = len(content) // 4
-                if HAS_TIKTOKEN:
-                    try:
-                         tk = get_tiktoken()
-                         if tk:
-                             enc = tk.get_encoding("cl100k_base")
-                             tokens = len(enc.encode(content))
-                    except:
-                        pass
-                
                 total_tokens += tokens
                 
                 summary = ""
@@ -2606,6 +2571,14 @@ class PDFToMarkdownApp:
     """Main application GUI with all features."""
 
     def __init__(self):
+        global tk, filedialog, messagebox, ttk, scrolledtext, simpledialog, DND_FILES, HAS_DND
+        import tkinter as tk
+        from tkinter import filedialog, messagebox, ttk, scrolledtext, simpledialog
+        if HAS_DND:
+            try:
+                from tkinterdnd2 import DND_FILES, TkinterDnD
+            except ImportError:
+                HAS_DND = False
         # Use TkinterDnD if available for drag & drop support
         if HAS_DND:
             self.root = TkinterDnD.Tk()
@@ -3624,7 +3597,7 @@ class PDFToMarkdownApp:
 
                 # Estimate chars from page count (rough: 2000 chars per page)
                 try:
-                    import fitz
+                    import pymupdf as fitz
                     doc = fitz.open(pdf_path)
                     pages = len(doc)
                     doc.close()
@@ -3647,7 +3620,7 @@ class PDFToMarkdownApp:
                 for item in items:
                     values = self.file_tree.item(item)['values']
                     try:
-                        import fitz
+                        import pymupdf as fitz
                         doc = fitz.open(values[0])
                         pages = len(doc)
                         doc.close()
@@ -3901,7 +3874,7 @@ class PDFToMarkdownApp:
 
         # Get page count
         try:
-            import fitz
+            import pymupdf as fitz
             doc = fitz.open(filepath)
             pages = len(doc)
             doc.close()
@@ -3920,7 +3893,7 @@ class PDFToMarkdownApp:
         name = name.replace("{date}", datetime.now().strftime("%Y%m%d"))
 
         try:
-            import fitz
+            import pymupdf as fitz
             doc = fitz.open(str(input_path))
             pages = len(doc)
             doc.close()
@@ -4405,6 +4378,8 @@ def main():
         print(f"  pip install {' '.join(missing)}")
 
         try:
+            import tkinter as tk
+            from tkinter import messagebox
             root = tk.Tk()
             root.withdraw()
             messagebox.showerror(

@@ -112,3 +112,20 @@ def test_failed_export_preserves_original(tmp_path, monkeypatch):
     monkeypatch.setattr(core.ExportManager, "to_html", fail)
     assert batch_convert.convert_file(path, output_format="html")["status"] == "error"
     assert out.read_text() == "existing"
+
+
+def test_lazy_readers(tmp_path, monkeypatch):
+    out = tmp_path / "note.docx"
+    assert core.ExportManager.to_docx("synthetic record", out)
+    converter = core.DocumentConverter()
+    assert "synthetic record" in converter.convert_docx_to_markdown(out)[0]
+    extracted = tmp_path / "mobi"
+    extracted.mkdir()
+    (extracted / "book.html").write_text("<p>synthetic record</p>")
+    monkeypatch.setattr(core.get_mobi(), "extract", lambda path: (extracted, "book.html"))
+    assert "synthetic record" in converter.convert_mobi_to_markdown("sample.mobi")[0]
+    assert not extracted.exists()
+    parser = Mock(return_value={"content": "parsed record"})
+    monkeypatch.setattr(core.get_tika_parser(), "from_buffer", parser)
+    assert converter.extract_text_tika(out) == "parsed record"
+    assert parser.call_args.kwargs["serverEndpoint"] == "http://127.0.0.1:9998"

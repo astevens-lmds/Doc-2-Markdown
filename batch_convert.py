@@ -21,14 +21,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # Ensure project root is on path
 sys.path.insert(0, str(Path(__file__).parent))
 
-# Suppress tkinter for CLI usage
-from unittest.mock import MagicMock
-for mod in ['tkinter', 'tkinter.filedialog', 'tkinter.messagebox',
-            'tkinter.ttk', 'tkinter.scrolledtext', 'tkinter.simpledialog',
-            'tkinterdnd2']:
-    if mod not in sys.modules:
-        sys.modules[mod] = MagicMock()
-
 from pdf_to_markdown import DocumentConverter, ExportManager, _check_availability
 
 # Supported input extensions
