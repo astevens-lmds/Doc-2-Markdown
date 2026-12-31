@@ -1,9 +1,9 @@
 # PDF-MD Converter
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.11–3.13](https://img.shields.io/badge/python-3.11%E2%80%933.13-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**Version 2.4.3 · Internal firm use only.** Convert PDF, DOCX, TXT, MSG, EML, EPUB and MOBI documents to Markdown on this computer.
+**Version 3.0.0a1 (alpha) · Internal firm use only.** Convert PDF, DOCX, TXT, MSG, EML, EPUB and MOBI documents to Markdown on this computer.
 
 ## Local processing
 
@@ -19,6 +19,30 @@ Cloud integrations are disabled unless the process environment explicitly sets `
 
 ## Installation
 
+### Command-line tool (`doc2md`)
+
+Install the `doc2md` command with [uv](https://docs.astral.sh/uv/). uv downloads a supported Python (3.11–3.13) if needed.
+
+```bash
+uv tool install --python 3.12 .          # from a checkout of this repository
+brew install tesseract                   # local OCR for scanned pages
+doc2md --version
+```
+
+The default install contains the converters and local OCR only. It does not include chromadb, torch, Tika or Flask. Add extras as needed, for example `uv tool install --python 3.12 ".[rag]"`:
+
+| Extra | Adds |
+|-------|------|
+| `rag` | chromadb, BM25 and embedding clients for the desktop RAG tab |
+| `java` | Tika and Tabula (need a Java runtime) |
+| `web` | Flask, for `python app.py` |
+| `gui` | Drag and drop for the legacy desktop app (also needs Python with Tk) |
+| `dev` | pytest and pyflakes |
+
+Python 3.14 and newer are not supported yet. The heavy optional dependencies, and next phase's Docling, publish wheels for new Python releases months later, and Homebrew's newest Python lacks Tk.
+
+### Web app
+
 Use Python 3.12. On macOS with Homebrew Python 3.12 installed, run `./start_mac.sh`. It creates a separate environment on first launch. To run from source on other systems or in an existing checkout, use the following commands.
 
 ```bash
@@ -30,7 +54,56 @@ python app.py
 
 On Windows, activate with `.venv\Scripts\activate`. Open `http://127.0.0.1:5005/`. The legacy desktop command `python pdf_to_markdown.py` also requires Python's Tk extension. Optional Tika parsing uses an already running server at `127.0.0.1:9998`.
 
-Direct launches store settings, logs and jobs in the source directory unless `DOC2MD_DATA_DIR` specifies another directory. Keep this directory private and outside synced folders. The web UI displays whether a key is saved. Saved keys are stored in the local settings file.
+Direct launches store settings, logs and jobs in the source directory unless `DOC2MD_DATA_DIR` specifies another directory. An installed `doc2md` without `DOC2MD_DATA_DIR` uses `~/Library/Application Support/Doc-2-Markdown` on macOS. Keep this directory private and outside synced folders. The web UI displays whether a key is saved. Saved keys are stored in the local settings file.
+
+## Command line
+
+`doc2md` writes only the output you ask for. Markdown and `--json` go to stdout; progress, warnings and logs go to stderr.
+
+```bash
+doc2md convert record.pdf > record.md          # Markdown to stdout, nothing written
+doc2md convert record.pdf -o converted/        # converted/record.md, never replaces a file
+doc2md convert record.pdf -o record.md --overwrite
+doc2md convert record.pdf --json               # result: status, per-page ok/blank/failed, warnings
+doc2md batch ./case -r                         # ./case/markdown/... mirrors the folder tree
+doc2md batch ./case -r -o ./converted --workers 4 --json
+doc2md inspect record.pdf                      # pages with a text layer, scanned and blank pages
+```
+
+`convert` exits with 0 on success, 1 on failure and 3 when some pages failed; review those pages in the original. Options shared by `convert` and `batch` include `--force-ocr`, `--tables auto|pdfplumber|tabula|off`, `--no-fast-path`, `--no-metadata` and `--wrap-xml`. Run `doc2md convert --help` for the full list. The command line has no AI options in this release.
+
+`batch` keeps the output-safety rules of 2.4.2–2.4.3. Results go to `<input_dir>/markdown/` unless `--output` names another folder; an output folder equal to the input is refused. The whole plan is checked before any conversion: conflicting names, including names that differ only in case, and outputs that are links to inputs stop the batch. Existing outputs are skipped unless `--overwrite` is given. Each file is staged and then published atomically without replacing anything, with an exclusive-create fallback on drives that refuse hard links (exFAT, FAT32, some SMB shares). Use `--dry-run` to see the plan. `python batch_convert.py` still accepts its v2 options.
+
+### Python API
+
+```python
+from doc2md import convert, ConvertOptions, CancelToken
+
+result = convert("record.pdf", ConvertOptions(force_ocr=False), progress=print, cancel=CancelToken())
+print(result.status)                        # "ok", or "partial" when a page failed
+print([(p.number, p.status) for p in result.pages])
+print(result.warnings, result.method)
+text = result.markdown                      # convert() never writes files
+```
+
+Failures raise typed errors such as `EncryptedDocument`, `CorruptDocument`, `UnsupportedFormat`, `MissingDependency`, `Cancelled` and `CloudDisabled`. Each also subclasses the built-in exception 2.x raised, such as `PermissionError` or `ValueError`. `doc2md.inspect(path)` describes a PDF without converting it.
+
+### Testing on firm documents without committing them (lab)
+
+The golden gate converts 17 synthetic fixtures (`tests/golden/`) and requires byte-identical output, plus the page statuses, warnings and score bounds in each fixture's `expect.json`. To check a change against real firm files, which must never enter the repository, snapshot a private folder before and after the change:
+
+```bash
+doc2md lab snapshot ~/Private/doc2md-samples --out ~/Private/doc2md-lab/before
+# ...upgrade or change the code...
+doc2md lab snapshot ~/Private/doc2md-samples --out ~/Private/doc2md-lab/after
+doc2md lab score ~/Private/doc2md-lab/after --against ~/Private/doc2md-lab/before
+```
+
+Without `--out`, snapshots go to a new folder in the user lab folder (`~/Library/Application Support/Doc-2-Markdown/lab` on macOS; `DOC2MD_LAB_DIR` overrides it). doc2md refuses to write a snapshot inside any git repository or inside the samples folder. Each snapshot stores the Markdown and reference-free signals: recall, reading order and duplicate-text rate against the document's own text layer, plus structure counts, page statuses, warnings and timing. `score` prints totals and opaque file IDs; add `--show-names` on your own screen only. With `--against`, it lists changed files and exits with 1 when a file regresses (status worse, recall or order down, or duplicate text up by more than 0.5 %). A `<sample>.expect.json` beside a sample, for example `{"pages": ["ok", "blank", "ok"], "never_warnings": ["failed"]}`, adds assertions; a failing one also fails `score`. `doc2md lab fixtures <folder>` writes the synthetic fixtures for a quick try.
+
+### Package layout
+
+The code lives in the `doc2md` package under `src/doc2md/`. `pdf_to_markdown.py`, `rag_module.py` and `batch_convert.py` remain as re-export shims for the web app, the desktop app and existing scripts. They will be removed in 4.0.
 
 ## Usage Examples
 
@@ -41,14 +114,6 @@ python pdf_to_markdown.py
 ```
 
 Drag files into the desktop app or browse to select them. Configure the local endpoint, model and acknowledgement in web Settings before launching the desktop app. Desktop reruns create numbered files such as `report (2).md` unless **Skip Existing** is selected.
-
-### Batch Processing (CLI)
-
-```bash
-python batch_convert.py ./pdfs --recursive --output ./markdown --workers 4
-```
-
-Without `--output`, results go under `<input_dir>/markdown/`. Recursive conversion preserves relative folders and ignores the output tree. Existing destinations are skipped with a message. Conflicting planned names and aliases to input files stop the batch before conversion. Use `--dry-run` to inspect the plan. Safe publication requires a destination filesystem that supports hard links.
 
 ### Supported Input Formats
 
@@ -195,13 +260,16 @@ The served page supplies a per-launch token through a meta element. API clients 
 ### Docker Usage
 
 ```bash
-docker build -t pdf-md-converter .
-docker run --network none -v "$PWD/input:/input:ro" -v "$PWD/output:/output" pdf-md-converter
+docker build -t doc2md .
+docker run --network none -v "$PWD/input:/input:ro" -v "$PWD/output:/output" doc2md
+docker run --network none -v "$PWD/input:/input:ro" doc2md convert /input/record.pdf
 ```
+
+The image runs `doc2md batch /input --output /output --recursive` by default, as a non-root user, with the default install (no Java, chromadb or torch).
 
 ## License
 
-This build is for internal firm use only. PyMuPDF and pymupdf4llm are AGPL-3.0 dependencies. The project source license is in [LICENSE](LICENSE).
+This build is for internal firm use only. PyMuPDF and pymupdf4llm are AGPL-3.0 dependencies; distribution outside the firm needs counsel's review or a commercial licence. The project source license is in [LICENSE](LICENSE).
 
 ## Contributing
 

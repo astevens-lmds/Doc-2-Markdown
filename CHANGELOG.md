@@ -5,6 +5,18 @@ All notable changes to PDF-MD Converter will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0a1] - 2026-12-31 — Phase 1: core package, CLI and golden-gate lab (alpha)
+
+Conversion output is unchanged: every synthetic golden fixture converts byte for byte as in 2.4.3.
+
+- **Package.** The code moved, without rewriting, into the `doc2md` package (`src/doc2md/`) with a `pyproject.toml`. `pdf_to_markdown.py`, `rag_module.py` and `batch_convert.py` are re-export shims; the web app, the desktop app and existing scripts keep working. The shims will be removed in 4.0.
+- **Core API.** `doc2md.convert(path, options)` returns a `ConversionResult` with per-page `ok`/`blank`/`failed` statuses, warnings, extraction method, token usage and a source hash. It never writes output files. It accepts a progress callback and a `CancelToken` for cooperative cancellation. Failures raise typed errors (`EncryptedDocument`, `CorruptDocument`, `UnsupportedFormat`, `MissingDependency`, `Cancelled`, `CloudDisabled`, …) that still subclass the built-in exceptions 2.x raised. `doc2md.inspect(path)` reports page kinds without converting.
+- **CLI.** New `doc2md convert | batch | inspect | lab` command (install with `uv tool install .`). `doc2md batch` replaces `batch_convert.py` and keeps its output-safety rules. With `--output` elsewhere, a previous run's default `<input>/markdown/` tree is no longer treated as input. Docker installs the package and runs the CLI as a non-root user.
+- **Golden-gate lab.** 17 synthetic fixtures with byte-identical golden outputs and an `expect.json` each (page statuses, warnings, structure, recall/order/duplicate-text bounds). `doc2md lab snapshot` and `doc2md lab score --against` check private local samples against a baseline. Snapshots are refused inside any git repository.
+- **Quiet stdout.** Logging replaces `print()` in the core. The pymupdf4llm parser banner and PyMuPDF messages go to the `doc2md.pymupdf` logger, keeping stdout clean for `--json` and the coming MCP stdio server.
+- **Lighter install.** The default install no longer includes chromadb, Tika, Tabula, Flask or tkinterdnd2; they move to the `rag`, `java`, `web` and `gui` extras. `requirements.txt` still installs everything for the web and desktop app. `doc2md.rag` imports chromadb and sentence-transformers on first use, and `import doc2md` loads no PDF engine. Supported Python: 3.11–3.13. On 3.13, the `standard-imghdr` backport keeps MOBI working.
+- **Behaviour notes.** An installed `doc2md` without `DOC2MD_DATA_DIR` keeps settings in the platform data folder; a source checkout still uses the checkout folder. The desktop RAG tab resolves a relative vector-database path against the data folder instead of the code folder, which is read-only in the app bundle. AI checkpoints written by 2.4.3 do not resume, because the version is part of the checkpoint identity.
+
 ## [2.4.3] - 2026-12-31 — Phase 0.1 review fixes
 
 - Batch conversion writes to `<input_dir>/markdown/` by default, skips existing targets and records elapsed time for partial results. Final publication protects files created during conversion. Desktop reruns use numbered names and web uploads have separate job folders.
