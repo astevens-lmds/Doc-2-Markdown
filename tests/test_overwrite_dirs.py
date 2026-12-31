@@ -64,11 +64,11 @@ def test_directory_swapped_in_after_planning_is_kept(tmp_path, monkeypatch):
     expected = export.file_identity(target)
     real = export._replace_verified
 
-    def swap(staged, tgt, exp, stage):
+    def swap(staged, tgt, exp, stage, record):
         Path(tgt).unlink()
         (Path(tgt) / "sub").mkdir(parents=True)
         (Path(tgt) / "sub" / "keep").write_text("k")
-        return real(staged, tgt, exp, stage)
+        return real(staged, tgt, exp, stage, record)
 
     monkeypatch.setattr(export, "_replace_verified", swap)
     with pytest.raises(FileExistsError):

@@ -203,6 +203,8 @@ def _run(store, job_id, policy, egress, owner):
                     store.update(job_id, "running", event.current, event.total)
 
             try:
+                if item.get("error") == "OUTPUT_EXISTS":
+                    raise FileExistsError()
                 if item.get("skip"):
                     result, markdown = {"status": "skipped"}, None
                 else:

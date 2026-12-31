@@ -1,10 +1,12 @@
 """No-clobber atomic publishing and Markdown export (moved from pdf_to_markdown.py)."""
 import errno
+import hashlib
 import os
 import re
 import shutil
 import stat
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from ._deps import get_docx
@@ -60,15 +62,35 @@ def _is_regular(path):
         return False
 
 
+@dataclass
+class ExportRecord:
+    """Manifest proof for the prior file and hash of the bytes we actually staged."""
+    prior: str | None = None
+    digest: str | None = None
+
+    def matches(self, path):
+        if not self.prior:
+            return False
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(fd)
+                return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                        and hashlib.file_digest(stream, "sha256").hexdigest() == self.prior)
+        except OSError:
+            return False
+
+
 def publish_output(source, target, content, output_format="markdown", *, overwrite=False, unique=False,
-                   expected=_CURRENT):
+                   expected=_CURRENT, record=None):
     """Publish a complete file atomically, refusing collisions by default.
 
     With ``overwrite``, only the file the caller checked is replaced:
     ``expected`` is its :func:`file_identity` from before the conversion
     (None: nothing was there, so the file is created exclusively). A file
     created or swapped in meanwhile is kept and ``FileExistsError`` is raised.
-    Without ``expected`` the identity is taken now.
+    Without ``expected`` the identity is taken now. CLI and MCP supply an
+    ExportRecord to require a matching digest as well as filesystem identity.
     """
     source, target = Path(source), Path(target)
     if source.resolve() == target.resolve() or (target.exists() and source.samefile(target)):
@@ -78,9 +100,11 @@ def publish_output(source, target, content, output_format="markdown", *, overwri
     target.parent.mkdir(parents=True, exist_ok=True)
     if overwrite:
         require_replaceable(target)
+        if expected is not None and record is not None and not record.matches(target):
+            raise FileExistsError(errno.EEXIST, "Not an unmodified doc2md export", str(target))
     stage = tempfile.mkdtemp(dir=target.parent)
     try:
-        return _publish_staged(source, target, content, output_format, overwrite, unique, expected, stage)
+        return _publish_staged(source, target, content, output_format, overwrite, unique, expected, stage, record)
     finally:
         _cleanup_stage(Path(stage))
 
@@ -101,7 +125,7 @@ def _cleanup_stage(stage):
         pass
 
 
-def _publish_staged(source, target, content, output_format, overwrite, unique, expected, stage):
+def _publish_staged(source, target, content, output_format, overwrite, unique, expected, stage, record):
     staged = Path(stage) / target.name
     if output_format == "markdown":
         staged.write_text(content, encoding="utf-8")
@@ -113,10 +137,13 @@ def _publish_staged(source, target, content, output_format, overwrite, unique, e
     if not staged.stat().st_size or (output_format != "docx" and
                                    not staged.read_text(encoding="utf-8").strip()):
         raise ValueError("Export produced an empty file")
+    if record is not None:
+        with staged.open("rb") as stream:
+            record.digest = hashlib.file_digest(stream, "sha256").hexdigest()
     if overwrite:
         if expected is _CURRENT:
             expected = file_identity(target)
-        _replace_verified(staged, target, expected, Path(stage))
+        _replace_verified(staged, target, expected, Path(stage), record)
         return target
     # A preflight existence check alone races concurrent writers.
     for candidate in numbered_paths(target):
@@ -128,7 +155,7 @@ def _publish_staged(source, target, content, output_format, overwrite, unique, e
                 raise
 
 
-def _replace_verified(staged, target, expected, stage):
+def _replace_verified(staged, target, expected, stage, record=None):
     """Replace ``target`` with ``staged`` only if it is still ``expected``.
 
     The current file is first renamed into the private stage folder (atomic),
@@ -147,7 +174,8 @@ def _replace_verified(staged, target, expected, stage):
         os.rename(target, aside)
     except FileNotFoundError:
         raise FileExistsError(errno.EEXIST, "Output changed during conversion", str(target)) from None
-    if not _is_regular(aside) or file_identity(aside) != tuple(expected):
+    if (not _is_regular(aside) or file_identity(aside) != tuple(expected)
+            or (record is not None and not record.matches(aside))):
         _put_back(aside, target)
         raise FileExistsError(errno.EEXIST, "Output changed during conversion", str(target))
     try:

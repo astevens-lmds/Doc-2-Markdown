@@ -1,8 +1,8 @@
 """MCP document operations. Only spawned workers open documents or publish files."""
 import base64
-import hashlib
 import os
 import re
+import stat
 import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
@@ -10,7 +10,7 @@ from pathlib import Path
 from . import AiOptions, ConvertOptions, SUPPORTED_EXTENSIONS, batch, convert, inspect
 from ._paths import is_within, same_folder
 from .errors import CloudDisabled, CorruptDocument, EncryptedDocument, InvalidOptions, UnsupportedFormat
-from .export import file_identity, publish_output
+from .export import ExportRecord, file_identity, publish_output
 from .screen import screen
 from .security import LimitExceeded, PathDenied, opaque, untrusted
 
@@ -95,13 +95,28 @@ def examine(policy, egress, tool, args):
                         trust="untrusted", png=base64.b64encode(data).decode("ascii"))
 
 
+def _target(policy, value, overwrite):
+    # Authorize the parent before classifying a leaf, without resolving a link.
+    if overwrite:
+        path = Path(value)
+        parent = policy.check(path.parent, directory=True, write=True)
+        try:
+            info = (parent / path.name).lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise FileExistsError()
+    return policy.check(value, write=True)
+
+
 def _item(policy, source, target, overwrite, skip_existing=False):
     source = policy.check(source)
     if source.suffix.lower() not in SUPPORTED_EXTENSIONS:
         raise UnsupportedFormat()
     item = dict(source=str(source))
     if target:
-        target = policy.check(target, write=True)
+        target = _target(policy, target, overwrite)
         expected = file_identity(target)
         if expected and source.samefile(target):
             raise PathDenied()
@@ -175,44 +190,50 @@ def plan(policy, args):
                 if batch._verified_export(source, root, manifests, dir_fd=fd):
                     continue
                 target = dest / source.relative_to(root).with_suffix(".md")
-                key = unicodedata.normalize("NFD", str(target.resolve())).casefold()
-                if (key in targets or not is_within(target, dest)
-                        or (not child and is_within(target, root))):
+                try:
+                    item = _item(policy, source, target, args["overwrite"],
+                                 args["skip_existing"] and not args["overwrite"])
+                except FileExistsError:
+                    item = dict(source=str(source), error="OUTPUT_EXISTS")
+                key = unicodedata.normalize("NFD", str(target.parent.resolve() / target.name)).casefold()
+                if (key in targets or not is_within(target.parent, dest)
+                        or (not child and is_within(target.parent, root))):
                     raise PathDenied()
                 targets.add(key)
                 if len(targets) > args["max_files"]:
                     raise LimitExceeded()
-                spec["items"].append(_item(policy, source, target, args["overwrite"],
-                                           args["skip_existing"] and not args["overwrite"]))
+                spec["items"].append(item)
     return spec
 
 
 def _publish(policy, spec, item, result):
     target = Path(item["target"])
-    if policy.check(target, write=True) != target:
+    if _target(policy, target, item["overwrite"]) != target:
         raise PathDenied()
     source = Path(item["source"])
+    dest = Path(spec.get("output_dir", target.parent))
+    with policy.directory(dest, write=True) as fd:
+        manifest = batch.read_manifest(".", dir_fd=fd)
+        if not manifest and batch.MANIFEST in os.listdir(fd):
+            raise PathDenied()
+        record = ExportRecord(manifest.get(target.relative_to(dest).as_posix()))
     with policy.output_directory(target.parent):
         name = Path(target.name)
         if result.failed_pages:
-            actual = publish_output(source, batch.partial_path(name), result.markdown, spec["format"], unique=True)
+            actual = publish_output(source, batch.partial_path(name), result.markdown, spec["format"],
+                                    unique=True, record=record)
         else:
             actual = publish_output(source, name, result.markdown, spec["format"],
-                                    overwrite=item["overwrite"], expected=item["expected"])
+                                    overwrite=item["overwrite"], expected=item["expected"], record=record)
     actual = target.parent / actual.name
-    if spec.get("folder"):
-        dest = Path(spec["output_dir"])
-        digest = hashlib.sha256(result.markdown.encode()).hexdigest()
-        with policy.output_directory(dest):
-            import fcntl
-            fd = os.open(".", os.O_RDONLY)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                if os.path.lexists(batch.MANIFEST) and not batch.read_manifest("."):
-                    raise PathDenied()
-                batch.record_exports(".", {actual.relative_to(dest).as_posix(): digest})
-            finally:
-                os.close(fd)
+    with policy.output_directory(dest):
+        import fcntl
+        fd = os.open(".", os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            batch.record_exports(".", {actual.relative_to(dest).as_posix(): record.digest})
+        finally:
+            os.close(fd)
     return str(actual)
 
 

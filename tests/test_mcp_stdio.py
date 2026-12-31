@@ -255,3 +255,63 @@ def test_partial_and_screen_warnings(tmp_path):
         assert "markdown" not in result
         warning = client.wait(result["job_id"])["files"][0]["warnings"][0]
         assert warning["code"] == "POSSIBLE_FAILED_REDACTION" and "text" not in warning
+
+
+@pytest.mark.parametrize("name,fmt", [("Original Pleading.docx", "docx"), ("client-notes.txt", "txt"),
+                                      ("notes.md", "markdown"), ("notes.html", "html")])
+def test_document_overwrite_requires_export_digest(tmp_path, name, fmt):
+    root = tmp_path / "cases"
+    root.mkdir()
+    source, target = root / "source.txt", root / name
+    source.write_text("synthetic original")
+    output = dict(path=name, format=fmt, overwrite=True)
+    with session(tmp_path) as client:
+        target.write_bytes(b"unrelated original")
+        client.call("convert_document", path=source.name, output=output, error="OUTPUT_EXISTS")
+        assert target.read_bytes() == b"unrelated original"
+        target.unlink()
+        client.call("convert_document", path=source.name, output=output)
+        before = target.read_bytes()
+        source.write_text("synthetic replacement")
+        client.call("convert_document", path=source.name, output=output)
+        assert target.read_bytes() != before
+        target.write_bytes(b"edited by hand")
+        client.call("convert_document", path=source.name, output=output, error="OUTPUT_EXISTS")
+        assert target.read_bytes() == b"edited by hand"
+
+
+def test_folder_overwrite_checks_each_export(tmp_path):
+    root = tmp_path / "cases"
+    dest = root / "markdown"
+    dest.mkdir(parents=True)
+    for name in ("unrelated", "edited", "verified"):
+        (root / f"{name}.txt").write_text("synthetic")
+    with session(tmp_path) as client:
+        args = dict(folder=".", overwrite=True)
+        (dest / "unrelated.md").write_text("original")
+        first = client.wait(client.call("convert_folder", **args)["job_id"])
+        assert first["error_code"] == "OUTPUT_EXISTS"
+        (dest / "edited.md").write_text("edited")
+        (root / "verified.txt").write_text("next version")
+        second = client.wait(client.call("convert_folder", **args)["job_id"])
+        assert [item.get("error_code") for item in second["files"]] == ["OUTPUT_EXISTS"] * 2 + [None]
+        assert (dest / "edited.md").read_text() == "edited"
+        assert (dest / "unrelated.md").read_text() == "original"
+        assert "next version" in (dest / "verified.md").read_text()
+
+
+def test_nonregular_overwrite_returns_output_exists(tmp_path):
+    root = tmp_path / "cases"
+    root.mkdir()
+    (root / "note.txt").write_text("synthetic")
+    (root / "folder.md").mkdir()
+    os.mkfifo(root / "pipe.md")
+    (root / "link.md").symlink_to(root / "note.txt")
+    (root / "folder.md" / "keep").write_text("keep")
+    (root / "hard.md").hardlink_to(root / "folder.md" / "keep")
+    with session(tmp_path) as client:
+        for name in ("folder.md", "pipe.md", "link.md", "hard.md"):
+            client.call("convert_document", path="note.txt", output=dict(path=name, overwrite=True),
+                        error="OUTPUT_EXISTS")
+        assert (root / "folder.md" / "keep").read_text() == "keep"
+        assert (root / "link.md").is_symlink() and (root / "pipe.md").is_fifo()
