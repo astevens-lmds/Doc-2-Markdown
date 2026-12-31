@@ -33,8 +33,11 @@ if platform.system() == "Windows":
             super().__init__(args, **kwargs)
     
     subprocess.Popen = NoConsolePopen
-import urllib.request
-import urllib.error
+import ipaddress
+import socket
+import time
+from urllib.parse import urlsplit, urlunsplit, quote
+import requests
 import base64
 import re
 import tempfile
@@ -240,11 +243,45 @@ def setup_java_environment(config):
         os.environ["PATH"] = str(Path(java_path).parent) + os.pathsep + os.environ["PATH"]
 
 
+LOCAL_URL = "http://127.0.0.1:11434/v1"
+
+
+def cloud_allowed():
+    return os.environ.get("DOC2MD_ALLOW_CLOUD") == "1"
+
+
+def require_cloud():
+    if not cloud_allowed():
+        raise PermissionError("Cloud providers are disabled")
+
+
+def local_url(value):
+    """Pin localhost to a verified numeric address before giving it to HTTP."""
+    if not isinstance(value, str) or re.search(r"[\s\\%?#@]", value):
+        raise ValueError("Invalid local endpoint")
+    parts = urlsplit(value)
+    host = parts.hostname
+    if parts.scheme not in ("http", "https") or not host or parts.port == 0:
+        raise ValueError("Invalid local endpoint")
+    if host == "localhost":
+        addresses = [item[4][0] for item in socket.getaddrinfo(host, parts.port,
+                                                              type=socket.SOCK_STREAM)]
+    else:
+        addresses = [host]
+    if not addresses or not all(ipaddress.ip_address(a).is_loopback for a in addresses):
+        raise ValueError("Local endpoint must use loopback")
+    address = "127.0.0.1" if "127.0.0.1" in addresses else addresses[0]
+    authority = f"[{address}]" if ":" in address else address
+    if parts.port:
+        authority += f":{parts.port}"
+    return urlunsplit((parts.scheme, authority, parts.path.rstrip("/"), "", ""))
+
+
 def load_config():
     """Load configuration from file."""
     default_config = {
         "monthly_budget": 30.00,
-        "use_ai_enhancement": True,
+        "use_ai_enhancement": False,
         "use_ocr": False,
         "use_table_detection": True,
         "parallel_workers": 2,
@@ -253,11 +290,14 @@ def load_config():
         "output_template": "{name}",
         "include_metadata": True,
         "custom_prompt": "",
-        "vision_model": "openai/gpt-4o-mini",  # Default vision model
+        "vision_model": "",
+        "local_base_url": LOCAL_URL,
+        "local_model": "",
+        "local_vision": False,
         
         # New provider structure
-        "active_provider": "datalab",
-        "default_model": "datalab/marker-ocr",
+        "active_provider": "local",
+        "default_model": "",
         "api_keys": {
             "openrouter": "",
             "openai": "",
@@ -271,8 +311,8 @@ def load_config():
 
         # RAG Settings
         "rag_settings": {
-            "enabled": True,
-            "auto_vectorize": True,
+            "enabled": False,
+            "auto_vectorize": False,
             "embedding_provider": "openai",
             "embedding_model": "text-embedding-3-large",
             "vector_db_path": "./vector_db",
@@ -302,16 +342,22 @@ def load_config():
                             if k not in config[key]:
                                 config[key][k] = v
                                 
+                if not cloud_allowed() and config.get("active_provider") != "local":
+                    config.update(active_provider="local", default_model=config["local_model"],
+                                  use_ai_enhancement=False, vision_model="")
                 return config
-        except Exception:
-            pass
+        except (OSError, ValueError) as exc:
+            raise ValueError("Cannot load settings. Check config.json.") from exc
     return default_config
 
 
 def save_config(config):
     """Save configuration to file."""
-    with open(CONFIG_FILE, 'w') as f:
-        json.dump(config, f, indent=4)
+    with tempfile.TemporaryDirectory(dir=CONFIG_FILE.parent) as stage:
+        staged = Path(stage) / CONFIG_FILE.name
+        staged.write_text(json.dumps(config, indent=4), encoding="utf-8")
+        staged.chmod(0o600)
+        os.replace(staged, CONFIG_FILE)
 
 
 def load_usage():
@@ -344,6 +390,7 @@ def save_usage(usage):
 # Available models with pricing (per 1M tokens)
 # Provider Settings
 PROVIDERS = {
+    "local": {"name": "Local", "base_url": LOCAL_URL},
     "openrouter": {
         "name": "OpenRouter (Aggregator)",
         "url": "https://openrouter.ai/keys",
@@ -371,51 +418,36 @@ PROVIDERS = {
     }
 }
 
-# Models by Provider (Updated April 2026 - Verified Available)
+# Static choices are deliberately conservative. Never swap an unrecognized ID.
 PROVIDER_MODELS = {
     "openrouter": {
-        # === GOOGLE GEMINI (Most Reliable) ===
-        "google/gemini-3.1-pro": {"name": "Gemini 3.1 Pro (Recommended)", "input": 0.50, "output": 1.50, "vision": True},
-        "google/gemini-3.0-flash": {"name": "Gemini 3.0 Flash (Fast)", "input": 0.05, "output": 0.20, "vision": True},
-        "google/gemini-3.0-flash-lite": {"name": "Gemini 3.0 Flash Lite", "input": 0.02, "output": 0.08, "vision": True},
-        # === ANTHROPIC CLAUDE ===
-        "anthropic/claude-opus-4-7": {"name": "Claude Opus 4.7 (Most Capable)", "input": 15.00, "output": 45.00, "vision": True},
-        "anthropic/claude-sonnet-4-6": {"name": "Claude Sonnet 4.6", "input": 3.00, "output": 15.00, "vision": True},
-        "anthropic/claude-haiku-4-5": {"name": "Claude Haiku 4.5", "input": 0.25, "output": 1.25, "vision": True},
-        # === OPENAI GPT ===
-        "openai/gpt-6-omni": {"name": "GPT-6 Omni", "input": 1.50, "output": 5.00, "vision": True},
-        "openai/gpt-5.5-mini": {"name": "GPT-5.5 Mini", "input": 0.10, "output": 0.30, "vision": True},
-        # === META LLAMA ===
-        "meta-llama/llama-4-100b-instruct": {"name": "Llama 4 100B", "input": 0.10, "output": 0.25, "vision": True},
-        # === DEEPSEEK ===
-        "deepseek/deepseek-v4-chat": {"name": "DeepSeek V4 Chat", "input": 0.10, "output": 0.20, "vision": True},
-        "deepseek/deepseek-r2:free": {"name": "DeepSeek R2 (FREE)", "input": 0.00, "output": 0.00, "vision": False},
+        "openai/gpt-4o-mini": {"name": "GPT-4o mini", "input": .15, "output": .60, "vision": True},
+        "google/gemini-2.5-flash": {"name": "Gemini 2.5 Flash", "input": .30, "output": 2.50, "vision": True},
     },
     "openai": {
-        "gpt-6-omni": {"name": "GPT-6 Omni", "input": 1.50, "output": 5.00, "vision": True},
-        "gpt-6-omni-mini": {"name": "GPT-6 Omni Mini", "input": 0.10, "output": 0.30, "vision": True},
-        "gpt-5.5-mini": {"name": "GPT-5.5 Mini", "input": 0.10, "output": 0.30, "vision": True},
+        "gpt-4o-mini": {"name": "GPT-4o mini", "input": .15, "output": .60, "vision": True},
+        "gpt-5-mini": {"name": "GPT-5 mini", "input": .25, "output": 2, "vision": True},
     },
     "anthropic": {
-        "claude-opus-4-7": {"name": "Claude Opus 4.7", "input": 15.00, "output": 45.00, "vision": True},
-        "claude-sonnet-4-6": {"name": "Claude Sonnet 4.6 (Recommended)", "input": 3.00, "output": 15.00, "vision": True},
-        "claude-haiku-4-5": {"name": "Claude Haiku 4.5", "input": 0.25, "output": 1.25, "vision": True},
+        "claude-sonnet-4-5": {"name": "Claude Sonnet 4.5", "input": 3, "output": 15, "vision": True},
+        "claude-sonnet-4-6": {"name": "Claude Sonnet 4.6", "input": 3, "output": 15, "vision": True},
     },
     "google": {
-        "gemini-3.1-pro": {"name": "Gemini 3.1 Pro", "input": 0.50, "output": 1.50, "vision": True},
-        "gemini-3.0-flash": {"name": "Gemini 3.0 Flash", "input": 0.05, "output": 0.20, "vision": True},
-        "gemini-3.0-flash-lite": {"name": "Gemini 3.0 Flash Lite", "input": 0.02, "output": 0.08, "vision": True},
+        "gemini-2.5-flash": {"name": "Gemini 2.5 Flash", "input": .30, "output": 2.50, "vision": True},
     },
     "datalab": {
-        "datalab/marker-ocr": {"name": "DataLabs Marker OCR (High-End)", "input": 0.0, "output": 0.0, "vision": True}
-    }
+        "datalab/marker-ocr": {"name": "DataLabs Marker OCR (whole PDF)", "vision": True},
+    },
 }
 
-# Flatten for easy lookup
-MODELS = {k: v for p in PROVIDER_MODELS.values() for k, v in p.items()}
 
-# Flatten for easy lookup
-MODELS = {k: v for p in PROVIDER_MODELS.values() for k, v in p.items()}
+def provider_models(provider, config):
+    if provider == "local":
+        model = config["local_model"]
+        return {model: {"name": model, "input": 0, "output": 0,
+                        "vision": config["local_vision"]}} if model else {}
+    return PROVIDER_MODELS.get(provider, {}) if cloud_allowed() else {}
+
 
 DEFAULT_PROMPT = """You are a PDF text formatter. Your ONLY job is to clean up and format the extracted text below into Markdown.
 
@@ -444,387 +476,220 @@ Text to convert:
 Output the formatted document content (or [NO READABLE TEXT EXTRACTED] if empty/unreadable):"""
 
 
+class ProviderError(RuntimeError):
+    """Safe for display. Never include request URLs, bodies, or credentials."""
+
+
+def provider_json(provider, url, *, method="POST", attempts=3, deadline=None, **kwargs):
+    """One transport policy for chat, vision, catalog and OCR operations."""
+    deadline = deadline or time.monotonic() + 150
+    with requests.Session() as session:
+        session.trust_env = False  # no environment proxies, netrc or redirects
+        for attempt in range(attempts):
+            if provider == "local":
+                url = local_url(url)
+            else:
+                require_cloud()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            delay = 2 ** attempt
+            try:
+                with session.request(method, url, timeout=(min(5, remaining), min(60, remaining)),
+                                     allow_redirects=False, **kwargs) as response:
+                    status = response.status_code
+                    if 200 <= status < 300:
+                        payload = response.json()
+                        if not isinstance(payload, dict) or payload.get("error"):
+                            raise ProviderError(f"{provider} returned an error response")
+                        return payload
+                    reason = f"HTTP {status}"
+                    if status not in (408, 429, 500, 502, 503, 504):
+                        raise ProviderError(f"{provider} rejected the request ({reason})")
+                    retry = response.headers.get("Retry-After", "")
+                    if retry.isdigit():
+                        delay = max(delay, int(retry))
+            except (requests.RequestException, ValueError):
+                reason = "connection failure, timeout or invalid JSON"
+            if attempt + 1 == attempts or delay > 30 or time.monotonic() + delay >= deadline:
+                raise ProviderError(f"{provider}: {reason}. Check the endpoint and retry.")
+            time.sleep(delay)
+    raise ProviderError(f"{provider} request timed out")
+
+
+def validated_text(value):
+    if not isinstance(value, str) or not value.strip() or "[NO READABLE TEXT EXTRACTED]" in value:
+        raise ProviderError("No usable text returned")
+    return value
+
+
+def split_text(text, limit=12000):
+    """Prefer paragraph boundaries, but always advance and preserve every character."""
+    if limit < 1:
+        raise ValueError("Chunk size must be positive")
+    start = 0
+    while start < len(text):
+        end = start + limit
+        if end < len(text):
+            boundary = text.rfind("\n", start + limit // 2, end)
+            if boundary >= start:
+                end = boundary + 1
+        yield text[start:end]
+        start = end
+
+
 class OpenRouterClient:
-    """Client for OpenRouter API with vision support."""
+    provider = "openrouter"
 
     def __init__(self, api_key):
-        self.api_key = api_key
-        self.base_url = "https://openrouter.ai/api/v1/chat/completions"
+        require_cloud()
+        if not api_key.strip():
+            raise ValueError("Missing provider key")
+        self.api_key = api_key.strip()
+        self.base_url = PROVIDERS[self.provider]["base_url"]
+        self.models = PROVIDER_MODELS[self.provider]
 
-    def enhance_markdown(self, raw_text, model="anthropic/claude-sonnet-4", custom_prompt=None):
-        """Send text to AI for markdown enhancement."""
-        prompt_template = custom_prompt if custom_prompt else DEFAULT_PROMPT
+    def enhance_markdown(self, raw_text, model, custom_prompt=None):
+        prompt = custom_prompt or DEFAULT_PROMPT
+        if "{text}" not in prompt:
+            raise ValueError("Custom prompt must include {text}")
+        parts = [self._complete(prompt.format(text=chunk), model) for chunk in split_text(raw_text)]
+        return {"content": validated_text("\n\n".join(p["content"] for p in parts)),
+                "input_tokens": sum(p["input_tokens"] for p in parts),
+                "output_tokens": sum(p["output_tokens"] for p in parts)}
 
-        data = {
-            "model": model,
-            "messages": [{"role": "user", "content": prompt_template.format(text=raw_text[:15000])}],
-            "max_tokens": 8000,
-            "temperature": 0.1
-        }
+    def process_with_vision(self, image_base64, model, prompt=None):
+        return self._complete(prompt or "Transcribe this page in Markdown. Preserve all text and tables.",
+                              model, image_base64)
 
-        return self._make_request(data)
-
-    def process_with_vision(self, image_base64, model="openai/gpt-4o-mini", prompt=None):
-        """Process image with vision model for better extraction."""
-        if prompt is None:
-            prompt = "Extract all text from this image and format it as clean Markdown. Preserve tables, lists, and formatting."
-
-        data = {
-            "model": model,
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_base64}"}}
-                ]
-            }],
-            "max_tokens": 4000,
-            "temperature": 0.1
-        }
-
-        return self._make_request(data)
-
-    # Max time we're willing to sit and wait on a single 429 backoff.
-    # Free-tier OpenRouter resets can be hours away; past this we bail with
-    # a clear error so the user can switch models instead of hanging.
-    _RATE_LIMIT_MAX_WAIT = 90
-
-    @staticmethod
-    def _parse_retry_after(headers, body):
-        """Return seconds to wait for a 429, or None if no signal."""
-        import time
-        # Standard HTTP header
-        retry_after = headers.get('Retry-After')
-        if retry_after:
-            try:
-                return max(0, int(float(retry_after)))
-            except (TypeError, ValueError):
-                pass
-        # OpenRouter: X-RateLimit-Reset is ms-epoch
-        reset = headers.get('X-RateLimit-Reset')
-        if reset:
-            try:
-                reset_ms = int(reset)
-                wait = (reset_ms / 1000.0) - time.time()
-                return max(0, int(wait))
-            except (TypeError, ValueError):
-                pass
-        # Sometimes the body carries the reset too
-        try:
-            parsed = json.loads(body) if body else {}
-            meta = parsed.get('error', {}).get('metadata', {})
-            inner = meta.get('headers', {})
-            reset_ms = inner.get('X-RateLimit-Reset')
-            if reset_ms:
-                wait = (int(reset_ms) / 1000.0) - time.time()
-                return max(0, int(wait))
-        except (ValueError, TypeError, AttributeError):
-            pass
-        return None
-
-    def _make_request(self, data, max_retries=3):
-        """Make API request to OpenRouter with retry logic."""
-        import time
-        from http.client import IncompleteRead
-
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://github.com/pdf-to-markdown",
-            "X-Title": "PDF to Markdown Converter"
-        }
-
-        last_error = None
-        for attempt in range(max_retries):
-            req = urllib.request.Request(
-                self.base_url,
-                data=json.dumps(data).encode('utf-8'),
-                headers=headers,
-                method='POST'
-            )
-
-            try:
-                with urllib.request.urlopen(req, timeout=300) as response:
-                    result = json.loads(response.read().decode('utf-8'))
-                    msg = result['choices'][0].get('message', {}) or {}
-                    # Reasoning models can put their answer in
-                    # reasoning_content while leaving content=null. Take
-                    # the first non-null source so the caller doesn't have
-                    # to know which kind of model it picked.
-                    content = msg.get('content')
-                    if content is None:
-                        content = (msg.get('reasoning_content')
-                                   or msg.get('reasoning')
-                                   or '')
-                    usage = result.get('usage', {})
-                    return {
-                        'content': content,
-                        'reasoning_content': msg.get('reasoning_content'),
-                        'input_tokens': usage.get('prompt_tokens', 0),
-                        'output_tokens': usage.get('completion_tokens', 0),
-                        'model': data['model']
-                    }
-            except IncompleteRead as e:
-                last_error = f"Incomplete response (attempt {attempt+1}/{max_retries}): {e}"
-                if attempt < max_retries - 1:
-                    time.sleep(2 ** attempt)  # Exponential backoff
-                    continue
-            except urllib.error.HTTPError as e:
-                error_body = e.read().decode('utf-8') if e.fp else str(e)
-                # Honor 429 with header-aware backoff. If the reset window is
-                # further out than _RATE_LIMIT_MAX_WAIT, bail immediately with
-                # a clear message — the caller should pick a different model.
-                if e.code == 429:
-                    wait = self._parse_retry_after(e.headers, error_body)
-                    if wait is not None and wait <= self._RATE_LIMIT_MAX_WAIT and attempt < max_retries - 1:
-                        # Add a small jitter floor so we don't hammer the moment it opens
-                        time.sleep(max(2, wait) + 1)
-                        last_error = f"Rate limited (429), waited {wait}s and retrying"
-                        continue
-                    model = data.get('model', '<unknown>')
-                    hint = (
-                        f"Daily/minute quota exhausted for model '{model}' on OpenRouter."
-                        " Switch to a different model in Settings (e.g. anthropic/claude-haiku-4-5"
-                        " or google/gemini-2.5-flash) or wait for the reset window."
-                    )
-                    if wait is not None:
-                        hint += f" Reset in ~{wait}s."
-                    raise Exception(f"API Error (429): {hint} Raw: {error_body}")
-                # Retry on 5xx errors
-                if e.code >= 500 and attempt < max_retries - 1:
-                    last_error = f"Server error ({e.code}), retrying..."
-                    time.sleep(2 ** attempt)
-                    continue
-                raise Exception(f"API Error ({e.code}): {error_body}")
-            except urllib.error.URLError as e:
-                last_error = f"Connection error (attempt {attempt+1}/{max_retries}): {e.reason}"
-                if attempt < max_retries - 1:
-                    time.sleep(2 ** attempt)
-                    continue
-            except TimeoutError:
-                last_error = f"Request timeout (attempt {attempt+1}/{max_retries})"
-                if attempt < max_retries - 1:
-                    time.sleep(2 ** attempt)
-                    continue
-
-        raise Exception(f"Request failed after {max_retries} attempts: {last_error}")
+    def _complete(self, prompt, model, image=None):
+        content = prompt
+        if image:
+            content = [{"type": "text", "text": prompt},
+                       {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image}"}}]
+        data = {"model": model, "messages": [{"role": "user", "content": content}]}
+        data["max_completion_tokens" if self.provider == "openai" else "max_tokens"] = 8000
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        payload = provider_json(self.provider, self.base_url, json=data, headers=headers)
+        choice = (payload.get("choices") or [{}])[0]
+        message = choice.get("message") or {}
+        if choice.get("finish_reason") != "stop" or message.get("refusal"):
+            raise ProviderError(f"{self.provider} returned a refused or incomplete completion")
+        text = message.get("content")
+        if isinstance(text, list):
+            if any(b.get("type") == "refusal" for b in text):
+                raise ProviderError(f"{self.provider} refused the request")
+            text = "".join(b["text"] for b in text if b.get("type") in ("text", "output_text"))
+        usage = payload.get("usage") or {}
+        return {"content": validated_text(text), "input_tokens": usage.get("prompt_tokens", 0),
+                "output_tokens": usage.get("completion_tokens", 0)}
 
     def estimate_cost(self, text_length, model):
-        """Estimate cost for processing text."""
-        # Rough estimate: 4 chars per token
-        est_input_tokens = text_length / 4
-        est_output_tokens = est_input_tokens * 0.8
-        return self.calculate_cost(int(est_input_tokens), int(est_output_tokens), model)
+        return self.calculate_cost(text_length / 4, text_length / 5, model)
 
     def calculate_cost(self, input_tokens, output_tokens, model):
-        """Calculate cost based on token usage."""
-        if model not in MODELS:
-            return 0.0
-        pricing = MODELS[model]
-        # Support both 'input'/'output' and 'input_cost'/'output_cost' for legacy
-        i_cost = pricing.get('input', pricing.get('input_cost', 0))
-        o_cost = pricing.get('output', pricing.get('output_cost', 0))
-        return (input_tokens / 1_000_000) * i_cost + (output_tokens / 1_000_000) * o_cost
+        rates = self.models.get(model, {})
+        return (input_tokens * rates.get("input", 0) + output_tokens * rates.get("output", 0)) / 1e6
 
 
 class OpenAIClient(OpenRouterClient):
-    """Client for OpenAI API."""
-    def __init__(self, api_key):
-        super().__init__(api_key)
-        self.base_url = "https://api.openai.com/v1/chat/completions"
-        
-    def _make_request(self, data):
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json"
-        }
-        req = urllib.request.Request(
-            self.base_url,
-            data=json.dumps(data).encode('utf-8'),
-            headers=headers,
-            method='POST'
-        )
-        try:
-            with urllib.request.urlopen(req) as response:
-                result = json.loads(response.read().decode('utf-8'))
-                return {
-                    'content': result['choices'][0]['message']['content'],
-                    'input_tokens': result.get('usage', {}).get('prompt_tokens', 0),
-                    'output_tokens': result.get('usage', {}).get('completion_tokens', 0),
-                    'model': data['model']
-                }
-        except Exception as e:
-            raise Exception(f"OpenAI Error: {e}")
+    provider = "openai"
+
+
+class LocalClient(OpenAIClient):
+    provider = "local"
+
+    def __init__(self, base_url=LOCAL_URL):
+        self.base_url = local_url(base_url) + "/chat/completions"
+        self.api_key = None
+        self.models = {}
 
 
 class AnthropicClient(OpenRouterClient):
-    """Client for Anthropic API."""
-    def __init__(self, api_key):
-        super().__init__(api_key)
-        self.base_url = "https://api.anthropic.com/v1/messages"
-        
-    def enhance_markdown(self, raw_text, model="claude-3-5-sonnet-20241022", custom_prompt=None):
-        prompt_template = custom_prompt if custom_prompt else DEFAULT_PROMPT
-        data = {
-            "model": model,
-            "messages": [{"role": "user", "content": prompt_template.format(text=raw_text[:15000])}],
-            "max_tokens": 4096,
-            "temperature": 0.1
-        }
-        return self._make_request(data)
+    provider = "anthropic"
 
-    def process_with_vision(self, image_base64, model="claude-3-5-sonnet-20241022", prompt=None):
-        if prompt is None:
-            prompt = "Extract all text from this image and format it as clean Markdown."
-            
-        data = {
-            "model": model,
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": image_base64}},
-                    {"type": "text", "text": prompt}
-                ]
-            }],
-            "max_tokens": 4096,
-            "temperature": 0.1
-        }
-        return self._make_request(data)
-
-    def _make_request(self, data):
-        headers = {
-            "x-api-key": self.api_key,
-            "anthropic-version": "2023-06-01",
-            "content-type": "application/json"
-        }
-        req = urllib.request.Request(
-            self.base_url,
-            data=json.dumps(data).encode('utf-8'),
-            headers=headers,
-            method='POST'
-        )
-        with urllib.request.urlopen(req) as response:
-            resp_json = json.loads(response.read().decode('utf-8'))
-            usage = resp_json.get('usage', {})
-            return {
-                'content': resp_json['content'][0]['text'],
-                'input_tokens': usage.get('input_tokens', 0),
-                'output_tokens': usage.get('output_tokens', 0),
-                'model': data['model']
-            }
+    def _complete(self, prompt, model, image=None):
+        content = [{"type": "text", "text": prompt}]
+        if image:
+            content.append({"type": "image", "source": {"type": "base64",
+                            "media_type": "image/png", "data": image}})
+        payload = provider_json(self.provider, self.base_url,
+            headers={"x-api-key": self.api_key, "anthropic-version": "2023-06-01"},
+            json={"model": model, "max_tokens": 8000, "messages": [{"role": "user", "content": content}]})
+        if payload.get("stop_reason") != "end_turn":
+            raise ProviderError("Anthropic returned an incomplete completion")
+        text = "".join(b["text"] for b in payload.get("content", []) if b.get("type") == "text")
+        usage = payload.get("usage") or {}
+        return {"content": validated_text(text), "input_tokens": usage.get("input_tokens", 0),
+                "output_tokens": usage.get("output_tokens", 0)}
 
 
 class GoogleClient(OpenRouterClient):
-    """Client for Google Gemini API."""
-    def __init__(self, api_key):
-        super().__init__(api_key)
-        self.base_url_template = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+    provider = "google"
 
-    def enhance_markdown(self, raw_text, model="gemini-1.5-flash", custom_prompt=None):
-        prompt_template = custom_prompt if custom_prompt else DEFAULT_PROMPT
-        url = self.base_url_template.format(model=model, key=self.api_key)
-        
-        data = {
-            "contents": [{
-                "parts": [{"text": prompt_template.format(text=raw_text[:15000])}]
-            }],
-            "generationConfig": {
-                "temperature": 0.1,
-                "maxOutputTokens": 8000
-            }
-        }
-        return self._make_request(url, data, model)
+    def _complete(self, prompt, model, image=None):
+        parts = [{"text": prompt}]
+        if image:
+            parts.append({"inline_data": {"mime_type": "image/png", "data": image}})
+        payload = provider_json(self.provider, self.base_url.format(model=quote(model, safe="")),
+            headers={"x-goog-api-key": self.api_key}, json={"contents": [{"parts": parts}]})
+        candidate = (payload.get("candidates") or [{}])[0]
+        if candidate.get("finishReason") != "STOP":
+            raise ProviderError("Google returned an incomplete completion")
+        text = "".join(p.get("text", "") for p in candidate.get("content", {}).get("parts", [])
+                       if not p.get("thought"))
+        usage = payload.get("usageMetadata") or {}
+        return {"content": validated_text(text), "input_tokens": usage.get("promptTokenCount", 0),
+                "output_tokens": usage.get("candidatesTokenCount", 0)}
 
-    def process_with_vision(self, image_base64, model="gemini-1.5-flash", prompt=None):
-        if prompt is None:
-            prompt = "Extract text."
-        url = self.base_url_template.format(model=model, key=self.api_key)
-        
-        data = {
-            "contents": [{
-                "parts": [
-                    {"text": prompt},
-                    {"inline_data": {"mime_type": "image/jpeg", "data": image_base64}}
-                ]
-            }]
-        }
-        return self._make_request(url, data, model)
 
-    def _make_request(self, url, data, model):
-        headers = {"Content-Type": "application/json"}
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(data).encode('utf-8'),
-            headers=headers,
-            method='POST'
-        )
-        with urllib.request.urlopen(req) as response:
-            resp_json = json.loads(response.read().decode('utf-8'))
-            try:
-                content = resp_json['candidates'][0]['content']['parts'][0]['text']
-                usage_meta = resp_json.get('usageMetadata', {})
-                return {
-                    'content': content,
-                    'input_tokens': usage_meta.get('promptTokenCount', 0),
-                    'output_tokens': usage_meta.get('candidatesTokenCount', 0),
-                    'model': model
-                }
-            except:
-                raise Exception(f"Google Error: {resp_json}")
+class DatalabClient(OpenRouterClient):
+    provider = "datalab"
+
+    def _complete(self, *args):
+        raise ProviderError("DataLabs only supports whole PDF conversion")
+
+    def process_document(self, file_path, force_ocr=False):
+        require_cloud()
+        deadline = time.monotonic() + 300
+        headers = {"X-Api-Key": self.api_key}
+        # An ambiguous upload timeout may have started paid work. Retry only polling.
+        with open(file_path, "rb") as source:
+            result = provider_json(self.provider, self.base_url, headers=headers,
+                files={"file": ("document.pdf", source, "application/pdf")},
+                data={"langs": "English", "force_ocr": str(force_ocr).lower(), "paginate": "true"},
+                deadline=deadline, attempts=1)
+        poll = result.get("request_check_url")
+        if poll:
+            parts = urlsplit(poll)
+            if parts.scheme != "https" or parts.netloc not in {"www.datalab.to", "datalab.to"}:
+                raise ProviderError("Invalid DataLabs polling destination")
+            for _ in range(60):
+                if time.monotonic() + 5 >= deadline:
+                    break
+                time.sleep(5)
+                result = provider_json(self.provider, poll, method="GET", headers=headers, deadline=deadline)
+                if result.get("status") in ("complete", "error", "failed"):
+                    break
+            if result.get("status") not in ("complete", "error", "failed"):
+                raise ProviderError("DataLabs processing timed out")
+        if result.get("status") in ("error", "failed") or result.get("success") is False:
+            raise ProviderError("DataLabs processing failed")
+        return {"content": validated_text(result.get("markdown")), "input_tokens": 0, "output_tokens": 0}
 
 
 class ClientFactory:
     @staticmethod
-    def get_client(provider, api_key):
-        if provider == "openai":
-            return OpenAIClient(api_key)
-        elif provider == "anthropic":
-            return AnthropicClient(api_key)
-        elif provider == "google":
-            return GoogleClient(api_key)
-        elif provider == "datalab":
-            return DatalabClient(api_key)
-        else:
-            return OpenRouterClient(api_key)
+    def get_client(provider, api_key="", base_url=LOCAL_URL):
+        if provider == "local":
+            return LocalClient(base_url)
+        require_cloud()
+        clients = {"openrouter": OpenRouterClient, "openai": OpenAIClient,
+                   "anthropic": AnthropicClient, "google": GoogleClient, "datalab": DatalabClient}
+        if provider not in clients:
+            raise ValueError("Unknown provider")
+        return clients[provider](api_key)
 
-import requests
-import time
-
-class DatalabClient(OpenRouterClient):
-    """Client for DataLabs OCR API for High-End Conversion."""
-    def __init__(self, api_key):
-        super().__init__(api_key)
-        self.base_url = "https://www.datalab.to/api/v1/marker"
-
-    def process_document(self, file_path):
-        headers = {"X-Api-Key": self.api_key}
-        with open(file_path, 'rb') as f:
-            files = {'file': (os.path.basename(file_path), f, 'application/pdf')}
-            data = {'langs': 'English', 'force_ocr': 'false', 'paginate': 'true'}
-            req = requests.post(self.base_url, headers=headers, files=files, data=data)
-
-        if req.status_code != 200:
-            raise Exception(f"Datalab API Error: {req.text}")
-            
-        result = req.json()
-        request_check_url = result.get('request_check_url')
-        
-        if not request_check_url:
-            # Maybe it returns markdown synchronously
-            if 'markdown' in result:
-                return {'content': result['markdown'], 'input_tokens': 0, 'output_tokens': 0, 'model': 'datalab-ocr'}
-            raise Exception("No polling URL or markdown returned by Datalab.")
-            
-        for _ in range(60):
-            time.sleep(5)
-            poll_req = requests.get(request_check_url, headers=headers)
-            poll_result = poll_req.json()
-            if poll_result.get('status') == 'complete':
-                return {'content': poll_result.get('markdown', ''), 'input_tokens': 0, 'output_tokens': 0, 'model': 'datalab-ocr'}
-            elif poll_result.get('status') == 'error':
-                raise Exception(f"Datalab Processing Error: {poll_result.get('error')}")
-                
-        raise Exception("Datalab OCR extraction timed out.")
 
 
 def publish_output(source, target, content, output_format="markdown"):
@@ -1300,19 +1165,6 @@ class DocumentConverter:
             _page_count = len(_test_doc)
             _test_doc.close()
             
-            # --- HIGH END CONVERSION OVERRIDE (DATALAB) ---
-            if isinstance(ai_client, DatalabClient):
-                if progress_callback:
-                    progress_callback(0, 1, "Deploying DataLabs OCR High-End API...")
-                result = ai_client.process_document(str(pdf_path))
-                cost_info['cost'] += 0
-                content = result['content']
-                final_path = Path(output_path) if output_path else pdf_path.with_suffix('.md')
-                if _publish:
-                    publish_output(pdf_path, final_path, content)
-                return content, str(final_path), cost_info
-            # ----------------------------------------------
-
             if _page_count == 0:
                 raise ValueError(f"PDF has no pages: {pdf_path}")
         except PermissionError:
@@ -1333,6 +1185,17 @@ class DocumentConverter:
             output_path = pdf_path.with_suffix('.md')
         else:
             output_path = Path(output_path)
+
+        if use_ai or use_vision:
+            if not ai_client or not (vision_model if use_vision else ai_model):
+                raise ValueError("Select an AI provider and model")
+            if isinstance(ai_client, OpenRouterClient) and not isinstance(ai_client, LocalClient):
+                require_cloud()
+            if isinstance(ai_client, DatalabClient):
+                content = ai_client.process_document(pdf_path, force_ocr=use_ocr)["content"]
+                if _publish:
+                    publish_output(pdf_path, output_path, content)
+                return content, str(output_path), cost_info
 
         # Try PyMuPDF4LLM first (2025 best practice for LLM/RAG).
         # Skipped when the caller asked for OCR/vision/tika — those paths
@@ -2263,6 +2126,9 @@ class DocumentConverter:
         content = ""
         cost_info = {'cost': 0, 'input_tokens': 0, 'output_tokens': 0}
         
+        if (kwargs.get("use_ai") or kwargs.get("use_vision")) and ext != ".pdf":
+            if ext != ".epub" or kwargs.get("use_vision") or isinstance(kwargs.get("ai_client"), DatalabClient):
+                raise ValueError("AI requires PDF or EPUB. Vision and DataLabs require PDF.")
         if ext == '.pdf':
             content, _, cost_info = self.convert_pdf_to_markdown(
                 input_path, output_path=output_path, _publish=False, **kwargs)
@@ -2655,7 +2521,10 @@ class PDFToMarkdownApp:
         self.setup_main_tab(main_tab)
         self.setup_settings_tab(settings_tab)
         self.setup_preview_tab(preview_tab)
-        self.setup_rag_tab(rag_tab)
+        if cloud_allowed():
+            self.setup_rag_tab(rag_tab)
+        else:
+            self.notebook.hide(rag_tab)
 
     def setup_main_tab(self, parent):
         """Setup the main conversion tab."""
@@ -2739,7 +2608,7 @@ class PDFToMarkdownApp:
         quick_frame = ttk.LabelFrame(parent, text="Quick Options", padding="10")
         quick_frame.grid(row=2, column=0, sticky="ew", pady=5)
 
-        self.use_ai = tk.BooleanVar(value=self.config.get('use_ai_enhancement', True))
+        self.use_ai = tk.BooleanVar(value=False)
         ttk.Checkbutton(quick_frame, text="AI Enhancement", variable=self.use_ai,
                         command=self.on_option_change).pack(side="left", padx=10)
 
@@ -2773,17 +2642,14 @@ class PDFToMarkdownApp:
         model_frame.grid(row=3, column=0, sticky="ew", pady=5)
         model_frame.columnconfigure(1, weight=1)
 
-        ttk.Label(model_frame, text="Model:").grid(row=0, column=0, sticky="w", padx=5)
-        self.model_var = tk.StringVar(value=self.config.get('default_model', 'anthropic/claude-sonnet-4'))
-        model_combo = ttk.Combobox(model_frame, textvariable=self.model_var, state="readonly", width=45)
-        model_combo['values'] = [f"{k} - {v['name']}" for k, v in MODELS.items()]
+        provider = self.config["active_provider"]
+        ttk.Label(model_frame, text=f"{provider} model:").grid(row=0, column=0, sticky="w", padx=5)
+        models = provider_models(provider, self.config)
+        self.model_var = tk.StringVar(value=self.config["default_model"])
+        model_combo = ttk.Combobox(model_frame, textvariable=self.model_var, state="readonly",
+                                   width=45, values=list(models))
         model_combo.grid(row=0, column=1, sticky="w", padx=5)
         model_combo.bind('<<ComboboxSelected>>', lambda e: self.estimate_total_cost())
-
-        for k, v in MODELS.items():
-            if k == self.model_var.get():
-                model_combo.set(f"{k} - {v['name']}")
-                break
 
         # Budget display
         ttk.Label(model_frame, text="Budget:").grid(row=0, column=2, sticky="w", padx=(20, 5))
@@ -2899,12 +2765,9 @@ class PDFToMarkdownApp:
         api_frame.grid(row=0, column=0, sticky="ew", pady=5)
         api_frame.columnconfigure(1, weight=1)
 
-        ttk.Label(api_frame, text="OpenRouter API Key:").grid(row=0, column=0, sticky="w", pady=5)
-        self.api_key_var = tk.StringVar(value=self.config.get('openrouter_api_key', ''))
-        api_entry = ttk.Entry(api_frame, textvariable=self.api_key_var, width=60, show="*")
-        api_entry.grid(row=0, column=1, sticky="ew", padx=5)
-
-        ttk.Button(api_frame, text="Save", command=self.save_api_key).grid(row=0, column=2, padx=5)
+        ttk.Label(api_frame, text="Configure the endpoint and model in the web app, then reopen this window.").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=5)
+        ttk.Button(api_frame, text="Save budget", command=self.save_api_key).grid(row=0, column=2, padx=5)
 
         ttk.Label(api_frame, text="Monthly Budget ($):").grid(row=1, column=0, sticky="w", pady=5)
         self.budget_var = tk.StringVar(value=str(self.config.get('monthly_budget', 30.0)))
@@ -3125,11 +2988,11 @@ class PDFToMarkdownApp:
         settings_frame = ttk.LabelFrame(parent, text="RAG Settings", padding="10")
         settings_frame.grid(row=3, column=0, sticky="ew", pady=5)
 
-        self.rag_auto_vectorize_var = tk.BooleanVar(value=self.config.get('rag_settings', {}).get('auto_vectorize', True))
+        self.rag_auto_vectorize_var = tk.BooleanVar(value=self.config.get('rag_settings', {}).get('auto_vectorize', False))
         ttk.Checkbutton(settings_frame, text="Auto-vectorize after conversion",
                        variable=self.rag_auto_vectorize_var, command=self.save_rag_settings).pack(side="left", padx=10)
 
-        self.rag_enabled_var = tk.BooleanVar(value=self.config.get('rag_settings', {}).get('enabled', True))
+        self.rag_enabled_var = tk.BooleanVar(value=self.config.get('rag_settings', {}).get('enabled', False))
         ttk.Checkbutton(settings_frame, text="RAG Enabled",
                        variable=self.rag_enabled_var, command=self.save_rag_settings).pack(side="left", padx=10)
 
@@ -3143,14 +3006,10 @@ class PDFToMarkdownApp:
             messagebox.showerror("Error", "RAG module not available.\n\nInstall dependencies:\npip install chromadb openai rank-bm25")
             return
 
-        # Get OpenAI API key
-        api_key = self.config.get('api_keys', {}).get('openai', '')
+        require_cloud()
+        api_key = self.config["api_keys"].get("openai", "")
         if not api_key:
-            # Try to use OpenRouter key if OpenAI not set
-            api_key = self.config.get('api_keys', {}).get('openrouter', '')
-
-        if not api_key:
-            messagebox.showerror("Error", "No API key found.\n\nSet OpenAI or OpenRouter API key in Settings tab.")
+            messagebox.showerror("Error", "Set an OpenAI key in web settings.")
             return
 
         try:
@@ -3386,7 +3245,7 @@ class PDFToMarkdownApp:
         if not HAS_RAG or not self.vector_store or not self.embedding_client:
             return
 
-        if not self.config.get('rag_settings', {}).get('auto_vectorize', True):
+        if not self.config.get('rag_settings', {}).get('auto_vectorize', False):
             return
 
         try:
@@ -3613,10 +3472,10 @@ class PDFToMarkdownApp:
 
             model = self.get_selected_model()
             if self.ai_client is None:
-                provider = self.config.get('active_provider', 'openrouter')
+                provider = self.config['active_provider']
                 api_key = self.config.get('api_keys', {}).get(provider, '')
-                if api_key:
-                    self.ai_client = ClientFactory.get_client(provider, api_key)
+                if api_key or provider == "local":
+                    self.ai_client = ClientFactory.get_client(provider, api_key, self.config["local_base_url"])
 
             if self.ai_client:
                 est_cost = self.ai_client.estimate_cost(total_chars, model)
@@ -3642,31 +3501,7 @@ class PDFToMarkdownApp:
 
     def save_api_key(self):
         """Save API settings to config."""
-        # Check if we have the new multi-provider UI or old simple UI
-        if hasattr(self, 'provider_var'):
-            # New multi-provider UI
-            provider = self.provider_var.get()
-            key = self.api_key_var.get().strip()
-            
-            self.config['active_provider'] = provider
-            if 'api_keys' not in self.config:
-                self.config['api_keys'] = {}
-            self.config['api_keys'][provider] = key
-            
-            # Update model list in main tab
-            self.update_model_list()
-            provider_name = PROVIDERS[provider]['name']
-        else:
-            # Old simple UI - just save as openrouter_api_key
-            key = self.api_key_var.get().strip()
-            self.config['openrouter_api_key'] = key
-            # Ensure it's also saved to the new structure so clients pick it up
-            if 'api_keys' not in self.config:
-                self.config['api_keys'] = {}
-            self.config['api_keys']['openrouter'] = key
-            self.config['active_provider'] = 'openrouter'
-            provider_name = "OpenRouter"
-        
+        provider_name = self.config["active_provider"]
         try:
             self.config['monthly_budget'] = float(self.budget_var.get())
         except ValueError:
@@ -3752,86 +3587,11 @@ class PDFToMarkdownApp:
 
         self.log(f"Usage tracked: ${cost:.4f} ({tokens} tokens) - Total: ${self.usage['total_cost']:.4f}")
 
-    def update_provider_ui(self, event=None):
-        """Update UI based on selected provider."""
-        provider = self.provider_var.get()
-        info = PROVIDERS.get(provider, PROVIDERS['openrouter'])
-        
-        self.api_key_label.config(text=f"{info['name']} Key:")
-        
-        # Load stored key
-        stored_key = self.config.get('api_keys', {}).get(provider, "")
-        self.api_key_var.set(stored_key)
-        
-        self.get_key_link.config(text="Get API Key")
-        
-    def open_provider_link(self):
-        """Open the provider's API key page."""
-        provider = self.provider_var.get()
-        url = PROVIDERS.get(provider, {}).get('url', "")
-        if url:
-            import webbrowser
-            webbrowser.open(url)
-            
-    def update_model_list(self):
-        """Update the model combo box based on active provider."""
-        provider = self.config.get('active_provider', 'openrouter')
-        models = PROVIDER_MODELS.get(provider, {})
-        
-        # Update values
-        if hasattr(self, 'model_combo'):
-            self.model_combo['values'] = [f"{k} - {v['name']}" for k, v in models.items()]
-            # Set default if current selection is invalid
-            current = self.model_var.get()
-            current_id = current.split(" - ")[0]
-            if current_id not in models:
-                 if models:
-                    first = list(models.keys())[0]
-                    self.model_var.set(f"{first} - {models[first]['name']}")
-    
     def get_selected_model(self):
-        """Get the selected model ID."""
-        selection = self.model_var.get()
-        provider = self.config.get('active_provider', 'openrouter')
-        models = PROVIDER_MODELS.get(provider, {})
-
-        # Extract the model part from selection (before " - ")
-        model_part = selection.split(" - ")[0] if " - " in selection else selection
-
-        # Direct match - model_part is already a valid model ID
-        if model_part in models:
-            return model_part
-
-        # Check if selection starts with any valid model ID
-        for model_id in models.keys():
-            if selection.startswith(model_id):
-                return model_id
-
-        # Legacy model name handling - try to find a match by suffix
-        # e.g., "gemini-2.5-flash" should match "google/gemini-2.5-flash"
-        for model_id in models.keys():
-            # Check if the model_part matches the end of any model_id (after the provider prefix)
-            if "/" in model_id:
-                _, model_name = model_id.split("/", 1)
-                if model_part == model_name or model_part.startswith(model_name):
-                    return model_id
-
-        # If still no match and using openrouter, try to add common prefixes
-        if provider == 'openrouter':
-            prefixes = ['google/', 'anthropic/', 'openai/', 'deepseek/', 'meta-llama/', 'qwen/', 'mistralai/']
-            for prefix in prefixes:
-                potential_id = prefix + model_part
-                if potential_id in models:
-                    return potential_id
-
-        # FINAL FALLBACK: Return first available model if nothing matches
-        # This prevents sending invalid model IDs to the API
-        if models:
-            default_model = list(models.keys())[0]
-            print(f"Warning: Model '{model_part}' not found, using default: {default_model}")
-            return default_model
-
-        return model_part
+        model = self.model_var.get()
+        if model not in provider_models(self.config["active_provider"], self.config):
+            raise ValueError("Choose a configured model")
+        return model
 
     def add_files(self):
         """Add multiple files to the list."""
@@ -4062,44 +3822,19 @@ class PDFToMarkdownApp:
         try:
             self.safe_update(lambda: self.log("Starting batch conversion..."))
             
-            # Reload config to ensure we have any keys saved just before clicking convert
-            self.config = load_config()
-
             if self.converter is None:
                 self.converter = DocumentConverter()
 
-            use_ai = self.use_ai.get()
-            ai_client = None
-            ai_model = None
-
+            use_ai = self.use_ai.get() or self.use_vision.get()
+            ai_client = ai_model = None
             if use_ai:
-                provider = self.config.get('active_provider', 'openrouter')
-                api_keys = self.config.get('api_keys', {})
-                api_key = api_keys.get(provider, '')
-                
-                # Fallback
-                if not api_key and provider == 'openrouter':
-                    api_key = self.config.get('openrouter_api_key', '')
-                
-                # Debug log
-                if api_key:
-                    masked_key = f"{api_key[:10]}..." if len(api_key) > 10 else "***"
-                    self.safe_update(lambda: self.log(f"Using Provider: {provider}, Key: {masked_key}"))
-                else:
-                    self.safe_update(lambda: self.log(f"Using Provider: {provider}, Key: [NOT FOUND]"))
-
-                if api_key:
-                    try:
-                        ai_client = ClientFactory.get_client(provider, api_key)
-                        ai_model = self.get_selected_model()
-                        self.safe_update(lambda: self.log(f"Using AI model: {ai_model}"))
-                    except Exception as e:
-                        self.safe_update(lambda err=str(e): self.log(f"Failed to initialize AI client: {err}"))
-                        self.safe_update(lambda: self.log("Falling back to local processing."))
-                        use_ai = False
-                else:
-                    self.safe_update(lambda: self.log("No API key. Using local processing."))
-                    use_ai = False
+                provider = self.config["active_provider"]
+                ai_model = self.get_selected_model()
+                if self.use_vision.get() and not provider_models(provider, self.config)[ai_model]["vision"]:
+                    raise ValueError("Choose a vision model")
+                ai_client = ClientFactory.get_client(
+                    provider, self.config["api_keys"].get(provider, ""), self.config["local_base_url"])
+                self.safe_update(lambda: self.log(f"Using {provider} / {ai_model}"))
 
             items = self.file_tree.get_children()
             total_files = len(items)
@@ -4109,7 +3844,7 @@ class PDFToMarkdownApp:
             total_cost = 0
 
             custom_prompt = self.config.get('custom_prompt', '') or None
-            vision_model = self.config.get('vision_model', 'openai/gpt-4o-mini')
+            vision_model = ai_model
 
             try:
                 max_workers = int(self.workers_var.get())
@@ -4212,6 +3947,7 @@ class PDFToMarkdownApp:
         if use_ai and not self.check_budget():
             self.safe_update(lambda: self.log(f"Budget limit reached for {filename}. Switching to local."))
             use_ai = False
+            ai_client = None
 
         try:
              # Skip check was handled in main loop to update stats correctly, so we just proceed here
@@ -4239,7 +3975,7 @@ class PDFToMarkdownApp:
                     ai_model=ai_model,
                     use_ocr=self.use_ocr.get(),
                     use_tables=self.use_tables.get(),
-                    use_vision=self.use_vision.get(),
+                    use_vision=use_ai and self.use_vision.get(),
                     vision_model=vision_model if self.use_vision.get() else None,
                     custom_prompt=custom_prompt,
                     include_metadata=self.include_metadata.get(),
@@ -4279,7 +4015,8 @@ class PDFToMarkdownApp:
                  raise ValueError(f"Partial output. Check pages {cost_info['failed_pages']}")
 
              # Auto-vectorize for RAG if enabled
-             if HAS_RAG and self.config.get('rag_settings', {}).get('auto_vectorize', True):
+             if (use_ai and cloud_allowed() and HAS_RAG and self.config["rag_settings"].get("enabled")
+                     and self.config["rag_settings"].get("auto_vectorize", False)):
                  md_path = out_path if out_path else output_path
                  if md_path and os.path.exists(md_path):
                      self.vectorize_document(md_path, cost_info)
@@ -4348,8 +4085,6 @@ class PDFToMarkdownApp:
             self.cancel_requested = True
             
             # Save config/usage before exit
-            if hasattr(self, 'config'):
-                save_config(self.config)
             if hasattr(self, 'usage'):
                 save_usage(self.usage)
                 

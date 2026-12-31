@@ -1,7 +1,7 @@
 {
     "monthly_budget": 30.0,
-    "default_model": "google/gemini-2.5-flash",
-    "use_ai_enhancement": true,
+    "default_model": "",
+    "use_ai_enhancement": false,
     "api_keys": {
         "openrouter": "",
         "openai": "",
@@ -16,14 +16,14 @@
     "output_template": "{name}",
     "include_metadata": true,
     "custom_prompt": "",
-    "vision_model": "openai/gpt-4o-mini",
-    "active_provider": "openrouter",
+    "vision_model": "",
+    "active_provider": "local",
     "use_tika": false,
     "use_tabula": true,
     "java_path": "",
     "rag_settings": {
-        "enabled": true,
-        "auto_vectorize": true,
+        "enabled": false,
+        "auto_vectorize": false,
         "embedding_provider": "openai",
         "embedding_model": "text-embedding-3-large",
         "vector_db_path": "./vector_db",
@@ -31,5 +31,8 @@
         "chunk_overlap_pct": 0.12,
         "retrieval_k": 10,
         "hybrid_search": true
-    }
+    },
+    "local_model": "",
+    "local_base_url": "http://127.0.0.1:11434/v1",
+    "local_vision": false
 }
