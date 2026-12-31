@@ -40,7 +40,13 @@ class Output(Model):
         return self
 
 
+class Pages(Model):
+    start: int = Field(ge=1)
+    end: int = Field(ge=1)
+
+
 class Convert(Document):
+    pages: Pages | None = None
     mode: Mode = "local_ocr"
     output: Output | None = None
     return_content: Literal["none", "summary", "inline"] = "summary"
@@ -72,11 +78,6 @@ class GetJob(Handle):
 class ListJobs(Model):
     status: Status | None = None
     limit: int = Field(default=20, ge=1, le=100)
-
-
-class Pages(Model):
-    start: int = Field(ge=1)
-    end: int = Field(ge=1)
 
 
 class Read(Model):

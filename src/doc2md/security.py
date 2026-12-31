@@ -109,12 +109,32 @@ class PathPolicy:
     def __init__(self, private, limits, client_roots=None):
         self.private, self.limits = private, limits
         roots = tuple(_roots(os.getenv("DOC2MD_ALLOWED_ROOTS", "").split(os.pathsep)))
-        if client_roots is not None:
-            roots = _intersect(roots, tuple(_roots(client_roots)))
         writes = os.getenv("DOC2MD_WRITE_ROOTS")
         self.roots = roots
         self.writes = roots if writes is None else _intersect(roots, tuple(_roots(writes.split(os.pathsep))))
         self.ids = {p: identity(p) for p in self.roots + self.writes}
+        if client_roots is not None:
+            self._narrow(client_roots)
+
+    def _narrow(self, client_roots):
+        client = tuple(_roots(client_roots))
+        self.roots = _intersect(self.roots, client)
+        self.writes = _intersect(self.writes, client)
+        for root in self.roots + self.writes:
+            self.ids.setdefault(root, identity(root))
+
+    def for_client(self, client_roots):
+        # Pin operator authority for the lifetime of this server. Re-reading
+        # the environment paths after a root swap could grant an outside tree.
+        import copy
+        policy = copy.copy(self)
+        policy.ids = self.ids.copy()
+        if client_roots is not None:
+            policy._narrow(client_roots)
+        for root, expected in self.ids.items():
+            if root.resolve() != root or identity(root) != expected:
+                raise PathDenied()
+        return policy
 
     def _root(self, path, write):
         for root in self.writes if write else self.roots:
@@ -126,9 +146,12 @@ class PathPolicy:
     def authorize_stored(self, path, *, write=False):
         # No filesystem content is read here. During exclusive publication the
         # destination can temporarily share its inode with a private stage.
-        if path.resolve() != path:
-            raise PathDenied()
-        self._root(path, write)
+        try:
+            if path.resolve() != path:
+                raise PathDenied()
+            self._root(path, write)
+        except (RuntimeError, OSError):
+            raise PathDenied() from None
 
     def check(self, value, *, write=False, directory=False, missing=False):
         try:

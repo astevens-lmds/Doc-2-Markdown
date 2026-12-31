@@ -167,6 +167,9 @@ def test_stdio_contract_pdf_ocr_resources_and_restart(tmp_path):
         page = client.call("read_markdown", job_id=job_id, pages={"start": 2, "end": 2})
         assert "PAGE_START: 2" in page["text"] and "PAGE_START: 1" not in page["text"]
         assert client.call("read_markdown", path=str(target), max_chars=3, offset=1)["next_offset"] == 4
+        selection = client.call("convert_document", path="doc.pdf", pages={"start": 2, "end": 2})
+        assert "PAGE_START: 2" in selection["markdown"] and "PAGE_START: 1" not in selection["markdown"]
+        assert selection["files"][0]["page_count"] == 1
         assert client.call("render_page", path="doc.pdf", page=1)["trust"] == "untrusted"
         assert not client.call("screen_hidden_text", path="doc.pdf")["warnings"]
         client.call("render_page", path="doc.pdf", page=1, dpi=300, error="INVALID_OPTIONS")
@@ -223,3 +226,32 @@ def test_cancel_resume_folder_and_limits(tmp_path):
         assert client.call("convert_folder", **args)["skipped"] == 20
         assert "&lt;/document&gt;" in client.call("read_markdown", job_id=key, file_index=1)["text"]
         client.call("get_job", job_id="0" * 32, error="JOB_NOT_FOUND")
+
+
+def test_partial_and_screen_warnings(tmp_path):
+    from doc2md.lab.synthetic import build_scan_pdf
+    root = tmp_path / "cases"
+    root.mkdir()
+    build_scan_pdf(root / "fax.pdf")
+    target = root / "result.md"
+    target.write_text("prior complete output")
+    (root / "result.partial.md").write_text("prior partial")
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((30, 40), "synthetic secret")
+        page.draw_rect((25, 20, 180, 50), fill=(0, 0, 0))
+        doc.save(root / "review.pdf")
+    with session(tmp_path, PATH="/usr/bin:/bin") as client:
+        data = client.call("convert_document", path="fax.pdf", output={"path": "result.md", "overwrite": True})
+        assert data["files"][0]["status"] == "partial"
+        assert Path(data["output_path"]).name == "result.partial (2).md"
+        assert target.read_text() == "prior complete output"
+        data = client.call("screen_hidden_text", path="review.pdf")
+        assert "text" not in data["warnings"][0]
+        data = client.call("screen_hidden_text", path="review.pdf", include_text=True)
+        assert "synthetic secret" in data["warnings"][0]["text"]
+        assert 'trust="untrusted"' in data["warnings"][0]["text"]
+        result = client.call("convert_document", path="review.pdf", return_content="none", wait_seconds=0)
+        assert "markdown" not in result
+        warning = client.wait(result["job_id"])["files"][0]["warnings"][0]
+        assert warning["code"] == "POSSIBLE_FAILED_REDACTION" and "text" not in warning

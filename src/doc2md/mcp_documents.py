@@ -20,10 +20,14 @@ def page_slice(text, pages):
         return text
     markers = list(re.finditer(r"(?m)^\[\[PAGE_START: (\d+)\]\]$", text))
     start, end = pages["start"], pages["end"]
-    if not markers or start > end or end > len(markers) or any(
-            int(m[1]) != i for i, m in enumerate(markers, 1)):
+    if not markers:
         raise InvalidOptions()
-    return text[markers[start-1].start():markers[end].start() if end < len(markers) else None]
+    first = int(markers[0][1])
+    if not first <= start <= end < first + len(markers) or any(
+            int(m[1]) != i for i, m in enumerate(markers, first)):
+        raise InvalidOptions()
+    stop = end - first + 1
+    return text[markers[start - first].start():markers[stop].start() if stop < len(markers) else None]
 
 
 def window(text, source_id, args):
@@ -121,6 +125,10 @@ def plan(policy, args):
         spec["model"] = model
     if "folder" not in args:
         path = policy.check(args["path"])
+        if args.get("pages"):
+            if path.suffix.lower() != ".pdf" or mode == "local_ai":
+                raise InvalidOptions()
+            spec["pages"] = args["pages"]
         output = args.get("output") or {}
         spec["format"] = output.get("format", "markdown")
         ext = batch.OUTPUT_SUFFIX[spec["format"]]
@@ -136,6 +144,10 @@ def plan(policy, args):
     dest = policy.check(args["output_dir"] or root / "markdown", write=True, directory=True)
     if same_folder(root, dest):
         raise PathDenied()
+    if dest.exists():
+        with policy.directory(dest, write=True) as fd:
+            if batch.MANIFEST in os.listdir(fd) and not batch.read_manifest(".", dir_fd=fd):
+                raise PathDenied()
     child = is_within(dest, root)
     spec.update(folder=str(root), output_dir=str(dest))
     extensions = {"." + e.lower().lstrip(".") for e in args["extensions"]} or set(SUPPORTED_EXTENSIONS)
@@ -151,13 +163,16 @@ def plan(policy, args):
             if current == policy.private:
                 dirs.clear()
                 continue
+            # fwalk visits parents first. Read every manifest and any
+            # claimed export relative to its own held directory descriptor.
+            manifests[current] = batch.read_manifest(".", dir_fd=fd)
             for name in sorted(names):
                 source = current / name
                 if source.suffix.lower() not in extensions:
                     continue
                 if policy.check(source) != source:
                     raise PathDenied()
-                if batch._verified_export(source, root, manifests):
+                if batch._verified_export(source, root, manifests, dir_fd=fd):
                     continue
                 target = dest / source.relative_to(root).with_suffix(".md")
                 key = unicodedata.normalize("NFD", str(target.resolve())).casefold()
@@ -214,16 +229,34 @@ def convert_one(policy, egress, spec, item, token, progress, checkpoint):
     egress.audit("convert_folder" if spec.get("folder") else "convert_document", source,
                  "local" if ai is None else ai.provider)
     warnings, low = [], []
+    pages = spec.get("pages")
+    offset = pages["start"] - 1 if pages else 0
     with policy.snapshot(source) as copy:
         if copy.suffix.lower() == ".pdf":
             with pdf(copy, policy.limits) as doc:
-                findings = screen(doc, opaque(source), limit=20)
-                warnings.extend(findings["warnings"])
+                if pages:
+                    if not offset < pages["end"] <= len(doc):
+                        raise InvalidOptions()
+                    doc.select(range(offset, pages["end"]))
+                    selected = copy.parent / "pages"
+                    selected.mkdir()
+                    doc.save(selected / copy.name, garbage=4)
+                    copy = selected / copy.name
+                findings = screen(doc, opaque(source), limit=20, cancel=token)
+                for warning in findings["warnings"]:
+                    warning["page"] += offset
+                    warnings.append(warning)
                 if findings["truncated"]:
                     warnings.append({"code": "MORE_FINDINGS"})
-                low = [p.number + 1 for p in doc if len(p.get_text().strip()) < 40]
+                low = [p.number + 1 + offset for p in doc if len(p.get_text().strip()) < 40]
         result = convert(copy, options, progress=progress, cancel=token)
     token.raise_if_cancelled()
+    if offset:
+        from dataclasses import replace
+        markdown = re.sub(r"(?m)^\[\[PAGE_START: (\d+)\]\]$",
+                          lambda m: f"[[PAGE_START: {int(m[1]) + offset}]]", result.markdown)
+        result = replace(result, markdown=markdown,
+                         pages=tuple(replace(p, number=p.number + offset) for p in result.pages))
     output = _publish(policy, spec, item, result) if item.get("target") else None
     for warning in result.warnings[:20]:
         warnings.append(dict(code="CONVERSION_WARNING", text=untrusted(opaque(source), warning[:300])))

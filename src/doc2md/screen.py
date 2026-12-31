@@ -8,23 +8,31 @@ def _rgb(color):
     return color
 
 
-def screen(doc, source_id, include_text=False, limit=100):
+def screen(doc, source_id, include_text=False, limit=100, cancel=None):
     """Check live glyphs in paint order, including those outside the crop box."""
     import pymupdf as fitz
 
     warnings = []
     for page in doc:
+        if cancel:
+            cancel.raise_if_cancelled()
         visible = page.rect * page.derotation_matrix
-        fills = [(d["seqno"], d["rect"], _rgb(d["fill"])) for d in page.get_drawings()
+        fills = [(d["seqno"], item[1], _rgb(d["fill"])) for d in page.get_drawings()
                  if d.get("fill") and d.get("fill_opacity", 0) >= .98
-                 and any(item[0] == "re" for item in d["items"])]
+                 for item in d["items"] if item[0] == "re"]
         pictures = [(i, fitz.Rect(box)) for i, (kind, box) in enumerate(page.get_bboxlog())
                     if kind == "fill-image"]
         for span in page.get_texttrace():
             groups = {}
             seq = span["seqno"]
             for code, _, _, bbox in span["chars"]:
-                if not 0 <= code <= 0x10ffff or chr(code).isspace():
+                if not 0 <= code <= 0x10ffff or 0xd800 <= code <= 0xdfff:
+                    continue
+                if chr(code).isspace():
+                    if include_text:
+                        for _, chars in groups.values():
+                            if len(chars) < 160:
+                                chars.append(" ")
                     continue
                 box = fitz.Rect(bbox)
                 reasons = []

@@ -101,6 +101,15 @@ class JobStore:
                 "SELECT id FROM jobs WHERE (? IS NULL OR status=?) ORDER BY updated DESC",
                 (status, status))]
 
+    def claim(self, job_id, owner):
+        # Once running, the worker owns the job. It may outlive its stdio
+        # parent. A second server must not replay it while it is publishing.
+        with self.connect() as db:
+            changed = db.execute("""UPDATE jobs SET owner=?,status='running',updated=?
+                                    WHERE id=? AND owner=? AND status='queued'""",
+                                 (os.getpid(), time.time(), job_id, owner))
+            return changed.rowcount == 1
+
     def resume(self, job_id):
         with self.connect() as db:
             changed = db.execute("""UPDATE jobs SET status='queued',owner=?,cancel=0,error=NULL,updated=?
@@ -131,7 +140,10 @@ class JobStore:
 
     def complete(self, job_id, idx, result, markdown):
         with self.connect() as db:
-            db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?,NULL)",
+            db.execute("""INSERT INTO files(job,idx,result,markdown) VALUES(?,?,?,?)
+                          ON CONFLICT(job,idx) DO UPDATE SET result=excluded.result,
+                          markdown=excluded.markdown,
+                          checkpoint=CASE WHEN excluded.markdown IS NULL THEN checkpoint END""",
                        (job_id, idx, json.dumps(result), markdown))
 
     def markdown(self, job_id, idx):
@@ -170,8 +182,10 @@ class JobToken:
             raise Cancelled()
 
 
-def _run(store, job_id, policy, egress):
+def _run(store, job_id, policy, egress, owner):
     from .mcp_documents import convert_one
+    if not store.claim(job_id, owner):
+        return
     token = JobToken(store, job_id)
     try:
         spec = store.row(job_id, policy)["spec"]
@@ -262,5 +276,5 @@ class Runner:
             if future.cancelled() or future.exception():
                 self.store.update(job_id, "interrupted")
 
-        self._submit(_run, self.store, job_id, policy, self.egress).add_done_callback(finished)
+        self._submit(_run, self.store, job_id, policy, self.egress, os.getpid()).add_done_callback(finished)
         return job_id

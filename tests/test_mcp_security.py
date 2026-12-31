@@ -88,3 +88,31 @@ def test_hidden_text_paint_order_and_privacy():
         for w in result["warnings"]:
             assert w["page"] == 1 and len(w["bbox"]) == 4 and "text" not in w
         assert "covered" in screen(doc, "example", True)["warnings"][0]["text"]
+
+
+def test_server_root_replacement_does_not_expand_authority(tmp_path, monkeypatch):
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    monkeypatch.setenv("DOC2MD_ALLOWED_ROOTS", str(root))
+    operator = PathPolicy(tmp_path / "private", Limits())
+    root.rename(tmp_path / "earlier")
+    root.symlink_to(outside)
+    with pytest.raises(PathDenied):
+        operator.for_client([outside])
+
+
+def test_crash_recovery_and_checkpoints(tmp_path):
+    from doc2md.jobs import Checkpoint, JobStore
+    first = JobStore(tmp_path)
+    job = first.create({"items": [{"source": "synthetic"}]})
+    assert first.claim(job, os.getpid())
+    Checkpoint(first, job, 0).save({"chunk_index": 1, "parts": ["synthetic"]})
+    assert JobStore(tmp_path).row(job)["status"] == "running"
+    with first.connect() as db:
+        db.execute("UPDATE jobs SET owner=2147483647 WHERE id=?", (job,))
+    resumed = JobStore(tmp_path)
+    assert resumed.row(job)["status"] == "interrupted"
+    resumed.resume(job)
+    assert resumed.row(job)["status"] == "queued"
+    assert Checkpoint(resumed, job, 0).load()["parts"] == ["synthetic"]

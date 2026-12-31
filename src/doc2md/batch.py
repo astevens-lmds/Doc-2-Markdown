@@ -167,9 +167,9 @@ MANIFEST = ".doc2md-exports.json"
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
-def _sha256(path):
+def _sha256(path, *, dir_fd=None):
     """SHA-256 of a regular file, never read through a link."""
-    fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+    fd = os.open(path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd)
     with os.fdopen(fd, "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise OSError("not a regular file")
@@ -179,19 +179,20 @@ def _sha256(path):
     return digest.hexdigest()
 
 
-def read_manifest(folder) -> dict:
+def read_manifest(folder, *, dir_fd=None) -> dict:
     """``{relative output path: sha256}`` from the doc2md manifest in ``folder``.
 
     The manifest lists the files a batch run published there. A missing,
     linked or malformed manifest vouches for nothing.
     """
     try:
-        fd = os.open(Path(folder) / MANIFEST, os.O_RDONLY | _NOFOLLOW)
+        fd = os.open(Path(folder) / MANIFEST, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd)
     except OSError:
         return {}
     try:
         with os.fdopen(fd, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 return {}
             data = json.loads(stream.read(16 << 20))
     except (OSError, ValueError):
@@ -228,7 +229,7 @@ def record_exports(output_root, published) -> None:
         raise
 
 
-def _verified_export(path, root, manifests) -> bool:
+def _verified_export(path, root, manifests, *, dir_fd=None) -> bool:
     """True if a doc2md manifest in a folder between ``path`` and ``root``
     lists ``path`` with the SHA-256 of its current bytes: an unmodified export
     of an earlier run. Stems and folder names prove nothing."""
@@ -240,7 +241,7 @@ def _verified_export(path, root, manifests) -> bool:
         expected = manifests[folder].get(path.relative_to(folder).as_posix())
         if expected is not None:
             try:
-                digest = digest or _sha256(path)
+                digest = digest or _sha256(path if dir_fd is None else path.name, dir_fd=dir_fd)
             except OSError:
                 return False
             if digest == expected:

@@ -91,9 +91,10 @@ def _read_job(store, policy, args):
 class Service:
     def __init__(self, runner):
         self.runner, self.store = runner, runner.store
+        self.operator = PathPolicy(self.store.folder, runner.limits)
 
     async def policy(self, ctx):
-        return PathPolicy(self.store.folder, self.runner.limits, await client_roots(ctx))
+        return self.operator.for_client(await client_roots(ctx))
 
     def job(self, policy, job_id, *, files=False, offset=0, limit=20):
         row = self.store.row(job_id, policy)
@@ -225,7 +226,8 @@ class Service:
             key, kind, index, start, end = match.groups()
             if kind == "manifest":
                 data = self.job(await self.policy(ctx), key, files=True)
-                text, mime = json.dumps(TOOLS["get_job"][1].model_validate(data).model_dump(exclude_none=True)), "application/json"
+                text = TOOLS["get_job"][1].model_validate(data).model_dump_json(exclude_none=True)
+                mime = "application/json"
             else:
                 args = Read(job_id=key, file_index=int(index or 0),
                             pages={"start": int(start), "end": int(end)} if start else None)
