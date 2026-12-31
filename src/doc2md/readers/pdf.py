@@ -667,6 +667,9 @@ class PdfReader:
 
             if progress_callback:
                 progress_callback(page_num + 1, total_pages, "Extracting text...")
+                if check_cancel and check_cancel():
+                    doc.close()
+                    raise Exception("Conversion cancelled")
 
             page_text = ""
             number = page_num + 1

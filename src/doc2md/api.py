@@ -6,9 +6,13 @@ and the CLI). The heavy reader modules are imported on first call.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import os
+import shutil
+import stat
+import tempfile
 import time
 from pathlib import Path
 from typing import Callable, Optional
@@ -24,27 +28,48 @@ from .results import ConversionResult, InspectReport, PageInfo, PageReport, Sour
 logger = logging.getLogger(__name__)
 
 SUPPORTED_EXTENSIONS = (".pdf", ".docx", ".txt", ".msg", ".eml", ".epub", ".mobi")
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _METHODS = {".docx": "python-docx", ".txt": "text", ".msg": "extract-msg", ".eml": "email",
             ".epub": "ebooklib", ".mobi": "mobi"}
 
 
 class _Fingerprint:
-    """SHA-256 and size from one read of the source, plus its stat signature."""
+    """SHA-256 and size from one read of the source, plus its stat signature.
 
-    def __init__(self, path: Path):
-        digest, size = hashlib.sha256(), 0
+    With ``copy_to`` (a file name in a private folder), the bytes read are
+    also written there in the same pass, exclusively and never through a
+    link, and the signature is the copy's: the readers then convert exactly
+    the bytes that were hashed, whatever happens to the original meanwhile.
+    """
+
+    def __init__(self, path: Path, copy_to: Optional[Path] = None):
+        digest, size, sink = hashlib.sha256(), 0, None
         try:
             with open(path, "rb") as stream:
                 before = os.fstat(stream.fileno())
+                if copy_to is not None:
+                    if not stat.S_ISREG(before.st_mode):
+                        raise DocumentNotFound(f"Not a file: {path}")
+                    sink = os.fdopen(os.open(copy_to, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW,
+                                             0o600), "wb")
                 for block in iter(lambda: stream.read(1 << 20), b""):
                     digest.update(block)
                     size += len(block)
+                    if sink is not None:
+                        sink.write(block)
+                if sink is not None:
+                    sink.flush()
+                    os.fchmod(sink.fileno(), 0o400)
+                    before = os.fstat(sink.fileno())
         except FileNotFoundError as error:
             raise DocumentNotFound(f"File not found: {path}") from error
         except IsADirectoryError as error:
             raise DocumentNotFound(f"Not a file: {path}") from error
         except OSError as error:
             raise SourceUnreadable(f"Cannot read {path.name}: {error.strerror or type(error).__name__}") from error
+        finally:
+            if sink is not None:
+                sink.close()
         self.sha256, self.size = digest.hexdigest(), size
         self.signature = self._signature(before)
 
@@ -52,14 +77,28 @@ class _Fingerprint:
     def _signature(st):
         return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
 
-    def check_unchanged(self, path: Path):
+    def check_unchanged(self, path: Path, shown: Optional[Path] = None):
         """The readers saw the bytes that were hashed, or this raises."""
+        name = (shown or path).name
         try:
             now = self._signature(os.stat(path))
         except OSError as error:
-            raise SourceUnreadable(f"{path.name} was moved or removed during conversion") from error
+            raise SourceUnreadable(f"{name} was moved or removed during conversion") from error
         if now != self.signature or self.size != self.signature[2]:
-            raise SourceUnreadable(f"{path.name} changed during conversion. Convert it again.")
+            raise SourceUnreadable(f"{name} changed during conversion. Convert it again.")
+
+
+@contextlib.contextmanager
+def _private_copy(path: Path):
+    """Read ``path`` once into a private 0700 temporary folder (same file
+    name, so the output is unchanged) and yield ``(copy, fingerprint)``. The
+    folder is removed afterwards, whatever happens."""
+    folder = Path(tempfile.mkdtemp(prefix="doc2md-"))
+    try:
+        copy = folder / path.name
+        yield copy, _Fingerprint(path, copy_to=copy)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def _source_info(path: Path, fingerprint: _Fingerprint, page_count=None) -> SourceInfo:
@@ -92,11 +131,15 @@ def _ai_client(ai):
         raise InvalidOptions(str(error)) from error
 
 
-def _map_error(error: Exception, cancel: Optional[CancelToken]) -> Exception:
-    """Translate the legacy readers' exceptions into typed doc2md errors."""
-    message = str(error)
+def _map_error(error: Exception, cancel: Optional[CancelToken], copy=None, path=None) -> Exception:
+    """Translate the legacy readers' exceptions into typed doc2md errors.
+
+    Messages name the caller's ``path``, never the private ``copy``."""
     if isinstance(error, Doc2MdError):
         return error
+    message = str(error)
+    if copy is not None:
+        message = message.replace(str(copy), str(path))
     if (cancel is not None and cancel.cancelled) or message == "Conversion cancelled":
         return Cancelled("Conversion cancelled")
     if isinstance(error, PermissionError) and getattr(error, "errno", None) is None:
@@ -115,28 +158,9 @@ def _map_error(error: Exception, cancel: Optional[CancelToken]) -> Exception:
     return ConversionFailed(message or type(error).__name__)
 
 
-def convert(path, options: Optional[ConvertOptions] = None, *,
-            progress: Optional[Callable[[ProgressEvent], None]] = None,
-            cancel: Optional[CancelToken] = None) -> ConversionResult:
-    """Convert one document to Markdown and return a :class:`ConversionResult`.
-
-    Raises a :class:`doc2md.Doc2MdError` subclass on failure. Writes nothing:
-    no output, no data folder, no checkpoint. AI chunk state goes only to a
-    caller-owned ``options.checkpoint_store``. (Local Tesseract OCR uses
-    pytesseract's self-deleting temporary image files.)
-    """
-    started = time.monotonic()
-    options = options or ConvertOptions()
-    path = _check_source(path)
+def _run_readers(path: Path, copy: Path, options: ConvertOptions, progress, cancel):
+    """Convert the private ``copy`` of ``path`` with the v2 readers."""
     ext = path.suffix.lower()
-    if options.ai and (ext not in (".pdf", ".epub") or (options.ai.vision and ext != ".pdf")):
-        raise InvalidOptions("AI requires PDF or EPUB. Vision requires PDF.")
-    if cancel is not None:
-        cancel.raise_if_cancelled()
-    # Hash before converting; afterwards the stat signature must match, so the
-    # hash describes the bytes the readers converted.
-    fingerprint = _Fingerprint(path)
-
     kwargs = options.legacy_kwargs()
     if progress is not None:
         kwargs["progress_callback"] = lambda current, total, message: progress(
@@ -159,12 +183,40 @@ def convert(path, options: Optional[ConvertOptions] = None, *,
     from .readers import DocumentConverter
     logger.debug("convert start: format=%s", ext)
     try:
-        content, metrics = DocumentConverter().convert_to_markdown(path, **kwargs)
+        content, metrics = DocumentConverter().convert_to_markdown(copy, **kwargs)
     except Exception as error:
-        raise _map_error(error, cancel) from error
+        raise _map_error(error, cancel, copy, path) from error
     if cancel is not None and cancel.cancelled:
         raise Cancelled("Conversion cancelled")
-    fingerprint.check_unchanged(path)
+    return content, metrics
+
+
+def convert(path, options: Optional[ConvertOptions] = None, *,
+            progress: Optional[Callable[[ProgressEvent], None]] = None,
+            cancel: Optional[CancelToken] = None) -> ConversionResult:
+    """Convert one document to Markdown and return a :class:`ConversionResult`.
+
+    Raises a :class:`doc2md.Doc2MdError` subclass on failure. Writes nothing:
+    no output, no data folder, no checkpoint. AI chunk state goes only to a
+    caller-owned ``options.checkpoint_store``. (The readers work on a private
+    read-only copy of the source in a 0700 temporary folder that is removed
+    before this returns; local Tesseract OCR uses pytesseract's self-deleting
+    temporary image files.)
+    """
+    started = time.monotonic()
+    options = options or ConvertOptions()
+    path = _check_source(path)
+    ext = path.suffix.lower()
+    if options.ai and (ext not in (".pdf", ".epub") or (options.ai.vision and ext != ".pdf")):
+        raise InvalidOptions("AI requires PDF or EPUB. Vision requires PDF.")
+    if cancel is not None:
+        cancel.raise_if_cancelled()
+    # The source is read once: hashed and copied into a private folder in the
+    # same pass. The readers convert that copy, so the hash describes exactly
+    # the bytes converted even if the original changes meanwhile.
+    with _private_copy(path) as (copy, fingerprint):
+        content, metrics = _run_readers(path, copy, options, progress, cancel)
+        fingerprint.check_unchanged(copy, path)
 
     page_count = metrics.get("page_count")
     failed, blank = set(metrics.get("failed_pages") or ()), set(metrics.get("blank_pages") or ())
@@ -197,16 +249,20 @@ def inspect(path) -> InspectReport:
         raise SourceUnreadable(f"Cannot read {path.name}") from error
     if not is_file:
         raise DocumentNotFound(f"File not found: {path}")
-    fingerprint = _Fingerprint(path)
     ext = path.suffix.lower()
     supported = ext in SUPPORTED_EXTENSIONS
     if ext != ".pdf":
-        return InspectReport(source=_source_info(path, fingerprint), supported=supported)
+        return InspectReport(source=_source_info(path, _Fingerprint(path)), supported=supported)
+    # Like convert(): read once into a private copy and inspect those bytes.
+    with _private_copy(path) as (copy, fingerprint):
+        return _inspect_pdf(path, copy, fingerprint)
 
+
+def _inspect_pdf(path: Path, copy: Path, fingerprint: _Fingerprint) -> InspectReport:
     from .readers import DocumentConverter
     converter = DocumentConverter()
     try:
-        doc = converter.fitz.open(str(path))
+        doc = converter.fitz.open(str(copy))
     except Exception as error:
         if isinstance(error, FileNotFoundError):
             raise SourceUnreadable(f"{path.name} was moved or removed during inspection") from error
@@ -214,7 +270,7 @@ def inspect(path) -> InspectReport:
     try:
         with doc:
             if doc.is_encrypted:
-                fingerprint.check_unchanged(path)
+                fingerprint.check_unchanged(copy, path)
                 return InspectReport(source=_source_info(path, fingerprint), supported=True, encrypted=True,
                                      warnings=("PDF is password-protected.",))
             pages = tuple(PageInfo(number=page.number + 1, chars=len(page.get_text().strip()),
@@ -225,7 +281,7 @@ def inspect(path) -> InspectReport:
         raise
     except Exception as error:
         raise CorruptDocument(f"Unable to read PDF pages: {path.name}") from error
-    fingerprint.check_unchanged(path)
+    fingerprint.check_unchanged(copy, path)
     warnings = []
     if not pages:
         warnings.append("PDF has no pages.")

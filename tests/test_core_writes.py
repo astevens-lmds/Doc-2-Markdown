@@ -85,7 +85,7 @@ def test_cancelled_ai_conversion_leaves_the_filesystem_untouched(tmp_path, monke
     token = doc2md.CancelToken()
 
     def progress(event):
-        if event.message.startswith("AI chunk 1/"):
+        if event.message.startswith("AI chunk 2/"):
             token.cancel()
     options = doc2md.ConvertOptions(ai=doc2md.AiOptions(model="llama-local"))
     with pytest.raises(doc2md.Cancelled):
@@ -104,7 +104,7 @@ def test_checkpoints_go_only_to_a_caller_owned_store(tmp_path, monkeypatch, loca
     token = doc2md.CancelToken()
 
     def progress(event):
-        if event.message.startswith("AI chunk 1/"):
+        if event.message.startswith("AI chunk 2/"):
             token.cancel()
     options = doc2md.ConvertOptions(ai=doc2md.AiOptions(model="llama-local"), checkpoint_store=store)
     with pytest.raises(doc2md.Cancelled):
@@ -217,3 +217,40 @@ def test_file_store_refuses_a_shared_folder(tmp_path):
     with pytest.raises(ValueError):
         checkpoints.FileCheckpointStore(folder).save({"parts": ["x"]})
     assert list(folder.iterdir()) == []
+
+
+# --- PR #9 re-review, medium 11 and follow-up: cancellation and checkpoint snapshots -
+
+@pytest.mark.parametrize("kind", ["pdf", "epub"])
+def test_cancel_from_a_chunk_start_callback_runs_no_chunk(tmp_path, local_ai, kind):
+    if kind == "pdf":
+        source = long_pdf(tmp_path / "in")
+    else:
+        from tests.test_core_errors import long_epub
+        source = long_epub(tmp_path / "manual.epub")
+    token = doc2md.CancelToken()
+
+    def progress(event):
+        if event.message.startswith("AI chunk 1/"):
+            token.cancel()
+    options = doc2md.ConvertOptions(ai=doc2md.AiOptions(model="llama-local"))
+    with pytest.raises(doc2md.Cancelled):
+        doc2md.convert(source, options, progress=progress, cancel=token)
+    assert local_ai == []
+
+
+def test_checkpoint_stores_receive_a_snapshot_of_the_parts(tmp_path, local_ai):
+    class Keeping:
+        def __init__(self):
+            self.states = []
+
+        def load(self):
+            return None
+
+        def save(self, state):
+            self.states.append(state)  # keeps the object, copies nothing
+    store = Keeping()
+    converter = core.DocumentConverter()
+    converter._run_ai_chunks(["one", "two", "three"], core.LocalClient(), "m", checkpoint_store=store)
+    assert [len(state["parts"]) for state in store.states] == [1, 2, 3]
+    assert [state["chunk_index"] for state in store.states] == [1, 2, 3]

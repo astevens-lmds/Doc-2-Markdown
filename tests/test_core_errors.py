@@ -71,14 +71,21 @@ def test_hash_describes_the_converted_bytes(tmp_path, monkeypatch):
     assert result.source.sha256 == hashlib.sha256(source.read_bytes()).hexdigest()
     assert result.source.size_bytes == source.stat().st_size
     original = core.DocumentConverter.convert_txt_to_markdown
+    first = source.read_bytes()
+    seen = []
 
     def edited_meanwhile(self, path):
-        with open(path, "a", encoding="utf-8") as stream:
+        # The readers get a private read-only copy, not the caller's file.
+        seen.append((str(path), os.stat(path).st_mode & 0o777))
+        with open(source, "a", encoding="utf-8") as stream:
             stream.write("Added while converting.\n")
         return original(self, path)
     monkeypatch.setattr(core.DocumentConverter, "convert_txt_to_markdown", edited_meanwhile)
-    with pytest.raises(doc2md.SourceUnreadable, match="changed during conversion"):
-        doc2md.convert(source)
+    result = doc2md.convert(source)
+    assert "Added while converting" not in result.markdown
+    assert result.source.sha256 == hashlib.sha256(first).hexdigest()
+    assert seen[0][0] != str(source) and seen[0][1] == 0o400
+    assert not os.path.exists(seen[0][0])  # the private copy is gone
 
 
 def test_reader_os_errors_are_typed(tmp_path, monkeypatch):
@@ -117,3 +124,25 @@ def test_inspect_hash_matches_bytes(tmp_path):
     pdf = build("mixed_pdf", tmp_path)
     report = doc2md.inspect(pdf)
     assert report.source.sha256 == hashlib.sha256(pdf.read_bytes()).hexdigest()
+
+
+def test_hash_and_text_come_from_the_same_bytes(tmp_path, monkeypatch):
+    # PR #9 re-review, medium 11: a same-size edit with the mtime restored
+    # returned the new text with the old digest.
+    source = build("note_txt", tmp_path)
+    original_bytes = source.read_bytes()
+    edited = original_bytes.replace(b"Telephone note", b"TAMPERED  note")
+    assert len(edited) == len(original_bytes) and edited != original_bytes
+    before = os.stat(source)
+    original = core.DocumentConverter.convert_txt_to_markdown
+
+    def edited_in_place(self, path):
+        source.write_bytes(edited)
+        os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+        return original(self, path)
+    monkeypatch.setattr(core.DocumentConverter, "convert_txt_to_markdown", edited_in_place)
+    result = doc2md.convert(source)
+    converted = original_bytes if "Telephone note" in result.markdown else edited
+    assert "TAMPERED" not in result.markdown
+    assert result.source.sha256 == hashlib.sha256(converted).hexdigest()
+    assert result.source.path == str(source) and result.source.name == "note.txt"

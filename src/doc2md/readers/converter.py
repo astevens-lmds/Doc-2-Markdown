@@ -138,6 +138,9 @@ class DocumentConverter(PdfReader, DocxReader, TextReader, EmailReader, EbookRea
                 # at 100% on chunk 1 and never advances.
                 progress_callback(i + 1, len(chunks),
                                   f"AI chunk {i+1}/{len(chunks)}...")
+                # The callback may have cancelled: never start this chunk then.
+                if check_cancel and check_cancel():
+                    raise Exception("Conversion cancelled")
 
             result = ai_client.enhance_markdown(
                 chunk, model=ai_model, custom_prompt=custom_prompt)
@@ -155,7 +158,7 @@ class DocumentConverter(PdfReader, DocxReader, TextReader, EmailReader, EbookRea
                     'total_chunks': len(chunks),
                     'input_tokens': input_tokens,
                     'output_tokens': output_tokens,
-                    'parts': enhanced_parts,
+                    'parts': list(enhanced_parts),  # a snapshot: the list keeps growing
                 })
 
         return enhanced_parts, input_tokens, output_tokens
