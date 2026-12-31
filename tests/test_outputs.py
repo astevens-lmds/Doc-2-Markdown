@@ -81,3 +81,24 @@ def test_recursive_batch_ignores_output_tree(tmp_path, monkeypatch):
         assert batch_convert.main() == 0
     assert (tmp_path / "markdown/note.txt").read_text() == "source"
     assert not (tmp_path / "markdown/markdown").exists()
+
+
+def test_publish_without_hard_links_never_replaces(tmp_path, monkeypatch):
+    """exFAT/FAT32/some SMB shares refuse os.link (errno 45/EPERM)."""
+    import errno
+
+    def no_links(*_args, **_kwargs):
+        raise OSError(errno.ENOTSUP, "Operation not supported")
+
+    monkeypatch.setattr(core.os, "link", no_links)
+    source, target = tmp_path / "report.pdf", tmp_path / "report.md"
+    source.write_text("source")
+    assert core.publish_output(source, target, "first") == target
+    assert target.read_text() == "first"
+    with pytest.raises(FileExistsError):
+        core.publish_output(source, target, "second")
+    assert target.read_text() == "first"
+    second = core.publish_output(source, target, "second", unique=True)
+    assert second.name == "report (2).md" and second.read_text() == "second"
+    assert target.read_text() == "first"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["report (2).md", "report.md", "report.pdf"]

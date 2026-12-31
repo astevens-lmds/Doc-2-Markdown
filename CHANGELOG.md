@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Local AI requires a one-time confirmation for the endpoint in web Settings. Cloud-tagged names and Ollama models reporting remote inference are blocked. A forwarding proxy can still appear local.
 - Web history survives restarts. Startup removes expired jobs and checkpoints after seven days by default. Settings allows 1–365 days. Individual and bulk deletion leave active jobs alone. Previews load from disk on demand.
 - DOCX tables appear in document order. Unreadable EPUB items and errors extracting PDF tables or images produce warnings.
+- Outputs publish without replacing existing files on drives that refuse hard links (exFAT and FAT32 USB drives, some SMB shares) by falling back to an exclusive create.
+- Ollama models built from a cloud parent (`parent_model` or a Modelfile `FROM …-cloud`) are blocked.
 - Two changes from 2.4.2 affect existing workflows. Configure providers, endpoints and models in web Settings. With AI enabled, mixed uploads reject DOCX, TXT, EML, MSG and MOBI files individually. Turn AI off to convert these formats locally.
 
 ## [2.4.2] - 2026-12-31 — Local conversion safety patch

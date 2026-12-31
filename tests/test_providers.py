@@ -197,3 +197,18 @@ def test_ollama_lookup_fails_closed(transport, status):
     assert transport.call_count == 1
     assert transport.call_args.args[1] == "http://127.0.0.1:11434/api/show"
     assert transport.call_args.kwargs["json"] == {"model": "example"}
+
+
+@pytest.mark.parametrize("info", [
+    {"details": {"parent_model": "gpt-oss:120b-cloud", "format": ""}},
+    {"modelfile": "# built from\nFROM qwen3-coder:480b-cloud\nPARAMETER temperature 0\n"},
+    {"details": {"family": "x"}, "model_info": {"general.from": "x"}, "modelfile": "from Minimax-M2:CLOUD"},
+])
+def test_models_derived_from_cloud_parents_are_rejected(info):
+    assert core._remote_details(info)
+
+
+def test_ordinary_local_model_info_is_not_remote():
+    info = {"details": {"parent_model": "", "family": "llama"},
+            "modelfile": "FROM /Users/me/.ollama/models/blobs/sha256-abc\n"}
+    assert not core._remote_details(info)

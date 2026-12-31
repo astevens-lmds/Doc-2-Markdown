@@ -605,7 +605,15 @@ def _remote_details(value):
     if not isinstance(value, dict):
         return False
     for key, item in value.items():
-        if key.lower() in {"remote_host", "remote_model", "remote", "cloud", "is_cloud"} and item:
+        name = key.lower()
+        if name in {"remote_host", "remote_model", "remote", "cloud", "is_cloud"} and item:
+            return True
+        # A model built FROM a cloud model may only name its cloud parent.
+        if name in {"parent_model", "from", "model"} and isinstance(item, str) and cloud_model(item):
+            return True
+        if name == "modelfile" and isinstance(item, str) and any(
+                cloud_model(line.split(None, 1)[1]) for line in item.splitlines()
+                if line.strip().upper().startswith("FROM ") and len(line.split(None, 1)) == 2):
             return True
         if _remote_details(item):
             return True
@@ -778,11 +786,39 @@ def publish_output(source, target, content, output_format="markdown", *, overwri
         # A preflight existence check alone races concurrent writers.
         for candidate in numbered_paths(target):
             try:
-                os.link(staged, candidate)
+                _create_exclusive(staged, candidate)
                 return candidate
             except FileExistsError:
                 if not unique:
                     raise
+
+
+def _create_exclusive(staged, candidate):
+    """Publish staged at candidate without ever replacing an existing file.
+
+    Prefer a hard link (atomic). Filesystems such as exFAT, FAT32 and some SMB
+    shares refuse links; there, copy into a file opened with O_EXCL instead.
+    """
+    try:
+        os.link(staged, candidate)
+        return
+    except FileExistsError:
+        raise
+    except OSError:
+        pass  # links unsupported here: fall back to an exclusive create
+    with open(candidate, "xb") as out:
+        try:
+            with open(staged, "rb") as src:
+                shutil.copyfileobj(src, out)
+            out.flush()
+            os.fsync(out.fileno())
+        except BaseException:
+            out.close()
+            try:
+                os.unlink(candidate)
+            except OSError:
+                pass
+            raise
 
 
 class DocumentConverter:
