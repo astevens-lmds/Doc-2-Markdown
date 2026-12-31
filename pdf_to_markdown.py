@@ -1188,7 +1188,15 @@ class DocumentConverter:
         # Some scanners store a white raster on the reverse side. Only skip
         # OCR for a uniformly white rendering. Faint marks still get OCR.
         pix = page.get_pixmap(colorspace=self.fitz.csGRAY, alpha=False)
-        return "blank" if pix.is_unicolor and pix.pixel(0, 0) == (255,) else "scan"
+        if pix.is_unicolor and pix.pixel(0, 0) == (255,):
+            return "blank"
+        return "faint" if min(pix.samples) >= 245 else "scan"
+
+    def _try_ocr(self, page):
+        try:
+            return self.ocr_page(page).strip(), None
+        except Exception as error:
+            return "", type(error).__name__
 
     def convert_pdf_to_markdown(self, pdf_path, output_path=None, extract_images=False,
                                  detect_headers=True, progress_callback=None,
@@ -1227,7 +1235,6 @@ class DocumentConverter:
                 kinds = [self._page_kind(page) for page in _test_doc]
             finally:
                 _test_doc.close()
-            blank_pages = [n for n, kind in enumerate(kinds, 1) if kind == "blank"]
             
             if _page_count == 0:
                 raise ValueError(f"PDF has no pages: {pdf_path}")
@@ -1265,8 +1272,18 @@ class DocumentConverter:
         # Skipped when the caller asked for OCR/vision/tika — those paths
         # need the per-page extraction loop further down.
         pymupdf4llm_result = None
-        if (use_pymupdf4llm and HAS_PYMUPDF4LLM
-                and "scan" not in kinds and not use_tika and not use_vision and not use_ocr):
+        automatic = use_pymupdf4llm and HAS_PYMUPDF4LLM and not (use_tika or use_vision or use_ocr)
+        preflight_ocr = {}
+        if automatic and "faint" in kinds and "scan" not in kinds:
+            # Confirm possible blank backs before choosing the document extractor.
+            # Keep any text or error so a nonblank page never needs a second OCR pass.
+            with self.fitz.open(str(pdf_path)) as probe:
+                for i, kind in enumerate(kinds):
+                    if kind == "faint":
+                        preflight_ocr[i] = self._try_ocr(probe[i])
+                        kinds[i] = "blank" if preflight_ocr[i] == ("", None) else "scan"
+        blank_pages = [n for n, kind in enumerate(kinds, 1) if kind == "blank"]
+        if automatic and "scan" not in kinds:
             if progress_callback:
                 progress_callback(0, 1, "Using PyMuPDF4LLM (optimized for LLM/RAG)...")
 
@@ -1326,6 +1343,8 @@ class DocumentConverter:
             if progress_callback:
                 progress_callback(0, total_pages, "Extracting text with Tika...")
             tika_content = self.extract_text_tika(pdf_path)
+            if use_vision:
+                warnings.append("Vision AI skipped because Tika supplied the document text.")
 
         for page_num, page in enumerate(doc):
             if pymupdf4llm_result:
@@ -1351,27 +1370,21 @@ class DocumentConverter:
                     except Exception as error:
                         reason = str(error) if isinstance(error, ProviderError) else type(error).__name__
                         warnings.append(f"Page {number}: vision failed ({reason}). Trying local OCR.")
-                needs_scan = kinds[page_num] == "scan"
+                needs_scan = kinds[page_num] in ("scan", "faint")
                 if not page_text and (use_vision or use_ocr or needs_scan):
                     if progress_callback:
                         progress_callback(number, total_pages, "Running local OCR...")
-                    try:
-                        page_text = self.ocr_page(page).strip()
-                        if not page_text and needs_scan and not page.get_text().strip():
-                            pix = page.get_pixmap(colorspace=self.fitz.csGRAY, alpha=False)
-                            if min(pix.samples) >= 245:
-                                blank_pages.append(number)
-                            elif use_vision:
-                                # Vision already failed and OCR could not recover the page.
-                                failed_pages.append(number)
-                                page_text = f"[Page {number} extraction failed. Review the original.]"
-                            else:
-                                warnings.append(f"Page {number}: no OCR text. Check visible content.")
-                    except Exception as error:
-                        warnings.append(f"Page {number}: local OCR failed ({type(error).__name__}).")
-                        if needs_scan:
+                    page_text, error = preflight_ocr.get(page_num) or self._try_ocr(page)
+                    if error:
+                        warnings.append(f"Page {number}: local OCR failed ({error}).")
+                    if not page_text and needs_scan:
+                        if not error and kinds[page_num] == "faint":
+                            blank_pages.append(number)
+                        elif error or (use_vision and not page.get_text().strip()):
                             failed_pages.append(number)
                             page_text = f"[Page {number} extraction failed. Review the original.]\n{page.get_text()}"
+                        elif not page.get_text().strip():
+                            warnings.append(f"Page {number}: no OCR text. Check visible content.")
                 if not page_text:
                     page_text = (self.detect_headers(page) if detect_headers and not use_ai
                                  else self.extract_text_from_page(page))

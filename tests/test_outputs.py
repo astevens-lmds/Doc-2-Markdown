@@ -53,7 +53,8 @@ def test_publish_race_and_explicit_overwrite(tmp_path, monkeypatch):
 
 def test_desktop_rerun(tmp_path):
     source = tmp_path / "report.pdf"
-    make_pdf(source, ["text"])
+    from .test_blank_pages import separator_pdf
+    separator_pdf(source)
     folder = tmp_path / "Markdown Converted Files"
     folder.mkdir()
     original = folder / "report.md"
@@ -68,7 +69,9 @@ def test_desktop_rerun(tmp_path):
         ok, _ = core.PDFToMarkdownApp.process_single_file(gui, item, False, None, None, None, None)
         assert ok
         assert original.read_text() == "keep edits"
-        assert "digital record" in (folder / f"report ({number}).md").read_text()
+        latest = folder / f"report ({number}).md"
+        assert gui.latest_outputs[str(source)] == latest
+        assert "Ordinary body text on page 3." in latest.read_text()
 
 
 def test_recursive_batch_ignores_output_tree(tmp_path, monkeypatch):

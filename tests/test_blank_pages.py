@@ -72,3 +72,29 @@ def test_failed_ocr_warns_about_skipped_ai(tmp_path, monkeypatch):
     assert metrics["failed_pages"] == [1] and "Page 1 extraction failed" in text
     assert any("AI enhancement" in warning and "1" in warning for warning in metrics["warnings"])
     client.enhance_markdown.assert_not_called()
+
+
+def test_faint_scanner_background_keeps_body_formatting(tmp_path, monkeypatch):
+    path = tmp_path / "record.pdf"
+    separator_pdf(path)
+    with pymupdf.open(path) as doc:
+        page = doc[1]
+        page.draw_rect((5, 5, 20, 20), color=None, fill=(.99, .99, .99))
+        doc.saveIncr()
+    ocr = Mock(return_value="  ")
+    monkeypatch.setattr(core.DocumentConverter, "ocr_page", ocr)
+    text, _, metrics = core.DocumentConverter().convert_file(path)
+    assert metrics["blank_pages"] == [2] and not metrics["failed_pages"]
+    assert "extraction_method: pymupdf4llm" in text and "# Ordinary" not in text
+    ocr.assert_called_once()
+
+
+def test_vision_skipped_with_tika_is_visible(tmp_path, monkeypatch):
+    path = tmp_path / "record.pdf"
+    separator_pdf(path)
+    monkeypatch.setattr(core.DocumentConverter, "extract_text_tika", lambda self, path: "local result")
+    client = Mock()
+    _, _, metrics = core.DocumentConverter().convert_file(
+        path, use_ai=True, use_tika=True, use_vision=True, ai_client=client, vision_model="example")
+    assert any("skipped" in w for w in metrics["warnings"])
+    client.process_with_vision.assert_not_called()
