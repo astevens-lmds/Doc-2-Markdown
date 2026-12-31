@@ -118,7 +118,7 @@ env = { DOC2MD_ALLOWED_ROOTS = "/Users/me/Doc2mdDemo", DOC2MD_ALLOW_CLOUD = "0" 
 | `DOC2MD_LOCAL_MODEL` | Unset disables AI. Set an exact installed local model ID only after verifying the runtime cannot forward data. |
 | `DOC2MD_LOCAL_URL` | Defaults to `http://127.0.0.1:11434/v1`. Use a numeric loopback address. The existing local model and Ollama checks apply. |
 
-When the client advertises MCP roots, only their intersection with operator roots applies. An empty or unavailable advertised list grants no access. The server rechecks job access on later calls. It refuses traversal, escaping symlinks, linked files, devices and private MCP storage. Use trusted local roots and temporary storage. A path check cannot detect a syncing service.
+The server rejects the filesystem root and your entire home folder as operator read or write roots. When the client advertises MCP roots, only their intersection with operator roots applies. An empty or unavailable advertised list grants no access. The server rechecks job access on later calls. It refuses traversal, escaping symlinks, linked files, devices and private MCP storage. Use trusted local roots and temporary storage. A path check cannot detect a syncing service.
 
 The MCP tool schemas never offer a cloud provider. By default the server clears the core cloud permission even if the launcher inherited `DOC2MD_ALLOW_CLOUD=1`. The operator-only `--allow-cloud` flag preserves the core environment gate for synthetic testing only. **Never use this flag for client data.** It adds no remote MCP modes. The server forces ONNX Runtime telemetry off, Hugging Face offline and telemetry off, and OpenTelemetry SDK export off. Spawned workers reject external Python socket connections. Keep OS network restrictions in place for native code and subprocesses.
 
@@ -131,8 +131,8 @@ Start with `get_capabilities`, then `inspect_document` on a synthetic input. Exa
 | `get_capabilities` | Returns the local-only policy, engines, formats, effective roots and limits. |
 | `inspect_document` | Reports size, SHA-256, PDF page count, encryption and low-text pages. |
 | `convert_document` | Defaults to local extraction with OCR as needed. Also supports `force_ocr` and operator-configured `local_ai`. Optional inclusive PDF `pages` select a range for non-AI modes. Waits up to 45 seconds with progress, or set `wait_seconds` to 0 to get a handle immediately. |
-| `convert_folder` | Queues up to 500 files, optionally recursive. Mirrors folders under `markdown` or `output_dir`, skips existing outputs by default, and checks collisions and prior export manifests. |
-| `get_job`, `list_jobs` | Poll by `job_id` or list recent jobs. Use `include_files`, `offset` and `limit` for per-file status, warnings and resource URIs. Check for partial files even when the job is done. |
+| `convert_folder` | Queues up to 500 files, optionally recursive. Mirrors folders under `markdown` or `output_dir`, skips existing outputs by default, and checks collisions and prior export manifests. Linked and special input files count toward the limit and appear as skipped with `PATH_NOT_ALLOWED`. |
+| `get_job`, `list_jobs` | Poll by `job_id` or list recent jobs. Use `include_files`, `offset` and `limit` for per-file status, warnings and resource URIs. Check for partial files even when the job is done. Returned paths escape bidi and line-separator controls. Use the file index for reads. |
 | `cancel_job`, `resume_job` | Request cancellation at the next cooperative check or resume cancelled, interrupted or errored work. A blocking OCR or inference call can finish first. |
 | `read_markdown` | Use a job ID and zero-based `file_index` or an allowed Markdown path. Select `pages: {"start":2,"end":4}` using one-based page markers, or follow `next_offset` within the selection. |
 | `render_page` | Returns an untrusted PNG, one-based page, 110 DPI by default, maximum 200 DPI, 12 megapixels and 8 MiB. |

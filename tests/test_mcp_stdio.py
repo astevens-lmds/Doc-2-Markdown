@@ -389,3 +389,35 @@ def test_killed_worker_scrubs_plaintext_and_reports_crash(tmp_path, capfd):
         err = capfd.readouterr().err
         assert "WORKER_INTERRUPTED" in err and "sensitive.pdf" not in err
         assert client.call("inspect_document", path="sensitive.pdf")["page_count"] == 30
+
+
+def test_batch_reports_unsafe_files_and_converts_the_rest(tmp_path):
+    root = tmp_path / "cases"
+    root.mkdir()
+    (root / "ok.txt").write_text("safe")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("synthetic")
+    (root / "link.txt").symlink_to(outside)
+    (root / "hard.txt").hardlink_to(outside)
+    os.mkfifo(root / "fifo.txt")
+    with session(tmp_path) as client:
+        job = client.wait(client.call("convert_folder", folder=".")["job_id"])
+        assert job["status"] == "done" and job["skipped"] == 3 and job["file_count"] == 4
+        assert [i["status"] for i in job["files"]] == ["skipped"] * 3 + ["ok"]
+        assert all(i["error_code"] == "PATH_NOT_ALLOWED" for i in job["files"][:3])
+        assert [p.name for p in (root / "markdown").glob("*.md")] == ["ok.md"]
+        client.call("convert_folder", folder=".", max_files=3, error="LIMIT_EXCEEDED")
+
+
+def test_filename_controls_are_escaped_in_results_and_resources(tmp_path):
+    root = tmp_path / "cases"
+    root.mkdir()
+    controls = "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u2028\u2029"
+    (root / f"note{controls}.txt").write_text("synthetic")
+    with session(tmp_path) as client:
+        job = client.wait(client.call("convert_folder", folder=".")["job_id"])
+        uri = f'doc2md://jobs/{job["job_id"]}/manifest'
+        manifest = client.request("resources/read", uri=uri)["contents"][0]["text"]
+        for value in (job["output_path"], job["files"][0]["output_path"], json.loads(manifest)["output_path"]):
+            assert all(c not in value and ascii(c)[1:-1] in value for c in controls)
+        assert (root / "markdown" / f"note{controls}.md").exists()

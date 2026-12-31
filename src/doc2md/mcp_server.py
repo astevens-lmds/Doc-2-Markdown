@@ -24,7 +24,7 @@ from pydantic import ValidationError
 from . import SUPPORTED_EXTENSIONS, __version__
 from .config import DATA_DIR
 from .errors import CloudDisabled, Doc2MdError, InvalidOptions
-from .jobs import ACTIVE, RESUMABLE, JobStore, Runner, error_code
+from .jobs import ACTIVE, RESUMABLE, JobNotFound, JobStore, Runner, error_code
 from .mcp_documents import examine, plan, window
 from .mcp_schemas import TOOLS, Read
 from .security import EgressPolicy, Limits, PathDenied, PathPolicy, opaque, untrusted
@@ -83,9 +83,15 @@ def _read_job(store, policy, args):
     items = store.row(job_id, policy)["spec"]["items"]
     if index >= len(items):
         raise InvalidOptions()
+    if "source" not in items[index]:
+        raise JobNotFound()
     source = items[index]["source"]
     EgressPolicy(store.folder).audit("read_markdown", source)
     return window(store.markdown(job_id, index), opaque(source), args)
+
+
+def _display_path(path):
+    return re.sub(r"[\u2028-\u202e\u2066-\u2069]", lambda m: f"\\u{ord(m[0]):04x}", str(path))
 
 
 class Service:
@@ -107,7 +113,10 @@ class Service:
                 entry = dict(results.get(i, {"status": "pending"}))
                 if entry["status"] in ("ok", "partial"):
                     entry["resource_uri"] = _uri(job_id, i)
-                data["files"].append(dict(file_index=i, source_id=opaque(items[i]["source"]), **entry))
+                if entry.get("output_path"):
+                    entry["output_path"] = _display_path(entry["output_path"])
+                source_id = items[i].get("source_id") or opaque(items[i]["source"])
+                data["files"].append(dict(file_index=i, source_id=source_id, **entry))
             if offset + limit < len(items):
                 data["next_offset"] = offset + limit
             if len(items) == 1 and data["files"]:
@@ -155,7 +164,7 @@ class Service:
                                  "mobi", "extract-msg", "email", "text"],
                         tesseract=bool(shutil.which("tesseract")),
                         local_ai=bool(_os.getenv("DOC2MD_LOCAL_MODEL")),
-                        allowed_roots=list(map(str, policy.roots)), write_roots=list(map(str, policy.writes)),
+                        allowed_roots=list(map(_display_path, policy.roots)), write_roots=list(map(_display_path, policy.writes)),
                         limits=asdict(policy.limits))
         if name in ("convert_document", "convert_folder"):
             return await self.convert(ctx, policy, args)
@@ -280,7 +289,10 @@ def main():
     args = parser.parse_args()
     _os.umask(0o077)
     logging.disable(logging.CRITICAL)
-    asyncio.run(serve(args.allow_cloud))
+    try:
+        asyncio.run(serve(args.allow_cloud))
+    except PathDenied:
+        parser.error("PATH_NOT_ALLOWED: use specific project roots and a private data directory")
 
 
 if __name__ == "__main__":

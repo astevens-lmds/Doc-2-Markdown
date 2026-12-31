@@ -252,7 +252,7 @@ def _run(store, job_id, policy, egress, owner):
                 if item.get("error") == "OUTPUT_EXISTS":
                     raise FileExistsError()
                 if item.get("skip"):
-                    result, markdown = {"status": "skipped"}, None
+                    result, markdown = {"status": "skipped", "error_code": item.get("reason")}, None
                 else:
                     result, markdown = convert_one(policy, egress, spec, item, token, progress,
                                                    Checkpoint(store, job_id, idx))

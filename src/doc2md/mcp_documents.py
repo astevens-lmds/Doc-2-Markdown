@@ -185,6 +185,13 @@ def plan(policy, args):
                 source = current / name
                 if source.suffix.lower() not in extensions:
                     continue
+                entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+                    # Keep no usable path to a rejected object in a resumable job.
+                    spec["items"].append(dict(source_id=opaque(source), skip=True, reason=PathDenied.code))
+                    if len(spec["items"]) > args["max_files"]:
+                        raise LimitExceeded()
+                    continue
                 if policy.check(source) != source:
                     raise PathDenied()
                 if batch._verified_export(source, root, manifests, dir_fd=fd):
@@ -200,7 +207,7 @@ def plan(policy, args):
                         or (not child and is_within(target.parent, root))):
                     raise PathDenied()
                 targets.add(key)
-                if len(targets) > args["max_files"]:
+                if len(spec["items"]) >= args["max_files"]:
                     raise LimitExceeded()
                 spec["items"].append(item)
     return spec

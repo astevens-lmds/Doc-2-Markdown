@@ -203,7 +203,7 @@ TOOLS = {
                          "Overwrite replaces only an unmodified earlier doc2md export. local_ai requires operator configuration."),
     "convert_folder": (Folder, Job, "Queue a local batch mirroring the source tree under output_dir (default markdown). "
                        "Existing files are skipped by default. Overwrite replaces only unmodified earlier doc2md exports. "
-                       "Use get_job with include_files."),
+                       "Links and special files are skipped. Use get_job with include_files."),
     "get_job": (GetJob, Job, "Check progress, errors and optional paginated file results. File indexes start at zero."),
     "list_jobs": (ListJobs, Jobs, "List recent jobs accessible under the current roots, newest first."),
     "cancel_job": (Handle, Job, "Request cooperative cancellation. Completed outputs remain available."),

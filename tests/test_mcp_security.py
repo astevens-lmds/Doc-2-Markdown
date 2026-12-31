@@ -116,3 +116,11 @@ def test_crash_recovery_and_checkpoints(tmp_path):
     resumed.resume(job)
     assert resumed.row(job)["status"] == "queued"
     assert Checkpoint(resumed, job, 0).load()["parts"] == ["synthetic"]
+
+
+@pytest.mark.parametrize("root", ["/", "~"])
+def test_operator_refuses_overbroad_roots(tmp_path, monkeypatch, root):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("DOC2MD_ALLOWED_ROOTS", root)
+    with pytest.raises(PathDenied):
+        PathPolicy(tmp_path / "private", Limits())
