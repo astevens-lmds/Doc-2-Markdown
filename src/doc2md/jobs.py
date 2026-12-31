@@ -4,6 +4,7 @@ import json
 import logging
 import multiprocessing
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -93,6 +94,16 @@ class JobStore:
         orphans = {name.split("-", 1)[0] for name in os.listdir(folder)} - known
         if orphans:
             self.remove_page_checkpoints(orphans)
+        # Page workers' scratch (OCR temporaries) left by a killed server: remove it now,
+        # not when the job is resumed or expires. Live conversions hold their scratch lock.
+        from .engine.store import PageCheckpointStore
+        for name in os.listdir(folder):
+            child = folder / name
+            if re.fullmatch(r"[a-f0-9]{32}-\d+", name) and child.is_dir() and not child.is_symlink():
+                try:
+                    PageCheckpointStore(child).sweep_scratch()
+                except OSError:
+                    pass
 
     @staticmethod
     def _expire(db):
