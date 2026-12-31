@@ -10,7 +10,7 @@ WORKDIR /app
 
 # Install the doc2md package (default extras only: no chromadb, torch or tika).
 COPY pyproject.toml README.md LICENSE ./
-COPY src ./src
+COPY src/doc2md ./src/doc2md
 RUN pip install --no-cache-dir . && useradd --create-home doc2md
 
 USER doc2md

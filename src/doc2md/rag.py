@@ -1016,12 +1016,17 @@ class LocalEmbeddingClient:
             model: Model name (default: all-MiniLM-L6-v2)
         """
         if not HAS_SENTENCE_TRANSFORMERS:
-            raise ImportError("sentence-transformers not installed. Run: pip install sentence-transformers")
+            raise ImportError("Local embeddings need the [rag-local] extra (sentence-transformers).")
 
         from sentence_transformers import SentenceTransformer
 
         self.model_name = model
-        self.model = SentenceTransformer(model, local_files_only=True)
+        try:
+            # Never download: the model must already be in the local cache.
+            self.model = SentenceTransformer(model, local_files_only=True)
+        except OSError as error:
+            raise ImportError(f"Embedding model {model!r} is not in the local Hugging Face cache. "
+                              "See README: Install, rag-local.") from error
         self.model_info = self.MODELS.get(model, self.MODELS['all-MiniLM-L6-v2'])
 
         # Track usage (free, so just counts)

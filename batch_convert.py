@@ -21,7 +21,11 @@ if (_SRC / "doc2md" / "__init__.py").is_file():
 
 from doc2md import _compat  # noqa: E402
 
-_compat.install(__name__, ["doc2md.batch", "doc2md._deps"])
+# v2 names: batch_convert.DocumentConverter (a patch target; patching it
+# reaches convert() dispatch) and _check_availability.
+_compat.install(__name__, ["doc2md.batch", "doc2md._deps", "doc2md.readers.converter"],
+                exports=["DocumentConverter", "SUPPORTED_EXTENSIONS", "OUTPUT_SUFFIX",
+                         "find_convertible_files", "convert_file", "main"])
 
 if __name__ == '__main__':
     from doc2md.batch import main

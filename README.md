@@ -34,10 +34,13 @@ The default install contains the converters and local OCR only. It does not incl
 | Extra | Adds |
 |-------|------|
 | `rag` | chromadb, BM25 and embedding clients for the desktop RAG tab |
+| `rag-local` | `rag` plus sentence-transformers (and torch), the only local embedding engine |
 | `java` | Tika and Tabula (need a Java runtime) |
 | `web` | Flask, for `python app.py` |
 | `gui` | Drag and drop for the legacy desktop app (also needs Python with Tk) |
 | `dev` | pytest and pyflakes |
+
+The `rag` extra alone has no local embedding engine: its OpenAI client is a cloud provider and stays disabled. For local embeddings install `rag-local`. Its client loads the `all-MiniLM-L6-v2` model with `local_files_only=True` and never downloads at run time, so place the model in the Hugging Face cache once. On a machine allowed to reach Hugging Face, run `python -c "from huggingface_hub import snapshot_download; snapshot_download('sentence-transformers/all-MiniLM-L6-v2')"`. This fetches public model weights only, never documents. Or copy an existing `~/.cache/huggingface/hub/models--sentence-transformers--all-MiniLM-L6-v2` folder. Set `HF_HUB_OFFLINE=1` to make sure nothing is fetched later.
 
 Python 3.14 and newer are not supported yet. The heavy optional dependencies, and next phase's Docling, publish wheels for new Python releases months later, and Homebrew's newest Python lacks Tk.
 

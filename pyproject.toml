@@ -35,13 +35,16 @@ dependencies = [
 [project.optional-dependencies]
 # Retrieval (chromadb pulls onnxruntime). Never in the default install.
 rag = ["chromadb>=0.4.0", "rank-bm25>=0.2.2", "numpy", "openai>=1.0.0", "tiktoken>=0.5.0", "PyYAML>=6.0"]
+# Local embeddings for the RAG tab (pulls torch). The model loads with
+# local_files_only=True and is never downloaded at run time: see the README.
+rag-local = ["lmds-doc2md[rag]", "sentence-transformers>=2.7"]
 # Tika and Tabula need a Java runtime.
 java = ["tika>=2.6.0", "tabula-py>=2.9.0"]
 web = ["flask>=3.0.0"]
 # The legacy desktop app also needs a Python built with Tk.
 gui = ["tkinterdnd2>=0.3.0"]
 dev = ["pytest>=8", "pyflakes>=3"]
-all = ["lmds-doc2md[rag,java,web,gui]"]
+all = ["lmds-doc2md[rag,rag-local,java,web,gui]"]
 
 [project.scripts]
 doc2md = "doc2md.cli:main"

@@ -68,11 +68,29 @@ class ShimModule(types.ModuleType):
         return sorted(names)
 
 
-def install(module_name, sources, aliases=None):
-    """Turn ``sys.modules[module_name]`` into a live re-export of ``sources``."""
+def _wildcard_names(sources):
+    """What ``from <shim> import *`` exports: each source's ``__all__`` if it
+    has one (rag_module's v2 list), else its public non-module names."""
+    names = []
+    for module in sources:
+        public = getattr(module, "__all__", None)
+        if public is None:
+            public = [key for key, value in module.__dict__.items()
+                      if not key.startswith("_") and not isinstance(value, types.ModuleType)]
+        names.extend(name for name in public if name not in names)
+    return names
+
+
+def install(module_name, sources, aliases=None, exports=None):
+    """Turn ``sys.modules[module_name]`` into a live re-export of ``sources``.
+
+    ``exports`` fixes the ``import *`` names (the v2 module's public names);
+    by default they are derived from the sources.
+    """
     module = sys.modules[module_name]
-    for name in sources:
-        importlib.import_module(name)
+    loaded = [importlib.import_module(name) for name in sources]
+    module.__all__ = list(exports) if exports is not None else (
+        _wildcard_names(loaded) + [a for a in (aliases or {}) if not a.startswith("_")])
     module.__class__ = ShimModule
     module._shim_source_names = tuple(sources)
     module._shim_aliases = dict(aliases or {})
