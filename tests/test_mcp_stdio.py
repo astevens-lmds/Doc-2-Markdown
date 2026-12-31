@@ -315,3 +315,19 @@ def test_nonregular_overwrite_returns_output_exists(tmp_path):
                         error="OUTPUT_EXISTS")
         assert (root / "folder.md" / "keep").read_text() == "keep"
         assert (root / "link.md").is_symlink() and (root / "pipe.md").is_fifo()
+
+
+@pytest.mark.skipif(not shutil.which("tesseract"), reason="needs Tesseract")
+def test_progress_is_strictly_increasing_across_30_pages(tmp_path):
+    root = tmp_path / "cases"
+    root.mkdir()
+    make_pdf(root / "long.pdf", count=30)
+    with session(tmp_path) as client:
+        result = client.call("convert_document", path="long.pdf", mode="force_ocr")
+        assert result["status"] == "done" and result["files"][0]["page_count"] == 30
+        events = client.progress
+        assert len(events) >= 3
+        assert len({e["total"] for e in events}) == 1
+        assert all(a["progress"] < b["progress"] for a, b in zip(events, events[1:]))
+        assert events[-1]["progress"] == events[-1]["total"]
+        assert events[-1]["message"] == "done"

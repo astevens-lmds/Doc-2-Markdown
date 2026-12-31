@@ -89,7 +89,7 @@ class JobStore:
             db.execute("""INSERT INTO jobs(id,spec,status,owner,owner_start,started,updated,total)
                           VALUES(?,?,'queued',?,?,?,?,?)""",
                        (job_id, json.dumps(spec), os.getpid(), psutil.Process().create_time(),
-                        now, now, len(spec["items"])))
+                        now, now, len(spec["items"]) if spec.get("folder") else 100))
         return job_id
 
     def row(self, job_id, policy=None):
@@ -128,7 +128,7 @@ class JobStore:
 
     def resume(self, job_id):
         with self.connect() as db:
-            changed = db.execute("""UPDATE jobs SET status='queued',owner=?,owner_start=?,cancel=0,error=NULL,updated=?
+            changed = db.execute("""UPDATE jobs SET status='queued',owner=?,owner_start=?,current=0,cancel=0,error=NULL,updated=?
                                     WHERE id=? AND status IN ('cancelled','interrupted','error')""",
                                  (os.getpid(), psutil.Process().create_time(), time.time(), job_id))
             if not changed.rowcount:
@@ -143,9 +143,10 @@ class JobStore:
         with self.connect() as db:
             return bool(db.execute("SELECT cancel FROM jobs WHERE id=?", (job_id,)).fetchone()[0])
 
-    def update(self, job_id, status, current=0, total=1, error=None):
+    def update(self, job_id, status, current=None, total=None, error=None):
         with self.connect() as db:
-            db.execute("""UPDATE jobs SET status=?,current=?,total=?,updated=?,error=?
+            db.execute("""UPDATE jobs SET status=?,current=coalesce(?,current),
+                          total=coalesce(?,total),updated=?,error=?
                           WHERE id=? AND status IN ('queued','running')""",
                        (status, current, total, time.time(), error, job_id))
 
@@ -206,17 +207,25 @@ def _run(store, job_id, policy, egress, owner):
     try:
         spec = store.row(job_id, policy)["spec"]
         completed = store.results(job_id)
-        total = len(spec["items"])
+        folder = bool(spec.get("folder"))
+        total = len(spec["items"]) if folder else 100
+        last = 0
+
+        def progress(event):
+            nonlocal last
+            # Readers can change units or restart numbering between phases.
+            # Leave completion for the durable result, after publication.
+            value = min(99, int(event.fraction * 100))
+            if not folder and value > last:
+                store.update(job_id, "running", value, total)
+                last = value
+
         errors = []
         for idx, item in enumerate(spec["items"]):
             token.raise_if_cancelled()
             if idx in completed and completed[idx]["status"] != "error":
                 continue
             store.update(job_id, "running", idx, total)
-
-            def progress(event):
-                if not spec.get("folder"):
-                    store.update(job_id, "running", event.current, event.total)
 
             try:
                 if item.get("error") == "OUTPUT_EXISTS":
@@ -232,7 +241,10 @@ def _run(store, job_id, policy, egress, owner):
                 errors.append(error_code(exc))
                 result, markdown = {"status": "error", "error_code": errors[-1]}, None
             store.complete(job_id, idx, result, markdown)
-        store.update(job_id, "error" if errors else "done", total, total, errors[0] if errors else None)
+        if errors and not folder:
+            store.update(job_id, "error", error=errors[0])
+        else:
+            store.update(job_id, "error" if errors else "done", total, total, errors[0] if errors else None)
     except Cancelled:
         store.update(job_id, "cancelled")
     except Exception as exc:

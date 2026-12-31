@@ -121,17 +121,20 @@ class Service:
         if "folder" in args:
             return self.job(policy, job_id)
         deadline = time.monotonic() + args["wait_seconds"]
-        notify = 0
+        notify, last = 0, -1
         while time.monotonic() < deadline:
             row = self.store.row(job_id)
             now = time.monotonic()
-            if now >= notify:
+            if row["current"] > last and (now >= notify or row["status"] == "done"):
+                last = row["current"]
                 await ctx.session.report_progress(row["current"], row["total"], row["status"])
                 notify = now + .5
             if row["status"] not in ACTIVE:
                 break
             await asyncio.sleep(.08)
         data = self.job(policy, job_id, files=True)
+        if data["status"] == "done" and last < 100:
+            await ctx.session.report_progress(100, 100, "done")
         if data["status"] == "done" and args["return_content"] != "none":
             cap = args["max_inline_chars"]
             if args["return_content"] == "summary":
