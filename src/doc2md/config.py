@@ -3,6 +3,10 @@
 Moved from pdf_to_markdown.py. ``DOC2MD_DATA_DIR`` wins; otherwise a source
 checkout keeps its data beside ``pdf_to_markdown.py`` exactly as before, and an
 installed package uses the platform data directory.
+
+``DATA_DIR`` is the single data root: settings, usage, the Flask app's jobs
+and logs all derive from it. Importing this module creates nothing; the
+directory is made (0700) by the first writer.
 """
 import ipaddress
 import json
@@ -31,11 +35,21 @@ def _default_data_dir():
 # When running from a read-only location (e.g. a mounted .dmg app bundle),
 # the launcher sets DOC2MD_DATA_DIR to a writable path; otherwise fall back
 # to the source directory (dev mode).
-_DATA_DIR = Path(os.environ.get("DOC2MD_DATA_DIR") or _default_data_dir())
-_DATA_DIR.mkdir(parents=True, exist_ok=True)
-CONFIG_FILE = _DATA_DIR / "config.json"
-USAGE_FILE = _DATA_DIR / "usage.json"
-PROMPTS_FILE = _DATA_DIR / "custom_prompts.json"
+DATA_DIR = Path(os.environ.get("DOC2MD_DATA_DIR") or _default_data_dir())
+_DATA_DIR = DATA_DIR  # v2 name, still used by the desktop app
+CONFIG_FILE = DATA_DIR / "config.json"
+USAGE_FILE = DATA_DIR / "usage.json"
+PROMPTS_FILE = DATA_DIR / "custom_prompts.json"
+JOBS_DIR = DATA_DIR / "jobs"
+LOGS_DIR = DATA_DIR / "logs"
+
+
+def ensure_data_dir(folder=None):
+    """Create a data folder on first write (never at import or conversion)."""
+    folder = Path(folder or DATA_DIR)
+    if not folder.is_dir():
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return folder
 
 def setup_java_environment(config):
     """Setup Java environment for Tika and Tabula."""
@@ -157,6 +171,7 @@ def load_config():
 
 def save_config(config):
     """Save configuration to file."""
+    ensure_data_dir(CONFIG_FILE.parent)
     with tempfile.TemporaryDirectory(dir=CONFIG_FILE.parent) as stage:
         staged = Path(stage) / CONFIG_FILE.name
         staged.write_text(json.dumps(config, indent=4), encoding="utf-8")
@@ -187,6 +202,7 @@ def load_usage():
 
 def save_usage(usage):
     """Save usage tracking data."""
+    ensure_data_dir(USAGE_FILE.parent)
     with open(USAGE_FILE, 'w') as f:
         json.dump(usage, f, indent=4)
 

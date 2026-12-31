@@ -7,10 +7,17 @@ This shim is removed in v4.0.
 import sys
 from pathlib import Path
 
-try:
-    import doc2md  # noqa: F401
-except ImportError:  # running from a source checkout or the app bundle
-    sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+# Prefer the package beside this file. A wheel of another version installed in
+# the same interpreter would otherwise supply the code and a different data
+# folder (settings from one place, jobs from another).
+_SRC = Path(__file__).resolve().parent / "src"
+if (_SRC / "doc2md" / "__init__.py").is_file():
+    _loaded = sys.modules.get("doc2md")
+    if _loaded is not None and Path(getattr(_loaded, "__file__", "") or "").resolve().parent != _SRC / "doc2md":
+        raise ImportError(f"A different doc2md is already imported ({_loaded.__file__}). "
+                          f"Start this checkout's app in a fresh interpreter.")
+    if str(_SRC) not in sys.path[:1]:
+        sys.path.insert(0, str(_SRC))
 
 from doc2md import _compat  # noqa: E402
 

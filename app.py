@@ -15,16 +15,16 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from werkzeug.utils import secure_filename
 from pdf_to_markdown import (
-    ClientFactory, DocumentConverter, ProviderError, PROVIDERS, check_dependencies,
-    cloud_allowed, cloud_model, load_config, load_usage, local_url, provider_json, provider_models,
-    save_config,
+    ClientFactory, DocumentConverter, JOBS_DIR, LOGS_DIR, ProviderError, PROVIDERS, check_dependencies,
+    cloud_allowed, cloud_model, ensure_data_dir, load_config, load_usage, local_url, provider_json,
+    provider_models, save_config,
 )
 
 app = Flask(__name__, static_folder=None, template_folder="frontend")
 SESSION_TOKEN = secrets.token_urlsafe(32)
 CONFIG_LOCK = threading.Lock()
-TEMP_DIR = Path(os.environ.get("DOC2MD_DATA_DIR") or Path(__file__).parent) / "jobs"
-TEMP_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+# Jobs, logs and settings share one data root (doc2md.config.DATA_DIR).
+TEMP_DIR = ensure_data_dir(JOBS_DIR)
 
 
 def _local_host(host):
@@ -64,8 +64,7 @@ def local_headers(response):
 # Persistent log file. Lives next to the rest of the user data so it
 # survives across app launches and is visible whether you ran from
 # /Applications, a DMG mount, or a source checkout.
-LOG_DIR = Path(os.environ.get("DOC2MD_DATA_DIR") or Path(__file__).parent) / "logs"
-LOG_DIR.mkdir(parents=True, exist_ok=True)
+LOG_DIR = ensure_data_dir(LOGS_DIR)
 LOG_FILE = LOG_DIR / "events.log"
 
 
@@ -215,11 +214,19 @@ def _save_job(state):
 
 
 def restore_jobs():
-    """Rebuild the in-memory index at startup, including pre-index outputs."""
-    days = load_config()["retention_days"]
-    if type(days) is not int or not 1 <= days <= 365:
-        raise ValueError("Invalid job retention setting")
-    cutoff = time.time() - days * 86400
+    """Rebuild the in-memory index at startup, including pre-index outputs.
+
+    Expiry uses the retention the user saved. If the settings cannot be read,
+    nothing is deleted this time: a wrong default must never expire jobs.
+    """
+    try:
+        days = load_config()["retention_days"]
+        if type(days) is not int or not 1 <= days <= 365:
+            raise ValueError("Invalid job retention setting")
+        cutoff = time.time() - days * 86400
+    except ValueError:
+        app.logger.warning("Settings unreadable; jobs kept until retention can be checked")
+        cutoff = None
     for directory in TEMP_DIR.iterdir():
         if (directory.is_symlink() or not directory.is_dir()
                 or not re.fullmatch("[a-f0-9]{32}", directory.name)):
@@ -229,7 +236,7 @@ def restore_jobs():
                      if not (directory / name).is_symlink() and (directory / name).is_file()}
             if not files:
                 continue
-            if max(p.stat().st_mtime for p in files.values()) < cutoff:
+            if cutoff is not None and max(p.stat().st_mtime for p in files.values()) < cutoff:
                 shutil.rmtree(directory)
                 continue
             state = {}
