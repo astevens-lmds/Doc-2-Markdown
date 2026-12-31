@@ -368,3 +368,48 @@ def test_fixtures_publish_relative_to_a_held_folder(tmp_path, monkeypatch):
     assert sorted(p.name for p in held.iterdir()) == sorted(f.name for f in synthetic.FIXTURES)
     assert (held / "note_txt" / "note.txt").read_text() == synthetic.TXT_BODY
     assert {mode(p) for p in held.rglob("*") if p.is_file()} == {0o600}
+
+
+# --- PR #12 review, blocker 4: the benchmark never touches existing files ----------------
+
+def test_bench_writes_only_into_a_fresh_private_run_folder(tmp_path, capsys):
+    import os
+    from doc2md.lab import bench
+    out = tmp_path / "bench"
+    out.mkdir()
+    canary = out / "synthetic-text-1.pdf"
+    canary.write_text("unrelated canary")
+    referent = tmp_path / "referent.txt"
+    referent.write_text("referent")
+    (out / "out-text").mkdir()
+    (out / "out-text" / "synthetic-text-1.md").symlink_to(referent)
+    code, text, err = run(capsys, "lab", "bench", out, "--kind", "text", "--text-pages", "1", "--json")
+    assert code == 0, err
+    rows = json.loads(text)
+    assert rows[0]["exit_code"] == 0
+    assert canary.read_text() == "unrelated canary"
+    assert (out / "out-text" / "synthetic-text-1.md").is_symlink() and referent.read_text() == "referent"
+    first = Path(rows[0]["folder"])
+    assert first.parent == out.resolve() and mode(first) == 0o700 and str(first) in err
+    assert (first / "synthetic-text-1.pdf").is_file() and (first / "out-text" / "synthetic-text-1.md").is_file()
+    code, text, _ = run(capsys, "lab", "bench", out, "--kind", "text", "--text-pages", "1", "--json")
+    assert code == 0 and Path(json.loads(text)[0]["folder"]) != first  # every run gets its own folder
+
+    # --reuse reads an existing synthetic PDF in OUT, never writes it, and refuses links.
+    canary.unlink()
+    bench.build("text", 1, canary)
+    digest = hashlib.sha256(canary.read_bytes()).hexdigest()
+    code, text, _ = run(capsys, "lab", "bench", out, "--kind", "text", "--text-pages", "1", "--reuse", "--json")
+    assert code == 0 and json.loads(text)[0]["exit_code"] == 0
+    assert hashlib.sha256(canary.read_bytes()).hexdigest() == digest
+    os.link(canary, tmp_path / "second-name.pdf")
+    code, _, err = run(capsys, "lab", "bench", out, "--kind", "text", "--text-pages", "1", "--reuse")
+    assert code == 1 and "regular, single-link" in err
+    (tmp_path / "second-name.pdf").unlink()
+    canary.unlink()
+    canary.symlink_to(referent)
+    code, _, err = run(capsys, "lab", "bench", out, "--kind", "text", "--text-pages", "1", "--reuse")
+    assert code == 1 and "regular, single-link" in err and referent.read_text() == "referent"
+    with pytest.raises(ValueError):
+        bench.bench(REPO / "bench-out", ("text",), {"text": 1})
+    assert not (REPO / "bench-out").exists()

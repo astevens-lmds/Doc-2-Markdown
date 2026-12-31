@@ -181,7 +181,7 @@ doc2md inspect record.pdf                                  # pages, scanned shar
 doc2md convert record.pdf -o converted/ --split-pages 500  # volumes + index
 doc2md convert record.pdf -o converted/                    # after a crash or Ctrl-C: resumes
 doc2md checkpoints list                                    # saved page checkpoints
-doc2md lab bench /tmp/bench --kind text --kind scanned      # synthetic throughput benchmark
+doc2md lab bench /tmp/bench --kind text --kind scanned      # synthetic benchmark, in a new run folder
 ```
 
 AI, vision, Tika and image extraction still use the whole-document reader (their AI chunks keep their own checkpoints).

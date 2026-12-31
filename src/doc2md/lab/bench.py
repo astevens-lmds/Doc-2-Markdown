@@ -1,19 +1,24 @@
 """Large-record benchmark: synthetic big PDFs, timed through the real CLI.
 
-``doc2md lab bench OUT`` writes synthetic PDFs (text, scanned, mixed) into a
-new folder outside any git repository, converts each one with ``doc2md
+``doc2md lab bench OUT`` creates a fresh private run folder inside ``OUT``
+(``OUT/bench-<time>-<random>``, which must be outside any git repository),
+writes synthetic PDFs (text, scanned, mixed) there, converts each one with ``doc2md
 convert`` in a child process and reports wall time, pages per second, peak
 resident memory of the whole process tree (the CLI and its page workers),
 peak disk use of the output and checkpoint folders, and the time to the first
 progress line. Every document is invented: placeholder names, a synthetic
 Bates prefix (``SYN``) and boilerplate visit notes. Nothing leaves the
-machine.
+machine, and no file that existed before the run is ever written: every
+output goes into the new run folder. ``reuse`` reads existing synthetic PDFs
+from ``OUT`` (regular, single-link files only) without changing them.
 """
 from __future__ import annotations
 
 import json
 import os
 import re
+import secrets
+import stat
 import subprocess
 import sys
 import threading
@@ -104,13 +109,12 @@ def _disk(paths):
 def run_cli(source: Path, out: Path, extra=(), data_dir: Path | None = None, env=None) -> dict:
     """Convert ``source`` with the CLI in a child process and measure it."""
     import psutil
-    out.mkdir(parents=True, exist_ok=True)
+    os.mkdir(out, 0o700)  # a new folder: the conversion never meets an existing file
     target = out / (source.stem + ".md")
     environment = dict(os.environ if env is None else env)
     if data_dir is not None:
         environment["DOC2MD_DATA_DIR"] = str(data_dir)
-    command = [sys.executable, "-m", "doc2md", "-v", "convert", str(source), "-o", str(target),
-               "--overwrite", *extra]
+    command = [sys.executable, "-m", "doc2md", "-v", "convert", str(source), "-o", str(target), *extra]
     started = time.monotonic()
     child = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=environment)
     process = psutil.Process(child.pid)
@@ -148,23 +152,58 @@ def run_cli(source: Path, out: Path, extra=(), data_dir: Path | None = None, env
                 output_mb=round(_disk([out]) / 2**20, 2), stderr_tail=tail)
 
 
-def bench(out: Path, kinds=KINDS, pages=None, extra=(), dpi=200, reuse=False) -> list:
-    """Build each synthetic PDF in ``out`` (unless it exists and ``reuse``) and time it."""
+def new_run_folder(out: Path) -> Path:
+    """Create ``out`` (0700) if needed and a fresh, exclusive 0700 run folder inside it."""
     from .snapshot import ensure_outside_repository, make_private_dirs
     out = Path(out).expanduser().resolve()
     ensure_outside_repository(out)
     make_private_dirs(out)
+    if not stat.S_ISDIR(os.lstat(out).st_mode):
+        raise ValueError(f"Not a folder: {out}")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    while True:
+        folder = out / f"bench-{stamp}-{secrets.token_hex(3)}"
+        try:
+            os.mkdir(folder, 0o700)
+            return folder
+        except FileExistsError:
+            continue
+
+
+def reusable_fixture(path: Path) -> Path:
+    """An existing synthetic PDF to read: a regular, single-link file of ours, never a link."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        raise ValueError(f"--reuse: {path.name} not found in the output folder") from None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+        raise ValueError(f"--reuse: {path.name} must be a regular, single-link file you own")
+    return path
+
+
+def bench(out: Path, kinds=KINDS, pages=None, extra=(), dpi=200, reuse=False) -> list:
+    """Build each synthetic PDF in a fresh run folder inside ``out`` and time it.
+
+    With ``reuse`` the PDFs are read from ``out`` itself (validated, never written).
+    Each row's ``folder`` is the run folder.
+    """
     pages = pages or {"text": 3000, "scanned": 300, "mixed": 1000}
+    counts = {kind: pages[kind] if isinstance(pages, dict) else int(pages) for kind in kinds}
+    out = Path(out).expanduser().resolve()
+    sources = {kind: reusable_fixture(out / f"synthetic-{kind}-{counts[kind]}.pdf") for kind in kinds} if reuse else {}
+    folder = new_run_folder(out)
     rows = []
     for kind in kinds:
-        count = pages[kind] if isinstance(pages, dict) else int(pages)
-        source = out / f"synthetic-{kind}-{count}.pdf"
-        if not (reuse and source.is_file()):
-            build(kind, count, source, dpi=dpi)
-        data = out / f"data-{kind}"
-        result = run_cli(source, out / f"out-{kind}", extra=extra, data_dir=data)
+        count = counts[kind]
+        source = sources.get(kind)
+        if source is None:
+            source = build(kind, count, folder / f"synthetic-{kind}-{count}.pdf", dpi=dpi)
+        data = folder / f"data-{kind}"
+        os.mkdir(data, 0o700)
+        result = run_cli(source, folder / f"out-{kind}", extra=extra, data_dir=data)
         result.update(kind=kind, pages=count, source_mb=round(source.stat().st_size / 2**20, 1),
-                      pages_per_s=round(count / result["seconds"], 2) if result["seconds"] else None)
+                      pages_per_s=round(count / result["seconds"], 2) if result["seconds"] else None,
+                      folder=str(folder))
         rows.append(result)
     return rows
 
@@ -184,6 +223,6 @@ if __name__ == "__main__":  # python -m doc2md.lab.bench OUT [kind=pages ...]
     folder = Path(sys.argv[1])
     spec = dict(arg.split("=") for arg in sys.argv[2:] if "=" in arg)
     kinds = tuple(spec) or KINDS
-    rows = bench(folder, kinds, {k: int(v) for k, v in spec.items()} or None, reuse=True)
+    rows = bench(folder, kinds, {k: int(v) for k, v in spec.items()} or None)
     print(format_rows(rows))
     print(json.dumps(rows, indent=1))

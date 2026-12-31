@@ -298,6 +298,8 @@ def cmd_lab_bench(args):
                            dpi=args.dpi, reuse=args.reuse)
     except (OSError, ValueError) as error:
         return _error(str(error))
+    if rows:
+        print(f"Run folder: {rows[0]['folder']}", file=sys.stderr)
     print(json.dumps(rows) if args.json else bench.format_rows(rows))
     return EXIT_OK if all(row["exit_code"] in (0, 3) for row in rows) else EXIT_FAILED
 
@@ -429,7 +431,8 @@ def build_parser():
     _add_conversion_options(p)
     p.set_defaults(func=cmd_lab_snapshot)
     p = labsub.add_parser("bench", help="Benchmark large synthetic PDFs (text, scanned, mixed) via the CLI")
-    p.add_argument("out", help="Folder outside any git repository for the synthetic PDFs and outputs")
+    p.add_argument("out", help="Folder outside any git repository; each run writes only into a new "
+                               "bench-<time>-<random> folder inside it")
     p.add_argument("--kind", action="append", choices=["text", "scanned", "mixed"],
                    help="Which documents (repeatable; default all three)")
     p.add_argument("--text-pages", type=int, default=3000)
@@ -437,7 +440,8 @@ def build_parser():
     p.add_argument("--mixed-pages", type=int, default=1000)
     p.add_argument("--dpi", type=int, default=200, help="Scan resolution of synthetic scanned pages")
     p.add_argument("--workers", type=int, help="Pass --workers to doc2md convert")
-    p.add_argument("--reuse", action="store_true", help="Reuse synthetic PDFs already in OUT")
+    p.add_argument("--reuse", action="store_true",
+                   help="Read synthetic PDFs already in OUT (regular, single-link files; never changed)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_lab_bench)
     p = labsub.add_parser("score", help="Summarise a snapshot; with --against, gate on regressions")
