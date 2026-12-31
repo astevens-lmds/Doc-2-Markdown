@@ -3,7 +3,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**Version 2.4.2 · Internal firm use only.** Convert PDF, DOCX, TXT, MSG, EML, EPUB and MOBI documents to Markdown on this computer.
+**Version 2.4.3 · Internal firm use only.** Convert PDF, DOCX, TXT, MSG, EML, EPUB and MOBI documents to Markdown on this computer.
 
 ## Local processing
 
@@ -40,7 +40,7 @@ Direct launches store settings, logs and jobs in the source directory unless `DO
 python pdf_to_markdown.py
 ```
 
-This launches the desktop GUI where you can drag & drop files or browse to select them.
+Drag files into the desktop app or browse to select them. Configure the local endpoint, model and acknowledgement in web Settings before launching the desktop app. Desktop reruns create numbered files such as `report (2).md` unless **Skip Existing** is selected.
 
 ### Batch Processing (CLI)
 
@@ -48,14 +48,14 @@ This launches the desktop GUI where you can drag & drop files or browse to selec
 python batch_convert.py ./pdfs --recursive --output ./markdown --workers 4
 ```
 
-Convert an entire directory of documents in parallel.
+Without `--output`, results go under `<input_dir>/markdown/`. Recursive conversion preserves relative folders and ignores the output tree. Existing destinations are skipped with a message. Conflicting planned names and aliases to input files stop the batch before conversion. Use `--dry-run` to inspect the plan. Safe publication requires a destination filesystem that supports hard links.
 
 ### Supported Input Formats
 
 | Format | Extension | Notes |
 |--------|-----------|-------|
 | PDF | `.pdf` | Native text + OCR for scanned |
-| Word | `.docx` | Extracts paragraphs and headings |
+| Word | `.docx` | Preserves paragraphs, headings and tables |
 | Plain Text | `.txt` | Direct conversion |
 | Email | `.msg`, `.eml` | Extracts headers and message body |
 | eBook | `.epub`, `.mobi` | Chapter-aware conversion |

@@ -5,6 +5,15 @@ All notable changes to PDF-MD Converter will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.3] - 2026-12-31 — Phase 0.1 review fixes
+
+- Batch conversion writes to `<input_dir>/markdown/` by default, skips existing targets and records elapsed time for partial results. Final publication protects files created during conversion. Desktop reruns use numbered names and web uploads have separate job folders.
+- Blank PDF pages retain page numbering and no longer trigger partial results or disable AI cleanup. Empty OCR on visible content raises a warning. Failed pages and skipped AI passes are reported.
+- Local AI requires a one-time confirmation for the endpoint in web Settings. Cloud-tagged names and Ollama models reporting remote inference are blocked. A forwarding proxy can still appear local.
+- Web history survives restarts. Startup removes expired jobs and checkpoints after seven days by default. Settings allows 1–365 days. Individual and bulk deletion leave active jobs alone. Previews load from disk on demand.
+- DOCX tables appear in document order. Unreadable EPUB items and errors extracting PDF tables or images produce warnings.
+- Two changes from 2.4.2 affect existing workflows. Configure providers, endpoints and models in web Settings. With AI enabled, mixed uploads reject DOCX, TXT, EML, MSG and MOBI files individually. Turn AI off to convert these formats locally.
+
 ## [2.4.2] - 2026-12-31 — Local conversion safety patch
 
 - AI starts off. Optional local inference accepts only loopback OpenAI-compatible endpoints. Cloud clients and embeddings require an explicit process-level opt-in.

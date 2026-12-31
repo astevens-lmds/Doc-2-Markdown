@@ -4,7 +4,7 @@ A comprehensive desktop application to convert PDF files to Markdown format.
 Features: AI enhancement, OCR, table detection, multiple export formats, drag & drop.
 """
 
-__version__ = "2.4.2"
+__version__ = "2.4.3"
 __version_date__ = "2026-12-31"
 
 import threading
