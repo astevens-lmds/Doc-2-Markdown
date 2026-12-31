@@ -109,7 +109,7 @@ class DocumentConverter(PdfReader, DocxReader, TextReader, EmailReader, EbookRea
         input_hash = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
         store = checkpoint_store
-        if store is None and checkpoint_dir:
+        if store is None and checkpoint_dir and str(checkpoint_dir).strip():
             store = FileCheckpointStore(checkpoint_dir)
         if store is not None:
             try:

@@ -85,10 +85,12 @@ class ConvertOptions:
                    "detect_headers": "detect_headers", "include_metadata": "include_metadata",
                    "wrap_xml": "wrap_xml"}
         values = {}
-        if kwargs.get("checkpoint_dir") is not None:
+        folder = kwargs.pop("checkpoint_dir", None)
+        # v2 treated a falsy checkpoint_dir as "no checkpoints"; an empty
+        # string never means the working directory.
+        if folder is not None and not (isinstance(folder, (str, bytes)) and not folder.strip()):
             from .checkpoints import FileCheckpointStore
-            values["checkpoint_store"] = FileCheckpointStore(kwargs.pop("checkpoint_dir"))
-        kwargs.pop("checkpoint_dir", None)
+            values["checkpoint_store"] = FileCheckpointStore(folder)
         use_tables, use_tabula = kwargs.pop("use_tables", True), kwargs.pop("use_tabula", False)
         values["tables"] = "off" if not use_tables else "tabula" if use_tabula else "auto"
         for key, value in kwargs.items():

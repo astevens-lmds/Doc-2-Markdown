@@ -4,6 +4,7 @@ convert() must not create the data folder, persist checkpoints or leave
 staging files, including when a local AI cleanup is cancelled. Checkpoints go
 only to a caller-owned store; the legacy file store stages privately.
 """
+import dataclasses
 import json
 import os
 import stat
@@ -159,3 +160,60 @@ def test_legacy_checkpoint_dir_keeps_the_v2_layout(tmp_path, local_ai):
     assert sorted(p.name for p in (tmp_path / "job").iterdir()) == ["checkpoint.json"]
     legacy = doc2md.ConvertOptions.from_legacy(checkpoint_dir=tmp_path / "job")
     assert isinstance(legacy.checkpoint_store, checkpoints.FileCheckpointStore)
+
+
+# --- PR #9 re-review, high 8: the legacy adapter and the file store -----------------
+
+def test_empty_legacy_checkpoint_dir_is_disabled_not_the_working_directory(tmp_path, monkeypatch, local_ai):
+    source = long_pdf(tmp_path / "in")
+    work = tmp_path / "cwd"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    legacy = doc2md.ConvertOptions.from_legacy(checkpoint_dir="")
+    assert legacy.checkpoint_store is None
+    doc2md.convert(source, dataclasses.replace(legacy, ai=doc2md.AiOptions(model="llama-local")))
+    assert list(work.iterdir()) == []
+    # The store itself refuses an empty folder name.
+    for empty in ("", "  "):
+        with pytest.raises(ValueError):
+            checkpoints.FileCheckpointStore(empty)
+    converter = core.DocumentConverter()
+    converter._run_ai_chunks(["one", "two"], core.LocalClient(), "m", checkpoint_dir="")
+    assert list(work.iterdir()) == []
+
+
+def test_file_store_refuses_a_linked_folder(tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (tmp_path / "job").symlink_to(elsewhere, target_is_directory=True)
+    store = checkpoints.FileCheckpointStore(tmp_path / "job")
+    with pytest.raises(ValueError):
+        store.save({"parts": ["private text"]})
+    assert list(elsewhere.iterdir()) == []
+    (elsewhere / "checkpoint.json").write_text(json.dumps({"parts": ["planted"]}))
+    assert store.load() is None
+
+
+def test_file_store_pins_its_folder(tmp_path):
+    folder = tmp_path / "job"
+    store = checkpoints.FileCheckpointStore(folder)
+    store.save({"parts": ["first"]})
+    # The folder is swapped for a link after the store pinned it.
+    folder.rename(tmp_path / "job-original")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    folder.symlink_to(elsewhere, target_is_directory=True)
+    store.save({"parts": ["second"]})
+    assert list(elsewhere.iterdir()) == []
+    assert json.loads((tmp_path / "job-original" / "checkpoint.json").read_text()) == {"parts": ["second"]}
+    assert store.load() == {"parts": ["second"]}
+    store.close()
+
+
+def test_file_store_refuses_a_shared_folder(tmp_path):
+    folder = tmp_path / "job"
+    folder.mkdir()
+    os.chmod(folder, 0o777)
+    with pytest.raises(ValueError):
+        checkpoints.FileCheckpointStore(folder).save({"parts": ["x"]})
+    assert list(folder.iterdir()) == []
