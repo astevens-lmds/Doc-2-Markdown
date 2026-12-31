@@ -1,0 +1,30 @@
+{
+  "fixture": "failed_ocr_pdf",
+  "source": "fax.pdf",
+  "options": {},
+  "error": null,
+  "status": "partial",
+  "pages": [
+    "failed"
+  ],
+  "warnings": [
+    "Page 1: local OCR failed (TimeoutError)."
+  ],
+  "structure": {
+    "headings": 0,
+    "list_items": 0,
+    "table_rows": 0,
+    "page_markers": 1
+  },
+  "min": {
+    "recall": 1.0,
+    "order": 1.0
+  },
+  "max": {
+    "dup": 0.0,
+    "replacement_chars": 0
+  },
+  "contains": [
+    "[Page 1 extraction failed. Review the original.]"
+  ]
+}

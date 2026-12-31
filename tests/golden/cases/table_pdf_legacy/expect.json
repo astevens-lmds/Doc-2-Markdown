@@ -1,0 +1,30 @@
+{
+  "fixture": "table_pdf_legacy",
+  "source": "billing.pdf",
+  "options": {
+    "use_pymupdf4llm": false
+  },
+  "error": null,
+  "status": "ok",
+  "pages": [
+    "ok"
+  ],
+  "warnings": [],
+  "structure": {
+    "headings": 1,
+    "list_items": 0,
+    "table_rows": 3,
+    "page_markers": 1
+  },
+  "min": {
+    "recall": 1.0,
+    "order": 1.0
+  },
+  "max": {
+    "dup": 0.66,
+    "replacement_chars": 0
+  },
+  "known_issues": [
+    "pdfplumber table is appended after the page text, so the table words appear twice (dup); Phase 3 replaces this path."
+  ]
+}

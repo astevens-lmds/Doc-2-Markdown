@@ -1,0 +1,29 @@
+{
+  "fixture": "all_blank_pdf",
+  "source": "blank.pdf",
+  "options": {},
+  "error": null,
+  "status": "ok",
+  "pages": [
+    "blank",
+    "blank"
+  ],
+  "warnings": [],
+  "structure": {
+    "headings": 0,
+    "list_items": 0,
+    "table_rows": 0,
+    "page_markers": 2
+  },
+  "min": {
+    "recall": 1.0,
+    "order": 1.0
+  },
+  "max": {
+    "dup": 0.0,
+    "replacement_chars": 0
+  },
+  "absent": [
+    "extraction failed"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "fixture": "note_eml",
+  "source": "request.eml",
+  "options": {},
+  "error": null,
+  "status": "ok",
+  "pages": [],
+  "warnings": [],
+  "structure": {
+    "headings": 1,
+    "list_items": 0,
+    "table_rows": 0,
+    "page_markers": 0
+  },
+  "min": {
+    "recall": 1.0,
+    "order": 1.0
+  },
+  "max": {
+    "dup": 0.0,
+    "replacement_chars": 0
+  }
+}
