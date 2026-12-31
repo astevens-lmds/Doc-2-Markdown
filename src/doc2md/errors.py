@@ -12,6 +12,12 @@ class DocumentNotFound(Doc2MdError, FileNotFoundError):
     code = "NOT_FOUND"
 
 
+class SourceUnreadable(Doc2MdError, OSError):
+    """The source exists but cannot be read, or changed while it was converted."""
+
+    code = "UNREADABLE"
+
+
 class UnsupportedFormat(Doc2MdError, ValueError):
     code = "UNSUPPORTED_FORMAT"
 

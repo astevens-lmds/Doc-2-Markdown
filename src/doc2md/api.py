@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Callable, Optional
 
 from .errors import (
     Cancelled, CloudDisabled, ConversionFailed, CorruptDocument, Doc2MdError, DocumentNotFound,
-    EncryptedDocument, InvalidOptions, MissingDependency, UnsupportedFormat,
+    EncryptedDocument, InvalidOptions, MissingDependency, SourceUnreadable, UnsupportedFormat,
 )
 from .options import ConvertOptions
 from .progress import CancelToken, ProgressEvent
@@ -27,20 +28,54 @@ _METHODS = {".docx": "python-docx", ".txt": "text", ".msg": "extract-msg", ".eml
             ".epub": "ebooklib", ".mobi": "mobi"}
 
 
-def _source_info(path: Path, page_count=None) -> SourceInfo:
-    digest = hashlib.sha256()
-    with open(path, "rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
+class _Fingerprint:
+    """SHA-256 and size from one read of the source, plus its stat signature."""
+
+    def __init__(self, path: Path):
+        digest, size = hashlib.sha256(), 0
+        try:
+            with open(path, "rb") as stream:
+                before = os.fstat(stream.fileno())
+                for block in iter(lambda: stream.read(1 << 20), b""):
+                    digest.update(block)
+                    size += len(block)
+        except FileNotFoundError as error:
+            raise DocumentNotFound(f"File not found: {path}") from error
+        except IsADirectoryError as error:
+            raise DocumentNotFound(f"Not a file: {path}") from error
+        except OSError as error:
+            raise SourceUnreadable(f"Cannot read {path.name}: {error.strerror or type(error).__name__}") from error
+        self.sha256, self.size = digest.hexdigest(), size
+        self.signature = self._signature(before)
+
+    @staticmethod
+    def _signature(st):
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+    def check_unchanged(self, path: Path):
+        """The readers saw the bytes that were hashed, or this raises."""
+        try:
+            now = self._signature(os.stat(path))
+        except OSError as error:
+            raise SourceUnreadable(f"{path.name} was moved or removed during conversion") from error
+        if now != self.signature or self.size != self.signature[2]:
+            raise SourceUnreadable(f"{path.name} changed during conversion. Convert it again.")
+
+
+def _source_info(path: Path, fingerprint: _Fingerprint, page_count=None) -> SourceInfo:
     return SourceInfo(path=str(path), name=path.name, format=path.suffix.lower().lstrip("."),
-                      size_bytes=path.stat().st_size, sha256=digest.hexdigest(), page_count=page_count)
+                      size_bytes=fingerprint.size, sha256=fingerprint.sha256, page_count=page_count)
 
 
 def _check_source(path) -> Path:
     path = Path(path)
-    if not path.exists():
+    try:
+        exists, is_file = path.exists(), path.is_file()
+    except OSError as error:
+        raise SourceUnreadable(f"Cannot read {path.name}") from error
+    if not exists:
         raise DocumentNotFound(f"File not found: {path}")
-    if not path.is_file():
+    if not is_file:
         raise DocumentNotFound(f"Not a file: {path}")
     if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
         raise UnsupportedFormat(f"Unsupported file format: {path.suffix or '(none)'}")
@@ -69,6 +104,8 @@ def _map_error(error: Exception, cancel: Optional[CancelToken]) -> Exception:
             return EncryptedDocument(message)
         if "Cloud providers are disabled" in message:
             return CloudDisabled(message)
+    if isinstance(error, (FileNotFoundError, PermissionError)) and getattr(error, "errno", None) is not None:
+        return SourceUnreadable("Cannot read the source during conversion")
     if isinstance(error, ImportError):
         return MissingDependency(message)
     if isinstance(error, ValueError) and ("Unable to open PDF" in message or "PDF has no pages" in message):
@@ -96,6 +133,9 @@ def convert(path, options: Optional[ConvertOptions] = None, *,
         raise InvalidOptions("AI requires PDF or EPUB. Vision requires PDF.")
     if cancel is not None:
         cancel.raise_if_cancelled()
+    # Hash before converting; afterwards the stat signature must match, so the
+    # hash describes the bytes the readers converted.
+    fingerprint = _Fingerprint(path)
 
     kwargs = options.legacy_kwargs()
     if progress is not None:
@@ -114,7 +154,7 @@ def convert(path, options: Optional[ConvertOptions] = None, *,
         kwargs = {k: v for k, v in kwargs.items()
                   if k == "wrap_xml" or (ext == ".epub" and k in (
                       "use_ai", "ai_client", "ai_model", "custom_prompt", "progress_callback",
-                      "checkpoint_store"))}
+                      "check_cancel", "checkpoint_store"))}
 
     from .readers import DocumentConverter
     logger.debug("convert start: format=%s", ext)
@@ -124,6 +164,7 @@ def convert(path, options: Optional[ConvertOptions] = None, *,
         raise _map_error(error, cancel) from error
     if cancel is not None and cancel.cancelled:
         raise Cancelled("Conversion cancelled")
+    fingerprint.check_unchanged(path)
 
     page_count = metrics.get("page_count")
     failed, blank = set(metrics.get("failed_pages") or ()), set(metrics.get("blank_pages") or ())
@@ -136,7 +177,7 @@ def convert(path, options: Optional[ConvertOptions] = None, *,
                   provider=options.ai.provider if options.ai else None,
                   model=options.ai.model if options.ai else None)
     result = ConversionResult(
-        markdown=content, source=_source_info(path, page_count), pages=pages,
+        markdown=content, source=_source_info(path, fingerprint, page_count), pages=pages,
         warnings=tuple(metrics.get("warnings") or ()),
         method=metrics.get("method") or _METHODS.get(ext, ext.lstrip(".")),
         usage=usage, elapsed_s=round(time.monotonic() - started, 3))
@@ -150,29 +191,43 @@ def convert(path, options: Optional[ConvertOptions] = None, *,
 def inspect(path) -> InspectReport:
     """Describe a document without converting it: pages, text layer, scans."""
     path = Path(path)
-    if not path.is_file():
+    try:
+        is_file = path.is_file()
+    except OSError as error:
+        raise SourceUnreadable(f"Cannot read {path.name}") from error
+    if not is_file:
         raise DocumentNotFound(f"File not found: {path}")
+    fingerprint = _Fingerprint(path)
     ext = path.suffix.lower()
     supported = ext in SUPPORTED_EXTENSIONS
     if ext != ".pdf":
-        return InspectReport(source=_source_info(path), supported=supported)
+        return InspectReport(source=_source_info(path, fingerprint), supported=supported)
 
     from .readers import DocumentConverter
     converter = DocumentConverter()
     try:
         doc = converter.fitz.open(str(path))
     except Exception as error:
+        if isinstance(error, FileNotFoundError):
+            raise SourceUnreadable(f"{path.name} was moved or removed during inspection") from error
         raise CorruptDocument(f"Unable to open PDF (file may be corrupt): {path}") from error
-    with doc:
-        if doc.is_encrypted:
-            return InspectReport(source=_source_info(path), supported=True, encrypted=True,
-                                 warnings=("PDF is password-protected.",))
-        pages = tuple(PageInfo(number=page.number + 1, chars=len(page.get_text().strip()),
-                               images=len(page.get_images()), kind=converter._page_kind(page))
-                      for page in doc)
-        metadata = {k: v for k, v in (doc.metadata or {}).items() if v}
+    try:
+        with doc:
+            if doc.is_encrypted:
+                fingerprint.check_unchanged(path)
+                return InspectReport(source=_source_info(path, fingerprint), supported=True, encrypted=True,
+                                     warnings=("PDF is password-protected.",))
+            pages = tuple(PageInfo(number=page.number + 1, chars=len(page.get_text().strip()),
+                                   images=len(page.get_images()), kind=converter._page_kind(page))
+                          for page in doc)
+            metadata = {k: v for k, v in (doc.metadata or {}).items() if v}
+    except Doc2MdError:
+        raise
+    except Exception as error:
+        raise CorruptDocument(f"Unable to read PDF pages: {path.name}") from error
+    fingerprint.check_unchanged(path)
     warnings = []
     if not pages:
         warnings.append("PDF has no pages.")
-    return InspectReport(source=_source_info(path, len(pages)), supported=True, pages=pages,
+    return InspectReport(source=_source_info(path, fingerprint, len(pages)), supported=True, pages=pages,
                          metadata=metadata, warnings=tuple(warnings))

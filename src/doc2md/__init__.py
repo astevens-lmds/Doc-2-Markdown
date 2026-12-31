@@ -16,7 +16,8 @@ logging.getLogger(__name__).addHandler(logging.NullHandler())
 
 from .errors import (  # noqa: E402
     Cancelled, CloudDisabled, ConversionFailed, CorruptDocument, Doc2MdError, DocumentNotFound,
-    EncryptedDocument, InvalidOptions, MissingDependency, ProviderError, UnsupportedFormat,
+    EncryptedDocument, InvalidOptions, MissingDependency, ProviderError, SourceUnreadable,
+    UnsupportedFormat,
 )
 from .options import AiOptions, ConvertOptions  # noqa: E402
 from .progress import CancelToken, ProgressEvent  # noqa: E402
@@ -29,5 +30,5 @@ __all__ = [
     "InspectReport", "ProgressEvent", "CancelToken",
     "Doc2MdError", "DocumentNotFound", "UnsupportedFormat", "EncryptedDocument", "CorruptDocument",
     "MissingDependency", "Cancelled", "CloudDisabled", "ConversionFailed", "ProviderError",
-    "InvalidOptions",
+    "InvalidOptions", "SourceUnreadable",
 ]
