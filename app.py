@@ -12,6 +12,7 @@ from flask import Flask, request, jsonify, send_file, send_from_directory, rende
 import ipaddress
 import re
 import secrets
+import stat
 from urllib.parse import urlsplit
 import os
 import json
@@ -103,8 +104,12 @@ def _configure_logging():
     app.logger.propagate = False
 
 
-_configure_logging()
-app.logger.info("Doc-2-Markdown starting")
+# Page workers are spawned processes: they re-import this file as
+# __mp_main__. Only the real server configures logging and restores jobs.
+_SERVER = __name__ != "__mp_main__"
+if _SERVER:
+    _configure_logging()
+    app.logger.info("Doc-2-Markdown starting")
 
 # Initialize document converter
 converter = DocumentConverter()
@@ -128,7 +133,7 @@ def get_status():
 
 def _public_config(config):
     fields = ("active_provider", "default_model", "local_base_url", "local_model", "local_vision",
-              "local_acknowledged", "retention_days")
+              "local_acknowledged", "retention_days", "input_roots")
     public = {key: config[key] for key in fields}
     public["api_keys"] = {p: bool(config["api_keys"].get(p, "").strip())
                           for p in PROVIDERS if p != "local"}
@@ -152,9 +157,19 @@ def config_api():
         if not isinstance(keys, dict) or any(
                 p == "local" or not _available(p) or not isinstance(k, str) for p, k in keys.items()):
             return jsonify(error="Invalid provider key"), 400
-        types = {"local_vision": bool, "local_acknowledged": bool, "retention_days": int}
+        types = {"local_vision": bool, "local_acknowledged": bool, "retention_days": int,
+                 "input_roots": list}
         if any(type(v) is not types.get(k, str) for k, v in changes.items()):
             return jsonify(error="Invalid settings"), 400
+        if "input_roots" in changes:
+            try:
+                if len(changes["input_roots"]) > MAX_INPUT_ROOTS:
+                    raise ValueError
+                changes["input_roots"] = list(dict.fromkeys(
+                    _input_root(value) for value in changes["input_roots"]))
+            except (ValueError, OSError, RuntimeError):
+                return jsonify(error="Each allowed folder must be an existing absolute folder, "
+                                     "not / or your home folder"), 400
         days = changes.get("retention_days", config["retention_days"])
         if type(days) is not int or not 1 <= days <= 365:
             return jsonify(error="Retention must be between 1 and 365 days"), 400
@@ -201,6 +216,105 @@ def _hash_stream(stream, chunk_size=1 << 20):
     return h.hexdigest()
 
 
+# ---- Local path input --------------------------------------------------
+# Large records are converted where they sit instead of being uploaded
+# through the browser. Only files under folders the user allowed in
+# Settings qualify; the file is cloned (APFS) or copied into the private
+# job folder, and that copy is what is converted and kept for resume.
+INPUT_SUFFIXES = {".pdf", ".docx", ".msg", ".eml", ".mobi", ".epub", ".txt"}
+MAX_INPUT_ROOTS = 20
+
+
+class InputDenied(Exception):
+    """A local path that is not a regular file under an allowed folder."""
+
+
+def _input_root(value):
+    """Validate one allowed folder and return its resolved form."""
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise ValueError("Invalid folder")
+    path = Path(value.strip()).expanduser()
+    if not path.is_absolute():
+        raise ValueError("Folder must be absolute")
+    resolved = path.resolve(strict=True)
+    home = Path.home()
+    if (not resolved.is_dir() or resolved == resolved.parent
+            or (home.is_dir() and resolved.samefile(home))):
+        raise ValueError("Folder too broad")
+    return str(resolved)
+
+
+def _allowed_roots(config):
+    """Configured roots that still resolve to themselves (no swapped-in links)."""
+    roots = []
+    for value in config.get("input_roots") or []:
+        try:
+            if _input_root(value) == value:
+                roots.append(Path(value))
+        except (ValueError, OSError, RuntimeError):
+            continue
+    return roots
+
+
+def _limits():
+    from doc2md.security import Limits
+    return Limits.from_env()
+
+
+def _stage_local_input(value, roots, destination, max_bytes):
+    """Clone or copy an allowed local file to ``destination`` (0600, new file).
+
+    The path is resolved once for containment, then opened again by walking
+    from the allowed folder with O_NOFOLLOW, so a link swapped in after the
+    check is refused rather than followed. FIFOs and devices are refused
+    without blocking, as are hard-linked files.
+    """
+    from doc2md import _clone
+    if not isinstance(value, str) or not value or "\0" in value:
+        raise InputDenied()
+    path = Path(value).expanduser()
+    if not path.is_absolute() or path.is_symlink():
+        raise InputDenied()
+    try:
+        path = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise InputDenied() from None
+    root = next((r for r in roots if path.is_relative_to(r) and path != r), None)
+    if root is None or path.suffix.lower() not in INPUT_SUFFIXES:
+        raise InputDenied()
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    parent = os.open(root, flags | os.O_DIRECTORY)
+    try:
+        for part in path.relative_to(root).parts[:-1]:
+            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        fd = os.open(path.name, flags | os.O_NONBLOCK, dir_fd=parent)
+    except OSError:
+        raise InputDenied() from None
+    finally:
+        os.close(parent)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise InputDenied()
+        if info.st_size > max_bytes:
+            raise ValueError("File is larger than the size limit")
+        if _clone.clone_fd(fd, destination):
+            os.chmod(destination, 0o600, follow_symlinks=False)
+            if os.lstat(destination).st_size > max_bytes:
+                raise ValueError("File is larger than the size limit")
+            return
+        descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, "wb") as out:
+            size = 0
+            while block := source.read(1 << 20):
+                size += len(block)
+                if size > max_bytes:
+                    raise ValueError("File is larger than the size limit")
+                out.write(block)
+
+
 # Async job state. /api/convert kicks off a background thread and returns
 # immediately so the browser can poll /api/convert/status/<job_id> for live
 # progress updates. The conversion's progress_callback writes (current,
@@ -211,7 +325,11 @@ _JOBS_LOCK = threading.Lock()
 
 ACTIVE = {"queued", "running"}
 JOB_FIELDS = {"status", "filename", "input_name", "updated_at", "model", "provider",
-              "percent", "message", "cost_info", "warnings", "failed_pages", "error", "resumable"}
+              "percent", "message", "cost_info", "warnings", "failed_pages", "error", "resumable",
+              "pages", "accounting", "page_counts", "volumes", "estimate"}
+# Cancel tokens of running jobs. A page job ("pages" in its state) keeps its
+# input copy and page checkpoints until it succeeds, so it can be resumed.
+_CANCELS = {}
 
 
 def _save_job(state):
@@ -237,6 +355,9 @@ def restore_jobs():
     except ValueError:
         app.logger.warning("Settings unreadable; jobs kept until retention can be checked")
         cutoff = None
+    for stale in TEMP_DIR.glob(".inspect-*"):
+        if stale.is_dir() and not stale.is_symlink():
+            shutil.rmtree(stale, ignore_errors=True)
     for directory in TEMP_DIR.iterdir():
         if (directory.is_symlink() or not directory.is_dir()
                 or not re.fullmatch("[a-f0-9]{32}", directory.name)):
@@ -266,14 +387,17 @@ def restore_jobs():
                     state.update(status="done", percent=100,
                                  warnings=["Recovered output. Check against the original."])
             else:
-                state.update(status="error", resumable="checkpoint.json" in files)
-                state.setdefault("error", "Conversion interrupted. Re-upload to retry.")
+                paged = isinstance(state.get("pages"), dict) and _job_input(directory, state) is not None
+                state.update(status="error", resumable="checkpoint.json" in files or paged)
+                state.setdefault("error", "Conversion interrupted. " +
+                                 ("Resume to continue." if paged else "Re-upload to retry."))
             _JOBS[directory.name] = state
         except OSError:
             app.logger.warning("Unable to restore or expire a job")
 
 
-restore_jobs()
+if _SERVER:
+    restore_jobs()
 
 
 def _set_job(job_id, **patch):
@@ -318,6 +442,9 @@ def _run_conversion(job_id, input_path, output_path,
             'checkpoint_dir': str(job_dir),
             'progress_callback': progress_callback,
         }
+        token = _CANCELS.get(job_id)
+        if token is not None:
+            kwargs['check_cancel'] = lambda: token.cancelled
 
         if use_ai_flag:
             client = ClientFactory.get_client(provider, api_key, config["local_base_url"])
@@ -341,7 +468,10 @@ def _run_conversion(job_id, input_path, output_path,
                  warnings=cost_info.get("warnings", []))
     except Exception as exc:
         app.logger.error("Conversion failed (job=%s, type=%s)", job_id, type(exc).__name__)
-        if isinstance(exc, ProviderError):
+        token = _CANCELS.get(job_id)
+        if token is not None and token.cancelled:
+            error = "Cancelled."
+        elif isinstance(exc, ProviderError):
             error = str(exc)
         elif isinstance(exc, PermissionError) and "password-protected" in str(exc):
             error = "PDF is password-protected."
@@ -352,27 +482,191 @@ def _run_conversion(job_id, input_path, output_path,
         _set_job(job_id, status="error", error=error,
                  resumable=(job_dir / "checkpoint.json").exists())
     finally:
+        _CANCELS.pop(job_id, None)
         input_path.unlink(missing_ok=True)
         if not (job_dir / "checkpoint.json").exists():
             for marker in job_dir.glob("?" * 64):
                 marker.unlink(missing_ok=True)
 
 
+def _job_input(directory, state):
+    """The kept input copy of a page job, if it is still a private regular file."""
+    name = state.get("input_name")
+    if not isinstance(name, str) or not name or Path(name).name != name or name.startswith("."):
+        return None
+    path = directory / name
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    return path if stat.S_ISREG(info.st_mode) else None
+
+
+def _stage_file(directory, name, write):
+    """Write a private file in ``directory`` and atomically move it to ``name``."""
+    fd, staged = tempfile.mkstemp(dir=directory, prefix=".stage-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            write(stream)
+        os.replace(staged, directory / name)
+    except BaseException:
+        Path(staged).unlink(missing_ok=True)
+        raise
+
+
+def _volume_zip(job_dir, source, result, split_pages, stem):
+    """Publish volumes + index into the job folder and bundle them as one zip."""
+    import zipfile
+    from doc2md.export import publish_volumes
+    folder = job_dir / "volumes"
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(mode=0o700)
+    published = publish_volumes(source, folder / (stem + ".md"), result.body, split_pages)
+    files = [published["index"], *published["volumes"]]
+
+    def write(stream):
+        with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as bundle:
+            for path in files:
+                bundle.write(path, Path(path).name)
+    _stage_file(job_dir, "volumes.zip", write)
+    shutil.rmtree(folder, ignore_errors=True)
+    return [Path(path).name for path in files]
+
+
+def _page_error(exc, cancelled):
+    """User message and whether the job can be resumed from its checkpoints."""
+    from doc2md.errors import CorruptDocument, EncryptedDocument, InvalidOptions, UnsupportedFormat
+    if cancelled:
+        return "Cancelled. Resume to continue.", True
+    if isinstance(exc, EncryptedDocument):
+        return "PDF is password-protected.", False
+    if isinstance(exc, (CorruptDocument, UnsupportedFormat, InvalidOptions)):
+        return "The file could not be read as a PDF.", False
+    if isinstance(exc, _PageLimit):
+        return str(exc), False
+    return "Conversion stopped. Resume to continue from the last saved pages.", True
+
+
+class _PageLimit(Exception):
+    pass
+
+
+def _check_page_limit(path, limits):
+    import pymupdf
+    try:
+        with pymupdf.open(str(path)) as doc:
+            pages = doc.page_count
+    except Exception:
+        return  # The converter reports unreadable files itself.
+    if pages > limits.max_pages:
+        raise _PageLimit(f"The PDF has {pages:,} pages; the limit is {limits.max_pages:,}. "
+                         "Set DOC2MD_MAX_PAGES to raise it.")
+
+
+def _run_pages(job_id, job_dir):
+    """Convert a PDF through the page-window engine, resumable from checkpoints."""
+    from doc2md import ConvertOptions, convert as convert_document
+    from doc2md.engine import Execution, PageCheckpointStore
+    from doc2md.engine.slots import SlotPool, default_workers
+    state = _get_job(job_id) or {}
+    spec = state.get("pages") or {}
+    token = _CANCELS[job_id]
+    input_path = _job_input(job_dir, state)
+    result = None
+    try:
+        if input_path is None:
+            raise _PageLimit("The saved input is missing. Convert the file again.")
+        limits = _limits()
+        _check_page_limit(input_path, limits)
+
+        def progress(event):
+            total, phase = event.total or 0, event.phase
+            patch = {"status": "running", "message": event.message or ""}
+            if phase == "classify" and total:
+                patch["percent"] = int(10 * event.current / total)
+            elif phase in ("extract", "") and total:
+                patch["percent"] = min(99, 10 + int(89 * event.current / total))
+            if phase == "estimate":
+                patch["estimate"] = event.message
+            _set_job(job_id, **patch)
+
+        workers = min(limits.max_page_workers, default_workers())
+        execution = Execution(page_store=PageCheckpointStore(job_dir / "pages"), quiet_workers=True,
+                              workers=workers, slots=SlotPool(TEMP_DIR.parent / "page-slots", workers))
+        _set_job(job_id, status="running", message="Starting conversion...")
+        result = convert_document(input_path, ConvertOptions(force_ocr=bool(spec.get("use_ocr"))),
+                                  progress=progress, cancel=token, execution=execution)
+        _stage_file(job_dir, "output.md", result.write_markdown)
+        volumes = []
+        if spec.get("split_pages"):
+            volumes = _volume_zip(job_dir, input_path, result, spec["split_pages"], Path(state["filename"]).stem)
+        failed = result.failed_pages
+        warnings = list(result.warnings)
+        cost_info = {"cost": 0, "input_tokens": 0, "output_tokens": result.usage.output_tokens,
+                     "estimated_tokens": True, "method": result.method, "page_count": len(result.pages),
+                     "failed_pages": failed, "blank_pages": result.blank_pages, "warnings": warnings}
+        result.release()
+        input_path.unlink(missing_ok=True)
+        _set_job(job_id, status="partial" if failed else "done", percent=100,
+                 message="Review failed pages" if failed else "Complete.", cost_info=cost_info,
+                 failed_pages=failed, warnings=warnings, accounting=result.accounting(),
+                 page_counts=result.page_counts(), volumes=volumes, resumable=False, error=None)
+    except Exception as exc:
+        app.logger.error("Conversion failed (job=%s, type=%s)", job_id, type(exc).__name__)
+        error, resumable = _page_error(exc, token.cancelled)
+        resumable = resumable and input_path is not None and input_path.exists()
+        if result is not None and hasattr(result.body, "keep"):
+            result.body.keep()  # Converted but not saved: resume reuses every page.
+        if not resumable:
+            if input_path is not None:
+                input_path.unlink(missing_ok=True)
+            shutil.rmtree(job_dir / "pages", ignore_errors=True)
+        _set_job(job_id, status="error", error=error, resumable=resumable)
+    finally:
+        _CANCELS.pop(job_id, None)
+
+
+def _start(job_id, target, *args):
+    from doc2md import CancelToken
+    _CANCELS[job_id] = CancelToken()
+    try:
+        threading.Thread(target=target, daemon=True, args=(job_id, *args)).start()
+    except RuntimeError:
+        _CANCELS.pop(job_id, None)
+        raise
+
+
 @app.post("/api/convert")
 def convert():
+    local_path = request.form.get("path", "").strip()
     file = request.files.get("file")
-    if not file or not file.filename:
+    if local_path:
+        name = Path(local_path).name
+    elif file and file.filename:
+        name = file.filename
+    else:
         return jsonify(error="Select a file"), 400
-    suffix = Path(file.filename).suffix.lower()
-    if suffix not in {".pdf", ".docx", ".msg", ".eml", ".mobi", ".epub", ".txt"}:
+    suffix = Path(name).suffix.lower()
+    if suffix not in INPUT_SUFFIXES:
         return jsonify(error="Unsupported format"), 400
-    filename = (secure_filename(Path(file.filename).stem) or "document") + suffix
+    filename = (secure_filename(Path(name).stem) or "document") + suffix
     config = load_config()
     use_ai = request.form.get("use_ai", "false").lower() == "true"
     use_ocr = request.form.get("use_ocr", "false").lower() == "true"
+    split = request.form.get("split_pages", "").strip()
     provider, model, api_key, vision = "local", None, "", None
     if use_ocr and suffix != ".pdf":
         return jsonify(error="OCR requires a PDF"), 400
+    split_pages = None
+    if split and split != "0":
+        if not split.isdigit() or not 1 <= int(split) <= 100_000:
+            return jsonify(error="Pages per volume must be a whole number from 1 to 100000"), 400
+        if suffix != ".pdf" or use_ai:
+            return jsonify(error="Volumes need a PDF converted without AI"), 400
+        split_pages = int(split)
+    roots = _allowed_roots(config) if local_path else []
+    if local_path and not roots:
+        return jsonify(error="Add an allowed folder in Settings to convert by path"), 400
     if use_ai:
         provider, model = request.form.get("provider"), request.form.get("model")
         if not provider or not _available(provider):
@@ -397,6 +691,10 @@ def convert():
                 not use_ocr and request.form.get("vision_model")):
             return jsonify(error="Select one vision-capable model for OCR"), 400
 
+    # PDFs converted locally go through the page-window engine: resumable
+    # from page checkpoints in the job folder, which keeps its input copy
+    # until the conversion succeeds.
+    paged = suffix == ".pdf" and not use_ai
     job_id = secrets.token_hex(16)
     job_dir = TEMP_DIR / job_id
     input_path = job_dir / filename
@@ -406,10 +704,15 @@ def convert():
     except OSError:
         return jsonify(error="Unable to create upload folder"), 500
     try:
+        if local_path:
+            _stage_local_input(local_path, roots, input_path, _limits().max_file_mb << 20)
+        else:
+            file.save(input_path)
         if use_ai and not use_ocr and provider != "datalab":
             # Independent attempts may copy a snapshot. The converter validates
             # the model, prompt and extracted input before reusing any chunk.
-            identity = _hash_stream(file.stream)
+            with open(input_path, "rb") as stream:
+                identity = _hash_stream(stream)
             for prior in TEMP_DIR.glob("*/checkpoint.json"):
                 if prior.is_symlink() or prior.parent.is_symlink():
                     continue
@@ -420,19 +723,94 @@ def convert():
                     except FileNotFoundError:
                         continue
             (job_dir / identity).touch()
-        file.save(input_path)
+        extra = {"pages": {"use_ocr": use_ocr, "split_pages": split_pages}} if paged else {}
         _set_job(job_id, status="queued", filename=output_filename,
                  input_name=filename, percent=0, current=0, total=1, message="Queued...",
-                 provider=provider, model=model)
-        threading.Thread(target=_run_conversion, daemon=True, args=(
-            job_id, input_path, job_dir / "output.md", job_dir,
-            config, use_ai, use_ocr, provider, api_key, vision, model)).start()
+                 provider=provider, model=model, **extra)
+        if paged:
+            _start(job_id, _run_pages, job_dir)
+        else:
+            _start(job_id, _run_conversion, input_path, job_dir / "output.md", job_dir,
+                   config, use_ai, use_ocr, provider, api_key, vision, model)
+    except (InputDenied, ValueError) as exc:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        with _JOBS_LOCK:
+            _JOBS.pop(job_id, None)
+        if isinstance(exc, InputDenied):
+            return jsonify(error="Choose a regular file inside an allowed folder"), 400
+        return jsonify(error=str(exc)), 400
     except (OSError, RuntimeError):
         shutil.rmtree(job_dir, ignore_errors=True)
         with _JOBS_LOCK:
             _JOBS.pop(job_id, None)
         return jsonify(error="Unable to stage upload or start conversion"), 500
     return jsonify(job_id=job_id, status="queued")
+
+
+@app.post("/api/jobs/<job_id>/cancel")
+def cancel_job(job_id):
+    token = _CANCELS.get(job_id)
+    if token is None:
+        return jsonify(error="Job is not running"), 409
+    token.cancel()
+    return jsonify(status="cancelling", job_id=job_id)
+
+
+@app.post("/api/jobs/<job_id>/resume")
+def resume_job(job_id):
+    """Continue a stopped page job from its checkpoints (same input copy)."""
+    with _JOBS_LOCK:
+        state = _JOBS.get(job_id)
+        if state is None:
+            return jsonify(error="Unknown job"), 404
+        directory = TEMP_DIR / job_id
+        if (state["status"] != "error" or not state.get("resumable")
+                or not isinstance(state.get("pages"), dict) or directory.is_symlink()
+                or _job_input(directory, state) is None):
+            return jsonify(error="Nothing to resume. Convert the file again."), 409
+        state["status"] = "queued"
+    _set_job(job_id, status="queued", percent=0, message="Resuming...", error=None, resumable=False)
+    try:
+        _start(job_id, _run_pages, directory)
+    except RuntimeError:
+        _set_job(job_id, status="error", error="Unable to start conversion", resumable=True)
+        return jsonify(error="Unable to start conversion"), 500
+    return jsonify(job_id=job_id, status="queued")
+
+
+@app.post("/api/inspect")
+def inspect_path():
+    """Preflight a local file under an allowed folder: page mix and estimated time."""
+    from doc2md import inspect as inspect_document
+    from doc2md.errors import Doc2MdError
+    value = (request.get_json(silent=True) or {}).get("path", "")
+    roots = _allowed_roots(load_config())
+    if not roots:
+        return jsonify(error="Add an allowed folder in Settings to convert by path"), 400
+    try:
+        with tempfile.TemporaryDirectory(dir=TEMP_DIR, prefix=".inspect-") as folder:
+            name = (secure_filename(Path(str(value)).stem) or "document") + Path(str(value)).suffix.lower()
+            staged = Path(folder) / name
+            limits = _limits()
+            _stage_local_input(value, roots, staged, limits.max_file_mb << 20)
+            report = inspect_document(staged)
+    except InputDenied:
+        return jsonify(error="Choose a regular file inside an allowed folder"), 400
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    except (Doc2MdError, OSError):
+        return jsonify(error="Unable to read this file"), 400
+    data = {"name": name, "supported": report.supported, "size_mb": round(report.source.size_bytes / 1e6, 1)
+            if report.source else None}
+    if report.pages:
+        data.update(report.estimate(min(limits.max_page_workers, _default_workers())))
+        data["over_limit"] = len(report.pages) > limits.max_pages
+    return jsonify(data)
+
+
+def _default_workers():
+    from doc2md.engine.slots import default_workers
+    return default_workers()
 
 
 @app.route('/api/convert/status/<job_id>', methods=['GET'])
@@ -692,11 +1070,13 @@ def download():
     if not state or state["status"] not in {"done", "partial"}:
         return jsonify(error="Unknown output"), 404
     directory = TEMP_DIR / job_id
-    output = directory / "output.md"
+    volumes = request.args.get("part") == "volumes"
+    output = directory / ("volumes.zip" if volumes else "output.md")
     if (directory.is_symlink() or output.is_symlink() or not output.is_file()
             or output.resolve().parent.parent != TEMP_DIR.resolve()):
         return jsonify(error="Unknown output"), 404
-    return send_file(output, download_name=state["filename"], as_attachment=True)
+    name = Path(state["filename"]).stem + ".volumes.zip" if volumes else state["filename"]
+    return send_file(output, download_name=name, as_attachment=True)
 
 
 if __name__ == '__main__':
