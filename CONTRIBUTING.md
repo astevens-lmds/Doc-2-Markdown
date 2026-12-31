@@ -5,20 +5,32 @@ Thank you for your interest in contributing to Doc-2-Markdown — a PDF-to-Markd
 ## Getting Started
 
 1. **Fork** the repository and clone your fork
-2. **Install dependencies:** `pip install -r requirements.txt`
-3. **Run tests:** `pytest tests/ -v`
+2. **Install dependencies:** `uv venv -p 3.12 .venv && uv pip install -r requirements.txt -e ".[dev]"`
+3. **Run tests:** `pytest tests/ -v` and `node --test tests/frontend.test.js`
 
 ## Project Structure
 
 ```
-├── pdf_to_markdown.py     # Main converter (GUI + core classes)
-├── batch_convert.py       # CLI batch processing tool
-├── rag_module.py          # RAG (Retrieval-Augmented Generation) module
-├── config.example.json    # Configuration template
-├── requirements.txt       # Python dependencies
-├── Dockerfile             # Container build
+├── src/doc2md/
+│   ├── api.py             # convert() and inspect()
+│   ├── options.py         # ConvertOptions, AiOptions
+│   ├── results.py         # ConversionResult, PageReport, InspectReport
+│   ├── errors.py          # typed errors
+│   ├── progress.py        # ProgressEvent, CancelToken
+│   ├── config.py          # data dir, settings, local-only gate
+│   ├── providers.py       # local and (gated) cloud AI clients
+│   ├── readers/           # pdf, docx, text, email, ebook; DocumentConverter
+│   ├── export.py          # no-clobber publishing, HTML/TXT/DOCX export
+│   ├── batch.py, cli.py   # `doc2md` command
+│   ├── lab/               # synthetic fixtures, scorer, expect.json, snapshots
+│   ├── rag.py             # [rag] extra
+│   └── gui/tk_app.py      # legacy desktop app ([gui] extra)
+├── app.py                 # Flask web app
+├── pdf_to_markdown.py, batch_convert.py, rag_module.py   # v2 re-export shims
+├── pyproject.toml
 └── tests/
-    └── test_conversion.py # Test suite
+    ├── golden/            # golden outputs and expect.json per fixture
+    └── test_*.py
 ```
 
 ## How to Contribute
@@ -27,7 +39,7 @@ Thank you for your interest in contributing to Doc-2-Markdown — a PDF-to-Markd
 
 - Use GitHub Issues with the **bug** label
 - Include: Python version, OS, steps to reproduce, error output
-- Attach sample files if possible (no confidential documents)
+- Never attach client documents. Reproduce the problem with a synthetic file (see `doc2md.lab.synthetic`)
 
 ### Suggesting Features
 
@@ -55,16 +67,18 @@ Thank you for your interest in contributing to Doc-2-Markdown — a PDF-to-Markd
 - Mock external dependencies (tkinter, API clients, file I/O)
 - Cover edge cases: empty files, corrupt files, large files, unsupported formats
 - Run: `pytest tests/ -v`
+- The golden gate (`tests/test_golden.py`) must stay green. Accept an intended output change only with `DOC2MD_UPDATE_GOLDEN=1 pytest tests/test_golden.py` and a justification in the pull request
+- All tests run with external network access blocked
 
 ## Adding Format Support
 
 To add a new input format:
 
-1. Add a lazy import function in `pdf_to_markdown.py`
-2. Implement conversion logic in `DocumentConverter`
-3. Add the extension to `SUPPORTED_EXTENSIONS` in `batch_convert.py`
-4. Write tests for the new format
-5. Update `requirements.txt` if new dependencies are needed
+1. Add a lazy import function in `src/doc2md/_deps.py`
+2. Add a reader in `src/doc2md/readers/` and dispatch to it in `DocumentConverter.convert_to_markdown`
+3. Add the extension to `SUPPORTED_EXTENSIONS` in `src/doc2md/api.py`
+4. Add a synthetic fixture, golden output and `expect.json`
+5. Declare new dependencies in `pyproject.toml` (an extra if heavy) and `requirements.txt`
 
 ## Security
 

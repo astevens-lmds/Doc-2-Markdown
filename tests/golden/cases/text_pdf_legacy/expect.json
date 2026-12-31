@@ -1,0 +1,32 @@
+{
+  "fixture": "text_pdf_legacy",
+  "source": "record.pdf",
+  "options": {
+    "use_pymupdf4llm": false
+  },
+  "error": null,
+  "status": "ok",
+  "method": "pymupdf",
+  "pages": [
+    "ok",
+    "ok"
+  ],
+  "warnings": [],
+  "structure": {
+    "headings": 2,
+    "list_items": 0,
+    "table_rows": 4,
+    "page_markers": 2
+  },
+  "min": {
+    "recall": 1.0,
+    "order": 1.0
+  },
+  "max": {
+    "dup": 0.3,
+    "replacement_chars": 0
+  },
+  "known_issues": [
+    "pdfplumber reports a phantom table built from body lines (dup); Phase 3 replaces this path."
+  ]
+}

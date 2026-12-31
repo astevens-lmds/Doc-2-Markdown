@@ -1,26 +1,25 @@
 FROM python:3.12-slim
 
-# Install system dependencies for PDF processing and OCR
+# Local OCR engine. Java is only needed for the optional [java] extra.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     tesseract-ocr \
     tesseract-ocr-eng \
-    poppler-utils \
-    libmagic1 \
-    default-jre-headless \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
 # Local-only: keep ONNX Runtime telemetry off.
 ENV ORT_DISABLE_TELEMETRY=1
+ENV HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
 
-# Install Python dependencies
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Install the doc2md package (default extras only: no chromadb, torch or tika).
+COPY pyproject.toml README.md LICENSE ./
+COPY src/doc2md ./src/doc2md
+RUN pip install --no-cache-dir . && useradd --create-home doc2md
 
-# Copy application code
-COPY batch_convert.py pdf_to_markdown.py rag_module.py ./
+USER doc2md
 
-# Default: run batch converter
-ENTRYPOINT ["python", "batch_convert.py"]
-CMD ["/input", "--output", "/output", "--recursive"]
+# Converts /input into a separate /output folder; existing outputs are skipped.
+# Run with --network none: conversion never needs the network.
+ENTRYPOINT ["doc2md"]
+CMD ["batch", "/input", "--output", "/output", "--recursive"]

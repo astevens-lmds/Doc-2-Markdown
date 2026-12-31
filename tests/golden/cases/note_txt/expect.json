@@ -1,0 +1,24 @@
+{
+  "fixture": "note_txt",
+  "source": "note.txt",
+  "options": {},
+  "error": null,
+  "status": "ok",
+  "method": "text",
+  "pages": [],
+  "warnings": [],
+  "structure": {
+    "headings": 0,
+    "list_items": 0,
+    "table_rows": 0,
+    "page_markers": 0
+  },
+  "min": {
+    "recall": 1.0,
+    "order": 1.0
+  },
+  "max": {
+    "dup": 0.0,
+    "replacement_chars": 0
+  }
+}

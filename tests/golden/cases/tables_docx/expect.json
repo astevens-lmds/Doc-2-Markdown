@@ -1,0 +1,27 @@
+{
+  "fixture": "tables_docx",
+  "source": "summary.docx",
+  "options": {},
+  "error": null,
+  "status": "ok",
+  "method": "python-docx",
+  "pages": [],
+  "warnings": [],
+  "structure": {
+    "headings": 3,
+    "list_items": 4,
+    "table_rows": 3,
+    "page_markers": 0
+  },
+  "min": {
+    "recall": 1.0,
+    "order": 1.0
+  },
+  "max": {
+    "dup": 0.0,
+    "replacement_chars": 0
+  },
+  "contains": [
+    "| Ibuprofen | 200 mg | as needed left\\|right |"
+  ]
+}

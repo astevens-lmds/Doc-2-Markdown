@@ -1,0 +1,29 @@
+{
+  "fixture": "table_pdf",
+  "source": "billing.pdf",
+  "options": {},
+  "error": null,
+  "status": "ok",
+  "method": "pymupdf4llm",
+  "pages": [
+    "ok"
+  ],
+  "warnings": [],
+  "structure": {
+    "headings": 1,
+    "list_items": 0,
+    "table_rows": 3,
+    "page_markers": 1
+  },
+  "min": {
+    "recall": 1.0,
+    "order": 1.0
+  },
+  "max": {
+    "dup": 0.0,
+    "replacement_chars": 0
+  },
+  "contains": [
+    "|2026-01-15|Clinic A|120.00|"
+  ]
+}

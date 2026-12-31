@@ -1,0 +1,304 @@
+"""No-clobber atomic publishing and Markdown export (moved from pdf_to_markdown.py)."""
+import errno
+import os
+import re
+import shutil
+import stat
+import tempfile
+from pathlib import Path
+
+from ._deps import get_docx
+
+def numbered_paths(target):
+    yield target
+    number = 2
+    while True:
+        yield target.with_name(f"{target.stem} ({number}){target.suffix}")
+        number += 1
+
+
+def new_images_directory(output_path):
+    for folder in numbered_paths(output_path.with_name(output_path.stem + "_images")):
+        try:
+            folder.mkdir(parents=True)
+            return folder
+        except FileExistsError:
+            continue
+
+
+_CURRENT = object()
+
+
+def file_identity(path):
+    """``(st_dev, st_ino)`` of whatever is at ``path`` (a link itself, not its
+    target), or None if nothing is there."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    return st.st_dev, st.st_ino
+
+
+def require_replaceable(path):
+    """Raise unless ``path`` is absent or a regular file.
+
+    ``--overwrite`` replaces a previous output file only: never a folder, a
+    link or anything else that happens to sit at the output path.
+    """
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(st.st_mode):
+        raise FileExistsError(errno.EEXIST, "Existing output is not a regular file; it was kept", str(path))
+
+
+def _is_regular(path):
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def publish_output(source, target, content, output_format="markdown", *, overwrite=False, unique=False,
+                   expected=_CURRENT):
+    """Publish a complete file atomically, refusing collisions by default.
+
+    With ``overwrite``, only the file the caller checked is replaced:
+    ``expected`` is its :func:`file_identity` from before the conversion
+    (None: nothing was there, so the file is created exclusively). A file
+    created or swapped in meanwhile is kept and ``FileExistsError`` is raised.
+    Without ``expected`` the identity is taken now.
+    """
+    source, target = Path(source), Path(target)
+    if source.resolve() == target.resolve() or (target.exists() and source.samefile(target)):
+        raise ValueError("Input and output refer to the same file")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Conversion produced no content")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if overwrite:
+        require_replaceable(target)
+    stage = tempfile.mkdtemp(dir=target.parent)
+    try:
+        return _publish_staged(source, target, content, output_format, overwrite, unique, expected, stage)
+    finally:
+        _cleanup_stage(Path(stage))
+
+
+def _cleanup_stage(stage):
+    """Remove the private stage without ever deleting recursively.
+
+    Only regular files are unlinked. Anything else (for example a folder that
+    was moved aside and could not be put back) is left in place, so nothing
+    the user owns is destroyed by cleanup.
+    """
+    for entry in list(stage.iterdir()):
+        if _is_regular(entry):
+            entry.unlink()
+    try:
+        stage.rmdir()
+    except OSError:
+        pass
+
+
+def _publish_staged(source, target, content, output_format, overwrite, unique, expected, stage):
+    staged = Path(stage) / target.name
+    if output_format == "markdown":
+        staged.write_text(content, encoding="utf-8")
+    else:
+        export = {"html": ExportManager.to_html, "txt": ExportManager.to_txt,
+                  "docx": ExportManager.to_docx}[output_format]
+        if not export(content, str(staged)):
+            raise ValueError("Export failed")
+    if not staged.stat().st_size or (output_format != "docx" and
+                                   not staged.read_text(encoding="utf-8").strip()):
+        raise ValueError("Export produced an empty file")
+    if overwrite:
+        if expected is _CURRENT:
+            expected = file_identity(target)
+        _replace_verified(staged, target, expected, Path(stage))
+        return target
+    # A preflight existence check alone races concurrent writers.
+    for candidate in numbered_paths(target):
+        try:
+            _create_exclusive(staged, candidate)
+            return candidate
+        except FileExistsError:
+            if not unique:
+                raise
+
+
+def _replace_verified(staged, target, expected, stage):
+    """Replace ``target`` with ``staged`` only if it is still ``expected``.
+
+    The current file is first renamed into the private stage folder (atomic),
+    then checked there. Anything other than the expected file is put back;
+    the verified file is removed with the stage folder only once the new file
+    is published.
+    """
+    if expected is None:
+        try:
+            _create_exclusive(staged, target)
+        except FileExistsError:
+            raise FileExistsError(errno.EEXIST, "Output changed during conversion", str(target)) from None
+        return
+    aside = stage / ".replaced"
+    try:
+        os.rename(target, aside)
+    except FileNotFoundError:
+        raise FileExistsError(errno.EEXIST, "Output changed during conversion", str(target)) from None
+    if not _is_regular(aside) or file_identity(aside) != tuple(expected):
+        _put_back(aside, target)
+        raise FileExistsError(errno.EEXIST, "Output changed during conversion", str(target))
+    try:
+        _create_exclusive(staged, target)
+    except BaseException:
+        _put_back(aside, target)
+        raise
+
+
+def _put_back(aside, target):
+    """Return a file moved aside to ``target`` (or a numbered name beside it,
+    if something else has appeared there meanwhile). Nothing is replaced."""
+    for candidate in numbered_paths(Path(target)):
+        try:
+            os.link(aside, candidate, follow_symlinks=False)
+            return candidate
+        except FileExistsError:
+            continue
+        except OSError:
+            # No hard links here (exFAT, folders): rename to a free name.
+            if os.path.lexists(candidate):
+                continue
+            os.rename(aside, candidate)
+            return candidate
+
+
+def _create_exclusive(staged, candidate):
+    """Publish staged at candidate without ever replacing an existing file.
+
+    Prefer a hard link (atomic). Filesystems such as exFAT, FAT32 and some SMB
+    shares refuse links; there, copy into a file opened with O_EXCL instead.
+    """
+    try:
+        os.link(staged, candidate)
+        return
+    except FileExistsError:
+        raise
+    except OSError:
+        pass  # links unsupported here: fall back to an exclusive create
+    with open(candidate, "xb") as out:
+        try:
+            with open(staged, "rb") as src:
+                shutil.copyfileobj(src, out)
+            out.flush()
+            os.fsync(out.fileno())
+        except BaseException:
+            out.close()
+            try:
+                os.unlink(candidate)
+            except OSError:
+                pass
+            raise
+
+
+class ExportManager:
+    """Handles exporting to different formats."""
+
+    @staticmethod
+    def to_html(markdown_content, output_path):
+        """Convert markdown to HTML."""
+        try:
+            import markdown as md
+            html = md.markdown(markdown_content, extensions=['tables', 'fenced_code'])
+
+            # Wrap in basic HTML document
+            full_html = f"""<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>Converted Document</title>
+    <style>
+        body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+               max-width: 800px; margin: 40px auto; padding: 0 20px; line-height: 1.6; }}
+        table {{ border-collapse: collapse; width: 100%; margin: 20px 0; }}
+        th, td {{ border: 1px solid #ddd; padding: 8px; text-align: left; }}
+        th {{ background-color: #f5f5f5; }}
+        code {{ background-color: #f5f5f5; padding: 2px 6px; border-radius: 3px; }}
+        pre {{ background-color: #f5f5f5; padding: 15px; border-radius: 5px; overflow-x: auto; }}
+        img {{ max-width: 100%; height: auto; }}
+    </style>
+</head>
+<body>
+{html}
+</body>
+</html>"""
+
+            with open(output_path, 'w', encoding='utf-8') as f:
+                f.write(full_html)
+            return True
+        except Exception as e:
+            raise Exception(f"HTML export failed: {str(e)}")
+
+    @staticmethod
+    def to_docx(markdown_content, output_path):
+        """Convert markdown to DOCX."""
+        Document = get_docx()
+        if not Document:
+            raise Exception("python-docx is required for DOCX export. Install with: pip install python-docx")
+
+        try:
+            doc = Document()
+
+            lines = markdown_content.split('\n')
+            for line in lines:
+                line = line.strip()
+                if not line:
+                    continue
+
+                # Headers
+                if line.startswith('### '):
+                    doc.add_heading(line[4:], level=3)
+                elif line.startswith('## '):
+                    doc.add_heading(line[3:], level=2)
+                elif line.startswith('# '):
+                    doc.add_heading(line[2:], level=1)
+                elif line.startswith('---'):
+                    doc.add_paragraph('─' * 50)
+                elif line.startswith('- ') or line.startswith('* '):
+                    doc.add_paragraph(line[2:], style='List Bullet')
+                elif re.match(r'^\d+\. ', line):
+                    doc.add_paragraph(re.sub(r'^\d+\. ', '', line), style='List Number')
+                else:
+                    # Handle bold and italic
+                    p = doc.add_paragraph()
+                    # Simple approach - just add text
+                    clean_text = re.sub(r'\*{1,3}([^*]+)\*{1,3}', r'\1', line)
+                    p.add_run(clean_text)
+
+            doc.save(output_path)
+            return True
+        except Exception as e:
+            raise Exception(f"DOCX export failed: {str(e)}")
+
+    @staticmethod
+    def to_txt(markdown_content, output_path):
+        """Convert markdown to plain text."""
+        try:
+            # Remove markdown formatting
+            text = markdown_content
+            text = re.sub(r'^#{1,6}\s+', '', text, flags=re.MULTILINE)  # Headers
+            text = re.sub(r'\*{1,3}([^*]+)\*{1,3}', r'\1', text)  # Bold/italic
+            text = re.sub(r'`([^`]+)`', r'\1', text)  # Inline code
+            text = re.sub(r'!\[([^\]]*)\]\([^)]+\)', r'[Image: \1]', text)  # Images
+            text = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', text)  # Links
+            text = re.sub(r'^[-*]\s+', '  * ', text, flags=re.MULTILINE)  # Lists
+            text = re.sub(r'^\|.*\|$', '', text, flags=re.MULTILINE)  # Tables
+
+            with open(output_path, 'w', encoding='utf-8') as f:
+                f.write(text)
+            return True
+        except Exception as e:
+            raise Exception(f"TXT export failed: {str(e)}")
+
+

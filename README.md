@@ -1,9 +1,9 @@
 # PDF-MD Converter
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.11–3.13](https://img.shields.io/badge/python-3.11%E2%80%933.13-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**Version 2.4.4 · Internal firm use only.** Convert PDF, DOCX, TXT, MSG, EML, EPUB and MOBI documents to Markdown on this computer.
+**Version 3.0.0a1 (alpha) · Internal firm use only.** Convert PDF, DOCX, TXT, MSG, EML, EPUB and MOBI documents to Markdown on this computer.
 
 ## Local processing
 
@@ -15,9 +15,38 @@ For optional AI, run a trusted local inference server with remote forwarding dis
 
 AI enhancement supports PDF and EPUB. Force OCR is PDF-only. With AI off, it uses local Tesseract. With AI on, it sends page images to the selected vision model and falls back to Tesseract if vision fails. Check the destination before selecting a file.
 
+PDF conversion loads ONNX Runtime (through PyMuPDF's layout engine; ChromaDB loads it for RAG). On macOS, ONNX Runtime 1.32 turns on Microsoft telemetry by default. The `doc2md` package, the CLI, every compatibility shim, `start_mac.sh` and the Docker image set `ORT_DISABLE_TELEMETRY=1` before anything can load it, and a caller cannot re-enable it. A program that loaded ONNX Runtime before importing `doc2md` must set the variable itself before that import. For the same reason every entry point sets `HF_HUB_OFFLINE=1` and `HF_HUB_DISABLE_TELEMETRY=1`: Hugging Face Hub (used by the `rag-local` embeddings) otherwise contacts huggingface.co even for cached models, so local embedding models must be placed on disk in advance. A machine that ran an older version may keep a stale `deviceid` and event database under `~/Library/Application Support/Microsoft/DeveloperTools/.onnxruntime/`; they can be deleted.
+
 Cloud integrations are disabled unless the process environment explicitly sets `DOC2MD_ALLOW_CLOUD` to `1`. No shipped launcher or setting enables them. Keep this variable unset for firm documents. With the gate open, a selected cloud provider can receive extracted text, page images or, for DataLabs, an entire PDF. The optional desktop OpenAI embedding client uses the same gate.
 
 ## Installation
+
+### Command-line tool (`doc2md`)
+
+Install the `doc2md` command with [uv](https://docs.astral.sh/uv/). uv downloads a supported Python (3.11–3.13) if needed.
+
+```bash
+uv tool install --python 3.12 .          # from a checkout of this repository
+brew install tesseract                   # local OCR for scanned pages
+doc2md --version
+```
+
+The default install contains the converters and local OCR only. It does not include chromadb, torch, Tika or Flask. Add extras as needed, for example `uv tool install --python 3.12 ".[rag]"`:
+
+| Extra | Adds |
+|-------|------|
+| `rag` | chromadb, BM25 and embedding clients for the desktop RAG tab |
+| `rag-local` | `rag` plus sentence-transformers (and torch), the only local embedding engine |
+| `java` | Tika and Tabula (need a Java runtime) |
+| `web` | Flask, for `python app.py` |
+| `gui` | Drag and drop for the legacy desktop app (also needs Python with Tk) |
+| `dev` | pytest and pyflakes |
+
+The `rag` extra alone has no local embedding engine: its OpenAI client is a cloud provider and stays disabled. For local embeddings install `rag-local`. Its client loads the `all-MiniLM-L6-v2` model with `local_files_only=True` and never downloads at run time, so place the model in the Hugging Face cache once. On a machine allowed to reach Hugging Face, run `python -c "from huggingface_hub import snapshot_download; snapshot_download('sentence-transformers/all-MiniLM-L6-v2')"`. This fetches public model weights only, never documents. Or copy an existing `~/.cache/huggingface/hub/models--sentence-transformers--all-MiniLM-L6-v2` folder. Set `HF_HUB_OFFLINE=1` to make sure nothing is fetched later.
+
+Python 3.14 and newer are not supported yet. The heavy optional dependencies, and next phase's Docling, publish wheels for new Python releases months later, and Homebrew's newest Python lacks Tk.
+
+### Web app
 
 Use Python 3.12. On macOS with Homebrew Python 3.12 installed, run `./start_mac.sh`. It creates a separate environment on first launch. To run from source on other systems or in an existing checkout, use the following commands.
 
@@ -30,7 +59,56 @@ python app.py
 
 On Windows, activate with `.venv\Scripts\activate`. Open `http://127.0.0.1:5005/`. The legacy desktop command `python pdf_to_markdown.py` also requires Python's Tk extension. Optional Tika parsing uses an already running server at `127.0.0.1:9998`.
 
-Direct launches store settings, logs and jobs in the source directory unless `DOC2MD_DATA_DIR` specifies another directory. Keep this directory private and outside synced folders. The web UI displays whether a key is saved. Saved keys are stored in the local settings file.
+Direct launches store settings, logs and jobs in the source directory unless `DOC2MD_DATA_DIR` specifies another directory. An installed `doc2md` without `DOC2MD_DATA_DIR` uses `~/Library/Application Support/Doc-2-Markdown` on macOS. Keep this directory private and outside synced folders. The web UI displays whether a key is saved. Saved keys are stored in the local settings file.
+
+## Command line
+
+`doc2md` writes only the output you ask for. Markdown and `--json` go to stdout; progress, warnings and logs go to stderr. The `doc2md.convert()` API writes nothing at all: not the data folder, and AI checkpoints only to a `checkpoint_store` you pass in.
+
+```bash
+doc2md convert record.pdf > record.md          # Markdown to stdout, nothing written
+doc2md convert record.pdf -o converted/        # converted/record.md, never replaces a file
+doc2md convert record.pdf -o record.md --overwrite
+doc2md convert record.pdf --json               # result: status, per-page ok/blank/failed, warnings
+doc2md batch ./case -r                         # ./case/markdown/... mirrors the folder tree
+doc2md batch ./case -r -o ./converted --workers 4 --json
+doc2md inspect record.pdf                      # pages with a text layer, scanned and blank pages
+```
+
+`convert` exits with 0 on success, 1 on failure and 3 when some pages failed; review those pages in the original. Options shared by `convert` and `batch` include `--force-ocr`, `--tables auto|pdfplumber|tabula|off`, `--no-fast-path`, `--no-metadata` and `--wrap-xml`. Run `doc2md convert --help` for the full list. The command line has no AI options in this release.
+
+`batch` keeps the output-safety rules of 2.4.2–2.4.3. Results go to `<input_dir>/markdown/` unless `--output` names another folder; an output folder that is the input is refused, compared by filesystem identity so `Demo` and `demo` count as one folder on macOS. A destination inside the input folder must be a dedicated subfolder (the default `markdown`, or `-o <input>/<sub>`); with any other destination, for example `-o .` from the parent folder, a plan whose output would land inside the input tree is refused before any work starts. Only the destination folder is skipped when looking for inputs, plus the exports of an earlier run that doc2md can verify: every run records what it published, with a SHA-256, in `.doc2md-exports.json` in its destination, and a file is left out only if such a manifest lists it with its current bytes. Left-out exports are listed on the progress stream and under `exports` in `--json`. Anything else, including an edited export or a file that merely shares a source's name, is converted. A partial result is always written as `<name>.partial.<ext>` (numbered if that name exists), never under the ordinary name, and never replaces a file, even with `--overwrite`; the command exits non-zero. `convert -o` does the same. `--overwrite` replaces only the file that was there when the run started (batch: when the plan was made), identified by device and inode; a file created or swapped in during conversion is kept and reported as a failure. The whole plan is checked before any conversion: conflicting names, including names that differ only in case, and outputs that are links to inputs stop the batch. Existing outputs are skipped unless `--overwrite` is given. Each file is staged and then published atomically without replacing anything, with an exclusive-create fallback on drives that refuse hard links (exFAT, FAT32, some SMB shares). Use `--dry-run` to see the plan. `python batch_convert.py` still accepts its v2 options.
+
+### Python API
+
+```python
+from doc2md import convert, ConvertOptions, CancelToken
+
+result = convert("record.pdf", ConvertOptions(force_ocr=False), progress=print, cancel=CancelToken())
+print(result.status)                        # "ok", or "partial" when a page failed
+print([(p.number, p.status) for p in result.pages])
+print(result.warnings, result.method)
+text = result.markdown                      # convert() never writes files
+```
+
+Failures raise typed errors such as `EncryptedDocument`, `CorruptDocument`, `UnsupportedFormat`, `MissingDependency`, `Cancelled` and `CloudDisabled`. Each also subclasses the built-in exception 2.x raised, such as `PermissionError` or `ValueError`. `doc2md.inspect(path)` describes a PDF without converting it.
+
+### Testing on firm documents without committing them (lab)
+
+The golden gate converts 17 synthetic fixtures (`tests/golden/`) and requires byte-identical output, plus the page statuses, warnings and score bounds in each fixture's `expect.json`. To check a change against real firm files, which must never enter the repository, snapshot a private folder before and after the change:
+
+```bash
+doc2md lab snapshot ~/Private/doc2md-samples --out ~/Private/doc2md-lab/before
+# ...upgrade or change the code...
+doc2md lab snapshot ~/Private/doc2md-samples --out ~/Private/doc2md-lab/after
+doc2md lab score ~/Private/doc2md-lab/after --against ~/Private/doc2md-lab/before
+```
+
+Without `--out`, snapshots go to a new folder in the user lab folder (`~/Library/Application Support/Doc-2-Markdown/lab` on macOS; `DOC2MD_LAB_DIR` overrides it). doc2md refuses to write a snapshot inside any git repository or inside the samples folder. `--label` must be one plain name. The snapshot folder is created with mode 0700 and its files 0600. The samples folder and the snapshot folders are held open by descriptor while the snapshot runs. Each sample and sidecar is opened folder by folder without following links and must be a regular file with a single hard link; anything else, including a file or folder swapped for a link mid-run, is recorded as `UNSAFE_SOURCE` and its content is never read. Each sample is read once; conversion and scoring use a private copy of exactly those bytes, and the snapshot records their SHA-256. `score` refuses a snapshot whose manifest holds unexpected values (statuses, page statuses, scores, assertion types or indices). Each snapshot stores the Markdown and reference-free signals: recall, reading order and duplicate-text rate against the document's own text layer, plus structure counts, page statuses, warnings and timing. `score` prints totals, opaque file IDs and, for failed assertions, only the assertion type and index (for example `absent[0]`). Add `--show-names` on your own screen only to see file names and the asserted text, which otherwise stay in the private snapshot. With `--against`, it lists changed files and exits with 1 when a file regresses (status worse, recall or order down, or duplicate text up by more than 0.5 %). A `<sample>.expect.json` beside a sample, for example `{"pages": ["ok", "blank", "ok"], "never_warnings": ["failed"]}`, adds assertions; a failing one also fails `score`. `status` and `error` assertions are checked even when a conversion fails or crashes, and an unexpected failure counts as a failed assertion. `doc2md lab fixtures <new-folder>` writes the synthetic fixtures for a quick try into a folder it creates, outside any git repository. It builds them in a private temporary folder and publishes each file exclusively into the folder it holds open, so a link planted meanwhile stops the run instead of redirecting a write.
+
+### Package layout
+
+The code lives in the `doc2md` package under `src/doc2md/`. `pdf_to_markdown.py`, `rag_module.py` and `batch_convert.py` remain as re-export shims for the web app, the desktop app and existing scripts. They will be removed in 4.0.
 
 ## Usage Examples
 
@@ -41,14 +119,6 @@ python pdf_to_markdown.py
 ```
 
 Drag files into the desktop app or browse to select them. Configure the local endpoint, model and acknowledgement in web Settings before launching the desktop app. Desktop reruns create numbered files such as `report (2).md` unless **Skip Existing** is selected.
-
-### Batch Processing (CLI)
-
-```bash
-python batch_convert.py ./pdfs --recursive --output ./markdown --workers 4
-```
-
-Without `--output`, results go under `<input_dir>/markdown/`. Recursive conversion preserves relative folders and ignores the output tree. Existing destinations are skipped with a message. Conflicting planned names and aliases to input files stop the batch before conversion. Use `--dry-run` to inspect the plan. Safe publication requires a destination filesystem that supports hard links.
 
 ### Supported Input Formats
 
@@ -195,13 +265,16 @@ The served page supplies a per-launch token through a meta element. API clients 
 ### Docker Usage
 
 ```bash
-docker build -t pdf-md-converter .
-docker run --network none -v "$PWD/input:/input:ro" -v "$PWD/output:/output" pdf-md-converter
+docker build -t doc2md .
+docker run --network none -v "$PWD/input:/input:ro" -v "$PWD/output:/output" doc2md
+docker run --network none -v "$PWD/input:/input:ro" doc2md convert /input/record.pdf
 ```
+
+The image runs `doc2md batch /input --output /output --recursive` by default, as a non-root user, with the default install (no Java, chromadb or torch).
 
 ## License
 
-This build is for internal firm use only. PyMuPDF and pymupdf4llm are AGPL-3.0 dependencies. The project source license is in [LICENSE](LICENSE).
+This build is for internal firm use only. PyMuPDF and pymupdf4llm are AGPL-3.0 dependencies; distribution outside the firm needs counsel's review or a commercial licence. The project source license is in [LICENSE](LICENSE).
 
 ## Contributing
 

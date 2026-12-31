@@ -1,7 +1,11 @@
-# Keep all local data out of the context, including .env, logs, vector
-# stores, prompts, documents, virtual environments and installers.
+# Keep all local data out of the build context, including .env, logs, jobs,
+# vector stores, prompts, documents, virtual environments and installers.
+# Only the package's Python sources and its metadata are sent; anything else
+# under src/ (samples, notes, caches) stays out. tests/test_packaging.py
+# checks this with nested canary files.
 **
-!requirements.txt
-!batch_convert.py
-!pdf_to_markdown.py
-!rag_module.py
+!pyproject.toml
+!README.md
+!LICENSE
+!src/doc2md/**/*.py
+src/**/__pycache__

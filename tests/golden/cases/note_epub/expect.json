@@ -1,0 +1,27 @@
+{
+  "fixture": "note_epub",
+  "source": "handbook.epub",
+  "options": {},
+  "error": null,
+  "status": "ok",
+  "method": "ebooklib",
+  "pages": [],
+  "warnings": [],
+  "structure": {
+    "headings": 5,
+    "list_items": 6,
+    "table_rows": 2,
+    "page_markers": 0
+  },
+  "min": {
+    "recall": 1.0,
+    "order": 0.95
+  },
+  "max": {
+    "dup": 0.27,
+    "replacement_chars": 0
+  },
+  "known_issues": [
+    "The generated table of contents repeats chapter titles (dup)."
+  ]
+}

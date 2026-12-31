@@ -1,0 +1,323 @@
+"""``doc2md`` command line: convert, batch, inspect and the golden-gate lab.
+
+stdout carries only the requested output (Markdown or ``--json``); progress,
+warnings and logs go to stderr. Exit codes: 0 success, 1 failure, 2 usage
+error, 3 converted with failed pages (``convert`` only).
+"""
+from __future__ import annotations
+
+import os as _os
+# Local-only: ONNX Runtime (pulled in by PyMuPDF layout and ChromaDB) enables
+# Microsoft 1DS telemetry by default on macOS. It must be off before any import
+# that can load onnxruntime. Set unconditionally; do not let callers re-enable it.
+_os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+# Hugging Face Hub (sentence-transformers, rag-local) makes registry and telemetry
+# requests even with local_files_only=True. Models must already be on disk.
+_os.environ["HF_HUB_OFFLINE"] = "1"
+_os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+
+import argparse
+import json
+import logging
+import os
+import sys
+from pathlib import Path
+
+from . import __version__
+
+EXIT_OK, EXIT_FAILED, EXIT_PARTIAL = 0, 1, 3
+
+
+def _add_conversion_options(parser):
+    group = parser.add_argument_group("conversion options (defaults match the v2 app)")
+    group.add_argument("--force-ocr", action="store_true", help="OCR every PDF page with local Tesseract")
+    group.add_argument("--tables", choices=["auto", "pdfplumber", "tabula", "off"], default="auto",
+                       help="PDF table detection on the per-page path (tabula needs Java)")
+    group.add_argument("--no-fast-path", action="store_true",
+                       help="Skip PyMuPDF4LLM and use the per-page extractor")
+    group.add_argument("--tika", action="store_true", help="Use a local Apache Tika server (needs Java)")
+    group.add_argument("--no-headers", action="store_true", help="Do not infer headings from font sizes")
+    group.add_argument("--no-metadata", action="store_true", help="Omit the YAML front matter")
+    group.add_argument("--wrap-xml", action="store_true", help='Wrap output in <document name="...">')
+
+
+def _options(args):
+    from .options import ConvertOptions
+    return ConvertOptions(force_ocr=args.force_ocr, tables=args.tables, fast_path=not args.no_fast_path,
+                          use_tika=args.tika, detect_headers=not args.no_headers,
+                          include_metadata=not args.no_metadata, wrap_xml=args.wrap_xml)
+
+
+def _ranges(numbers):
+    """[1, 2, 3, 5] -> '1–3, 5'."""
+    numbers, parts = sorted(numbers), []
+    for n in numbers:
+        if parts and n == parts[-1][1] + 1:
+            parts[-1][1] = n
+        else:
+            parts.append([n, n])
+    return ", ".join(f"{a}" if a == b else f"{a}–{b}" for a, b in parts)
+
+
+def _error(message, code=None):
+    print(f"doc2md: error: {message}", file=sys.stderr)
+    return EXIT_FAILED
+
+
+def cmd_convert(args):
+    import doc2md
+    from .export import publish_output
+
+    def progress(event):
+        if args.verbose:
+            print(f"[{event.current}/{event.total}] {event.message}", file=sys.stderr)
+
+    from .export import file_identity, require_replaceable
+
+    target = expected = None
+    if args.output:
+        target = Path(args.output)
+        suffix = {"markdown": ".md", "html": ".html", "txt": ".txt", "docx": ".docx"}[args.format]
+        if target.is_dir():
+            target = target / (Path(args.file).stem + suffix)
+        # --overwrite replaces only this file, as it is now.
+        if args.overwrite:
+            try:
+                require_replaceable(target)
+            except FileExistsError as error:
+                return _error(f"{target}: {error.strerror}")
+        expected = file_identity(target)
+    try:
+        result = doc2md.convert(args.file, _options(args), progress=progress)
+    except doc2md.Doc2MdError as error:
+        if args.json:
+            print(json.dumps({"error": {"code": error.code, "message": str(error)}}))
+        return _error(str(error))
+    for warning in result.warnings:
+        print(f"Warning: {warning}", file=sys.stderr)
+
+    written = None
+    if target is not None:
+        try:
+            if result.failed_pages:
+                # A partial result is always published exclusively under a
+                # .partial name; it never replaces anything, even with --overwrite.
+                from .batch import partial_path
+                written = publish_output(args.file, partial_path(target), result.markdown, args.format,
+                                         unique=True)
+                kept = f"Kept {target}; the" if os.path.lexists(target) else "The"
+                print(f"{kept} partial result is in {written.name}", file=sys.stderr)
+            else:
+                written = publish_output(args.file, target, result.markdown, args.format,
+                                         overwrite=args.overwrite, expected=expected)
+        except FileExistsError:
+            if args.overwrite:
+                return _error(f"{target} changed during conversion; kept it. Convert again.")
+            return _error(f"{target} exists. Use --overwrite to replace it.")
+        except (OSError, ValueError) as error:
+            return _error(str(error))
+        print(f"Wrote {written}", file=sys.stderr)
+
+    if args.json:
+        data = result.to_dict(include_markdown=written is None)
+        data["output"] = str(written) if written else None
+        print(json.dumps(data, ensure_ascii=False))
+    elif written is None:
+        if args.format != "markdown":
+            return _error("--format other than markdown needs --output")
+        sys.stdout.write(result.markdown)
+        if not result.markdown.endswith("\n"):
+            sys.stdout.write("\n")
+    if result.failed_pages:
+        print(f"Partial: pages {_ranges(result.failed_pages)} failed. Review the original.",
+              file=sys.stderr)
+        return EXIT_PARTIAL
+    return EXIT_OK
+
+
+def cmd_batch(args):
+    from . import batch
+    if args.output is None:
+        print(f"Output folder: {Path(args.input_dir) / 'markdown'}", file=sys.stderr)
+    return batch.run(args.input_dir, args.output, args.format, args.recursive, args.workers,
+                     args.extensions, args.dry_run, overwrite=args.overwrite, options=_options(args),
+                     as_json=args.json, error=args.parser.error)
+
+
+def cmd_inspect(args):
+    import doc2md
+    try:
+        report = doc2md.inspect(args.file)
+    except doc2md.Doc2MdError as error:
+        if args.json:
+            print(json.dumps({"error": {"code": error.code, "message": str(error)}}))
+        return _error(str(error))
+    if args.json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False))
+        return EXIT_OK
+    src = report.source
+    print(f"{src.name}: {src.format.upper()}, {src.size_bytes:,} bytes"
+          + ("" if report.supported else " (unsupported format)"))
+    if report.encrypted:
+        print("Encrypted: yes (password required)")
+    if report.pages:
+        print(f"Pages: {len(report.pages)}")
+        kinds = {}
+        for page in report.pages:
+            kinds.setdefault(page.kind, []).append(page.number)
+        for kind in ("text", "scan", "faint", "blank"):
+            if kind in kinds:
+                print(f"  {kind:<6} {_ranges(kinds[kind])}")
+        print(f"Text characters: {sum(p.chars for p in report.pages):,}")
+    for key in ("title", "author", "creationDate"):
+        if report.metadata.get(key):
+            print(f"{key}: {report.metadata[key]}")
+    for warning in report.warnings:
+        print(f"Warning: {warning}", file=sys.stderr)
+    return EXIT_OK
+
+
+def cmd_lab_fixtures(args):
+    from .lab import snapshot, synthetic
+    out = Path(args.out).expanduser()
+    try:
+        snapshot.ensure_outside_repository(out)
+        paths = synthetic.write_fixtures(out)
+    except (OSError, ValueError) as error:
+        return _error(str(error))
+    for name, path in paths.items():
+        print(f"{name}: {path}")
+    return EXIT_OK
+
+
+def cmd_lab_snapshot(args):
+    from .lab import snapshot
+
+    def progress(index, total, fid):
+        print(f"[{index}/{total}] {fid}", file=sys.stderr)
+    try:
+        out = snapshot.snapshot(args.samples, args.out, label=args.label, recursive=not args.no_recursive,
+                                options=_options(args), progress=progress)
+    except (OSError, ValueError) as error:
+        return _error(str(error))
+    summary = snapshot.summarise(snapshot.load(out))
+    print(f"Snapshot written to {out}", file=sys.stderr)
+    print(json.dumps(summary) if args.json else _format_summary(summary))
+    return EXIT_OK
+
+
+def _format_summary(summary):
+    lines = [f"files {summary['files']}: {summary['ok']} ok, {summary['partial']} partial, "
+             f"{summary['error']} error, {summary['crash']} crash",
+             f"pages {summary['pages']}: {summary['failed_pages']} failed, {summary['blank_pages']} blank; "
+             f"warnings {summary['warnings']}; expect.json failures {summary['expect_failures']}",
+             f"mean recall {summary['recall']}, order {summary['order']}, dup {summary['dup']} "
+             f"(vs each document's own text layer); {summary['elapsed_s']} s"]
+    return "\n".join(lines)
+
+
+def cmd_lab_score(args):
+    from .lab import snapshot
+    try:
+        record = snapshot.load(args.snapshot)
+        summary = snapshot.summarise(record)
+        report = snapshot.compare(args.snapshot, args.against, args.tolerance) if args.against else None
+    except ValueError as error:
+        return _error(str(error))
+    names = {fid: str(entry.get("name", fid)) for fid, entry in record["files"].items()}
+    label = (lambda fid: names.get(fid, fid)) if args.show_names else (lambda fid: fid)
+    failing = {fid: e for fid, e in record["files"].items() if e.get("expect_failures")}
+
+    def problems(entry):
+        """Assertion type and index only, unless --show-names asks for the text."""
+        if args.show_names and isinstance(entry.get("expect_details"), list):
+            return [str(d) for d in entry["expect_details"]]
+        return [f"{f.get('type')}[{f.get('index')}]" if isinstance(f, dict) else "assertion"
+                for f in entry["expect_failures"]]
+    if args.json:
+        print(json.dumps({"summary": summary, "compare": report,
+                          "expect_failures": {label(k): problems(e) for k, e in failing.items()}}))
+    else:
+        print(_format_summary(summary))
+        for fid, entry in failing.items():
+            print(f"expect.json {label(fid)}: {'; '.join(problems(entry))}")
+        if report:
+            print(f"vs baseline: {len(report['same'])} same, {len(report['changed'])} changed, "
+                  f"{len(report['new'])} new, {len(report['missing'])} missing, "
+                  f"{len(report['regressions'])} regressed")
+            for change in report["changed"]:
+                print(f"  CHANGED {label(change['id'])} +{change['added']} -{change['removed']} lines")
+            for item in report["regressions"]:
+                print(f"  REGRESSION {label(item['id'])}: {'; '.join(item['problems'])}")
+    regressed = bool(report and report["regressions"]) or bool(failing)
+    return EXIT_FAILED if regressed else EXIT_OK
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="doc2md", description="Convert documents to Markdown on this machine. Nothing is uploaded.")
+    parser.add_argument("--version", action="version", version=f"doc2md {__version__}")
+    parser.add_argument("-v", "--verbose", action="count", default=0, help="Log to stderr (-vv for debug)")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    p = sub.add_parser("convert", help="Convert one document (Markdown to stdout unless -o)")
+    p.add_argument("file")
+    p.add_argument("-o", "--output", help="Output file or existing folder (never replaced unless --overwrite)")
+    p.add_argument("-f", "--format", choices=["markdown", "html", "txt", "docx"], default="markdown")
+    p.add_argument("--overwrite", action="store_true",
+                   help="Replace an existing output file (never with a partial result)")
+    p.add_argument("--json", action="store_true", help="Print the ConversionResult as JSON")
+    _add_conversion_options(p)
+    p.set_defaults(func=cmd_convert)
+
+    p = sub.add_parser("batch", help="Convert a folder into a separate output folder")
+    from .batch import add_arguments
+    add_arguments(p)
+    p.add_argument("--overwrite", action="store_true", help="Replace existing output files")
+    p.add_argument("--json", action="store_true", help="Print a JSON summary on stdout")
+    _add_conversion_options(p)
+    p.set_defaults(func=cmd_batch, parser=p)
+
+    p = sub.add_parser("inspect", help="Describe a document: pages, text layer, scanned pages")
+    p.add_argument("file")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_inspect)
+
+    lab = sub.add_parser("lab", help="Golden-gate lab: synthetic fixtures and private-sample snapshots")
+    labsub = lab.add_subparsers(dest="lab_command", required=True, metavar="LAB_COMMAND")
+    p = labsub.add_parser("fixtures", help="Write the synthetic fixtures into a new folder")
+    p.add_argument("out", help="New folder outside any git repository (must not exist)")
+    p.set_defaults(func=cmd_lab_fixtures)
+    p = labsub.add_parser("snapshot", help="Convert private samples into a snapshot kept outside any repo")
+    p.add_argument("samples", help="Folder of local sample documents (never committed)")
+    p.add_argument("--out", help="Snapshot folder (default: a new folder in the user lab directory)")
+    p.add_argument("--label", help="Name prefix for the default snapshot folder (one plain name)")
+    p.add_argument("--no-recursive", action="store_true", help="Do not scan subfolders")
+    p.add_argument("--json", action="store_true")
+    _add_conversion_options(p)
+    p.set_defaults(func=cmd_lab_snapshot)
+    p = labsub.add_parser("score", help="Summarise a snapshot; with --against, gate on regressions")
+    p.add_argument("snapshot")
+    p.add_argument("--against", help="Baseline snapshot to compare with")
+    p.add_argument("--tolerance", type=float, default=0.005, help="Allowed recall/order/dup change")
+    p.add_argument("--show-names", action="store_true",
+                   help="Print sample file names and asserted text (local screen only)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_lab_score)
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    level = logging.WARNING if args.verbose == 0 else logging.INFO if args.verbose == 1 else logging.DEBUG
+    logging.basicConfig(level=level, stream=sys.stderr, format="%(levelname)s %(name)s: %(message)s")
+    try:
+        return args.func(args)
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
