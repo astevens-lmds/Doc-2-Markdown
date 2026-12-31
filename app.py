@@ -1,5 +1,8 @@
-from flask import Flask, request, jsonify, send_from_directory
-from flask_cors import CORS
+from flask import Flask, request, jsonify, send_file, send_from_directory, render_template
+import ipaddress
+import re
+import secrets
+from urllib.parse import urlsplit
 import os
 import json
 import shutil
@@ -11,21 +14,59 @@ import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from werkzeug.utils import secure_filename
-from pdf_to_markdown import DocumentConverter, load_config, save_config, check_dependencies, load_usage, PROVIDER_MODELS
+from pdf_to_markdown import (
+    ClientFactory, DocumentConverter, ProviderError, PROVIDERS, check_dependencies,
+    cloud_allowed, load_config, load_usage, local_url, provider_json, provider_models,
+    save_config,
+)
 
-app = Flask(__name__, static_folder='frontend', static_url_path='')
-CORS(app)
+app = Flask(__name__, static_folder=None, template_folder="frontend")
+SESSION_TOKEN = secrets.token_urlsafe(32)
+CONFIG_LOCK = threading.Lock()
+TEMP_DIR = Path(os.environ.get("DOC2MD_DATA_DIR") or Path(__file__).parent) / "jobs"
+TEMP_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-# Ensure temp directory exists
-TEMP_DIR = Path(tempfile.gettempdir()) / "doc2md_uploads"
-TEMP_DIR.mkdir(parents=True, exist_ok=True)
+
+def _local_host(host):
+    try:
+        if not re.fullmatch(r"(?:localhost|[0-9.]+|\[::1\])(?::[0-9]+)?", host, re.I):
+            return False
+        authority = urlsplit("//" + host)
+        return authority.port != 0 and (authority.hostname == "localhost" or
+                                        ipaddress.ip_address(authority.hostname).is_loopback)
+    except ValueError:
+        return False
+
+
+@app.before_request
+def protect_request():
+    host = request.environ.get("HTTP_HOST", "")
+    origin = request.headers.get("Origin")
+    if not _local_host(host) or (origin is not None and origin != f"{request.scheme}://{host}"):
+        return jsonify(error="Loopback and same origin required"), 403
+    if request.method not in {"GET", "HEAD"} or (
+            request.path.startswith("/api/") and request.path != "/api/status"):
+        token = request.headers.get("X-Session-Token", "")
+        if not secrets.compare_digest(token.encode(), SESSION_TOKEN.encode()):
+            return jsonify(error="Reload this page to start a new session"), 403
+
+
+@app.after_request
+def local_headers(response):
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+    return response
+
 
 # Persistent log file. Lives next to the rest of the user data so it
 # survives across app launches and is visible whether you ran from
 # /Applications, a DMG mount, or a source checkout.
 LOG_DIR = Path(os.environ.get("DOC2MD_DATA_DIR") or Path(__file__).parent) / "logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
-LOG_FILE = LOG_DIR / "server.log"
+LOG_FILE = LOG_DIR / "events.log"
 
 
 def _configure_logging():
@@ -35,6 +76,9 @@ def _configure_logging():
     )
     file_handler = RotatingFileHandler(
         LOG_FILE, maxBytes=2_000_000, backupCount=3, encoding="utf-8")
+    # The browser log is restricted to application events. Flask tracebacks
+    # may contain absolute paths or data supplied by the caller.
+    file_handler.addFilter(lambda record: not record.exc_info)
     file_handler.setFormatter(fmt)
     file_handler.setLevel(logging.INFO)
 
@@ -49,98 +93,78 @@ def _configure_logging():
     app.logger.setLevel(logging.INFO)
     app.logger.propagate = False
 
-    # Werkzeug's request log too, so HTTP 5xx requests are easy to spot
-    werk = logging.getLogger("werkzeug")
-    werk.addHandler(file_handler)
-    werk.setLevel(logging.INFO)
-
 
 _configure_logging()
-app.logger.info("Doc-2-Markdown starting (log file: %s)", LOG_FILE)
+app.logger.info("Doc-2-Markdown starting")
 
 # Initialize document converter
 converter = DocumentConverter()
 
-# A safe default model per provider — used when the saved config has a
-# model that doesn't belong to the currently selected provider (e.g. user
-# switched from Datalab to OpenRouter but config.default_model is still
-# "datalab/marker-ocr", which OpenRouter rejects with HTTP 400).
-# Defaults verified against the live OpenRouter catalog. OpenRouter uses
-# dots in version suffixes (claude-sonnet-4.6), the static PROVIDER_MODELS
-# table in pdf_to_markdown.py used dashes (claude-sonnet-4-6) which is why
-# the saved config could end up pointing at a model that doesn't exist.
-PROVIDER_DEFAULT_MODELS = {
-    "openrouter": "anthropic/claude-sonnet-4.6",
-    "openai": "gpt-5-mini",
-    "anthropic": "claude-sonnet-4-5",
-    "google": "gemini-2.5-flash",
-    "datalab": "datalab/marker-ocr",
-}
-
-
-def _resolve_model(provider, configured_model):
-    """Return a model id valid for the given provider, falling back to a
-    sensible default when the configured one doesn't belong here.
-
-    For OpenRouter we check the live catalog (cached) first, because the
-    static PROVIDER_MODELS table has gone stale and contains model ids
-    that OpenRouter actually rejects (e.g. openai/gpt-5.5-mini)."""
-    if not configured_model:
-        return PROVIDER_DEFAULT_MODELS.get(provider)
-
-    if provider == "openrouter":
-        live = _fetch_openrouter_models()
-        if live and configured_model in live:
-            return configured_model
-        if live:
-            # Live catalog reachable but the saved model isn't real — fall
-            # back to a default that IS real on OpenRouter, in priority
-            # order. These are checked at request time against the live
-            # list, so the first one that's actually offered wins.
-            for candidate in (PROVIDER_DEFAULT_MODELS.get("openrouter"),
-                              "anthropic/claude-sonnet-4.5",
-                              "anthropic/claude-3.5-sonnet",
-                              "openai/gpt-5-mini",
-                              "openai/gpt-4o-mini"):
-                if candidate and candidate in live:
-                    return candidate
-            return next(iter(live))
-
-    if configured_model in PROVIDER_MODELS.get(provider, {}):
-        return configured_model
-    return PROVIDER_DEFAULT_MODELS.get(provider, configured_model)
-
-@app.route('/')
+@app.get("/")
+@app.get("/index.html")
 def index():
-    return send_from_directory(app.static_folder, 'index.html')
+    return render_template("index.html", session_token=SESSION_TOKEN, cloud=cloud_allowed())
 
-@app.route('/api/status', methods=['GET'])
+
+@app.get("/app.js")
+@app.get("/index.css")
+def assets():
+    return send_from_directory(app.template_folder, request.path[1:])
+
+
+@app.get("/api/status")
 def get_status():
-    missing_deps = check_dependencies()
-    return jsonify({
-        "status": "online",
-        "missing_dependencies": missing_deps,
-        "log_file": str(LOG_FILE),
-    })
+    return jsonify(status="online", missing_dependencies=check_dependencies())
 
-@app.route('/api/config', methods=['GET', 'POST'])
+
+def _public_config(config):
+    fields = ("active_provider", "default_model", "local_base_url", "local_model", "local_vision")
+    public = {key: config[key] for key in fields}
+    public["api_keys"] = {p: bool(config["api_keys"].get(p, "").strip())
+                          for p in PROVIDERS if p != "local"}
+    return public
+
+
+def _available(provider):
+    return provider == "local" or (cloud_allowed() and provider in PROVIDERS)
+
+
+@app.route("/api/config", methods=["GET", "POST"])
 def config_api():
-    if request.method == 'GET':
-        return jsonify(load_config())
-    else:
-        # Merge incoming changes onto the existing config so partial saves
-        # don't wipe unrelated fields.
-        existing = load_config()
-        incoming = request.json or {}
-        merged = {**existing, **incoming}
-        if "api_keys" in incoming:
-            merged["api_keys"] = {**existing.get("api_keys", {}), **incoming["api_keys"]}
-        # Keep default_model consistent with the active provider.
-        merged["default_model"] = _resolve_model(
-            merged.get("active_provider"), merged.get("default_model"))
-        save_config(merged)
-        return jsonify({"status": "success", "config": merged})
-        
+    with CONFIG_LOCK:
+        config = load_config()
+        if request.method != "POST":
+            return jsonify(_public_config(config))
+        changes = request.get_json(silent=True)
+        if not isinstance(changes, dict) or changes.keys() - _public_config(config).keys():
+            return jsonify(error="Unsupported settings"), 400
+        keys = changes.pop("api_keys", {})
+        if not isinstance(keys, dict) or any(
+                p == "local" or not _available(p) or not isinstance(k, str) for p, k in keys.items()):
+            return jsonify(error="Invalid provider key"), 400
+        if any(type(v) is not (bool if k == "local_vision" else str) for k, v in changes.items()):
+            return jsonify(error="Invalid settings"), 400
+        config.update(changes)
+        config["api_keys"].update({p: k.strip() for p, k in keys.items()})
+        config.pop("openrouter_api_key", None)
+        provider = config["active_provider"]
+        if not _available(provider):
+            return jsonify(error="Provider unavailable"), 400
+        try:
+            config["local_base_url"] = local_url(config["local_base_url"])
+        except (ValueError, OSError):
+            return jsonify(error="Enter a loopback HTTP endpoint"), 400
+        config["local_model"] = config["local_model"].strip()
+        if provider == "local":
+            if "default_model" in changes and "local_model" not in changes:
+                config["local_model"] = config["default_model"].strip()
+            config["default_model"] = config["local_model"]
+        elif config["default_model"] not in _models_for_provider(provider, config):
+            return jsonify(error="Choose a model for the selected provider"), 400
+        save_config(config)
+        return jsonify(status="success", config=_public_config(config))
+
+
 @app.route('/api/usage', methods=['GET'])
 def usage_api():
     return jsonify(load_usage())
@@ -155,7 +179,7 @@ def _hash_stream(stream, chunk_size=1 << 20):
             break
         h.update(buf)
     stream.seek(0)
-    return h.hexdigest()[:16]
+    return h.hexdigest()
 
 
 # Async job state. /api/convert kicks off a background thread and returns
@@ -168,7 +192,7 @@ _JOBS_LOCK = threading.Lock()
 
 def _set_job(job_id, **patch):
     with _JOBS_LOCK:
-        state = _JOBS.setdefault(job_id, {})
+        state = _JOBS.setdefault(job_id, {"job_id": job_id})
         state.update(patch)
         state['updated_at'] = time.time()
 
@@ -179,16 +203,12 @@ def _get_job(job_id):
         return dict(state) if state else None
 
 
-def _run_conversion(job_id, input_path, output_path, output_filename,
+def _run_conversion(job_id, input_path, output_path,
                     job_dir, config, use_ai_flag, use_ocr_flag,
                     provider, api_key, vision_model, override_model):
     """Run conversion in a background thread, streaming progress to _JOBS."""
     try:
-        from pdf_to_markdown import ClientFactory
-
-        is_high_end = provider == "datalab"
-        use_vision = is_high_end or (
-            use_ocr_flag and bool(vision_model) and bool(api_key))
+        use_vision = use_ai_flag and use_ocr_flag
 
         def progress_callback(current, total, message):
             pct = int((current / total) * 100) if total else 0
@@ -207,106 +227,113 @@ def _run_conversion(job_id, input_path, output_path, output_filename,
             'progress_callback': progress_callback,
         }
 
-        ai_model = None
-        if (use_ai_flag or use_vision) and api_key:
-            kwargs['ai_client'] = ClientFactory.get_client(provider, api_key)
-            ai_model = _resolve_model(
-                provider, override_model or config.get("default_model"))
-            kwargs['ai_model'] = ai_model
-            kwargs['vision_model'] = vision_model
+        if use_ai_flag:
+            client = ClientFactory.get_client(provider, api_key, config["local_base_url"])
+            client.models = _models_for_provider(provider, config)
+            kwargs.update(ai_client=client, ai_model=override_model, vision_model=vision_model,
+                          custom_prompt=config.get("custom_prompt") or None)
 
-        _set_job(job_id, status='running', percent=0, total=1, current=0,
-                 message='Starting conversion...', model=ai_model)
+        _set_job(job_id, status="running", message="Starting conversion...")
 
-        markdown_content, result_path, cost_info = converter.convert_file(
+        markdown_content, _, cost_info = converter.convert_file(
             input_path=str(input_path),
             output_path=str(output_path),
             **kwargs
         )
 
-        # Persist output outside the job_dir so we can tear it down
-        persisted_output = TEMP_DIR / f"{job_id}_{output_filename}"
-        shutil.copy2(result_path, persisted_output)
-        shutil.rmtree(job_dir, ignore_errors=True)
+        failed = cost_info.get("failed_pages", [])
+        (job_dir / "checkpoint.json").unlink(missing_ok=True)
+        _set_job(job_id, status="partial" if failed else "done", percent=100,
+                 message="Review failed pages" if failed else "Complete.",
+                 markdown=markdown_content, cost_info=cost_info, failed_pages=failed,
+                 warnings=cost_info.get("warnings", []))
+    except Exception as exc:
+        app.logger.error("Conversion failed (job=%s, type=%s)", job_id, type(exc).__name__)
+        if isinstance(exc, ProviderError):
+            error = str(exc)
+        elif isinstance(exc, PermissionError) and "password-protected" in str(exc):
+            error = "PDF is password-protected."
+        elif isinstance(exc, PermissionError):
+            error = "Access denied. Check provider and file permissions."
+        else:
+            error = "Conversion failed. Check the file type and installed readers."
+        _set_job(job_id, status="error", error=error,
+                 resumable=(job_dir / "checkpoint.json").exists())
+    finally:
+        input_path.unlink(missing_ok=True)
+        if not (job_dir / "checkpoint.json").exists():
+            for marker in job_dir.glob("?" * 64):
+                marker.unlink(missing_ok=True)
 
-        _set_job(job_id,
-                 status='done',
-                 percent=100,
-                 message='Complete.',
-                 filename=output_filename,
-                 markdown=markdown_content,
-                 path=str(persisted_output),
-                 cost_info=cost_info)
 
-    except Exception as e:
-        app.logger.exception(
-            "Conversion failed (job_id=%s, provider=%s)", job_id, provider)
-        _set_job(job_id,
-                 status='error',
-                 error=str(e),
-                 resumable=(job_dir / 'checkpoint.json').exists(),
-                 log_file=str(LOG_FILE))
-
-
-@app.route('/api/convert', methods=['POST'])
+@app.post("/api/convert")
 def convert():
-    if 'file' not in request.files:
-        return jsonify({"error": "No file provided"}), 400
-
-    file = request.files['file']
-    if file.filename == '':
-        return jsonify({"error": "Empty filename"}), 400
-
+    file = request.files.get("file")
+    if not file or not file.filename:
+        return jsonify(error="Select a file"), 400
+    suffix = Path(file.filename).suffix.lower()
+    if suffix not in {".pdf", ".docx", ".msg", ".eml", ".mobi", ".epub", ".txt"}:
+        return jsonify(error="Unsupported format"), 400
+    filename = (secure_filename(Path(file.filename).stem) or "document") + suffix
     config = load_config()
+    use_ai = request.form.get("use_ai", "false").lower() == "true"
+    use_ocr = request.form.get("use_ocr", "false").lower() == "true"
+    provider, model, api_key, vision = "local", None, "", None
+    if use_ocr and suffix != ".pdf":
+        return jsonify(error="OCR requires a PDF"), 400
+    if use_ai:
+        provider, model = request.form.get("provider"), request.form.get("model")
+        if not provider or not _available(provider):
+            return jsonify(error="Select an available provider"), 400
+        if suffix not in {".pdf", ".epub"} or (provider == "datalab" and suffix != ".pdf"):
+            return jsonify(error="AI requires PDF or EPUB. DataLabs requires PDF."), 400
+        api_key = config["api_keys"].get(provider, "").strip()
+        if provider != "local" and not api_key:
+            return jsonify(error="Set a key for this provider"), 400
+        if provider == "local":
+            try:
+                config["local_base_url"] = local_url(config["local_base_url"])
+            except (ValueError, OSError):
+                return jsonify(error="Invalid local endpoint"), 400
+        models = _models_for_provider(provider, config)
+        if not model or model not in models:
+            return jsonify(error="Select a valid model for this provider"), 400
+        vision = request.form.get("vision_model", model) if use_ocr else None
+        if (use_ocr and (vision != model or not models[model].get("vision"))) or (
+                not use_ocr and request.form.get("vision_model")):
+            return jsonify(error="Select one vision-capable model for OCR"), 400
 
-    filename = secure_filename(file.filename)
-    job_id = _hash_stream(file.stream)
+    job_id = secrets.token_hex(16)
     job_dir = TEMP_DIR / job_id
-    job_dir.mkdir(parents=True, exist_ok=True)
-
     input_path = job_dir / filename
-    if not input_path.exists():
+    output_filename = Path(filename).stem + ".md"
+    try:
+        job_dir.mkdir(mode=0o700)
+        if use_ai and not use_ocr and provider != "datalab":
+            # Independent attempts may copy a snapshot. The converter validates
+            # the model, prompt and extracted input before reusing any chunk.
+            identity = _hash_stream(file.stream)
+            for prior in TEMP_DIR.glob("*/checkpoint.json"):
+                if (prior.parent / identity).is_file():
+                    try:
+                        shutil.copyfile(prior, job_dir / "checkpoint.json")
+                        break
+                    except FileNotFoundError:
+                        continue
+            (job_dir / identity).touch()
         file.save(input_path)
-
-    output_filename = f"{Path(filename).stem}.md"
-    output_path = job_dir / output_filename
-
-    # Provider can be overridden per-request from the upload screen
-    # (cross-provider model picker). Falls back to the saved active provider.
-    provider = (request.form.get('provider')
-                or config.get("active_provider", "openrouter"))
-    api_key = config.get("api_keys", {}).get(provider, "")
-    use_ai_flag = request.form.get('use_ai', 'true').lower() == 'true'
-    use_ocr_flag = request.form.get('use_ocr', 'false').lower() == 'true'
-    override_model = request.form.get('model') or None
-    # When Force OCR is on, the upload-screen model picker is what reads
-    # each page as an image. Fall back to the saved vision_model config
-    # only if the caller didn't pick one for this run.
-    vision_model = (request.form.get('vision_model')
-                    or (override_model if use_ocr_flag else None)
-                    or config.get("vision_model"))
-
-    _set_job(job_id,
-             status='queued',
-             filename=output_filename,
-             input_name=filename,
-             percent=0,
-             current=0,
-             total=1,
-             message='Queued...',
-             provider=provider,
-             resumed=(job_dir / 'checkpoint.json').exists())
-
-    t = threading.Thread(
-        target=_run_conversion,
-        args=(job_id, input_path, output_path, output_filename, job_dir,
-              config, use_ai_flag, use_ocr_flag, provider, api_key,
-              vision_model, override_model),
-        daemon=True,
-    )
-    t.start()
-
-    return jsonify({"job_id": job_id, "status": "queued"})
+        _set_job(job_id, status="queued", filename=output_filename,
+                 input_name=filename, percent=0, current=0, total=1, message="Queued...",
+                 provider=provider, model=model)
+        threading.Thread(target=_run_conversion, daemon=True, args=(
+            job_id, input_path, job_dir / "output.md", job_dir,
+            config, use_ai, use_ocr, provider, api_key, vision, model)).start()
+    except (OSError, RuntimeError):
+        shutil.rmtree(job_dir, ignore_errors=True)
+        with _JOBS_LOCK:
+            _JOBS.pop(job_id, None)
+        return jsonify(error="Unable to stage upload or start conversion"), 500
+    return jsonify(job_id=job_id, status="queued")
 
 
 @app.route('/api/convert/status/<job_id>', methods=['GET'])
@@ -345,10 +372,11 @@ def estimate():
 
     try:
         text = ""
+        estimated_chars = 0
         page_count = 0
         if suffix == '.pdf':
             try:
-                import fitz
+                import pymupdf as fitz
                 doc = fitz.open(tmp_path)
                 page_count = len(doc)
                 # Cap at first 50 pages for estimation; large books would
@@ -357,21 +385,21 @@ def estimate():
                     if i >= 50:
                         # Extrapolate from sampled pages
                         avg = len(text) / max(1, i)
-                        text += " " * int(avg * (page_count - i))
+                        estimated_chars = int(avg * page_count)
                         break
                     text += page.get_text()
                 doc.close()
             except Exception as e:
-                app.logger.warning("estimate: PDF text extraction failed: %s", e)
+                app.logger.warning("Estimate failed for PDF")
         else:
             try:
                 with open(tmp_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    text = f.read()
+                    text = f.read(1_000_000)
             except Exception:
                 text = ""
 
         # Rough token count: chars / 4 (avoids loading tiktoken just for est)
-        token_count = max(1, len(text) // 4)
+        token_count = max(1, (estimated_chars or len(text)) // 4)
         # Output usually a bit longer than input after AI enhancement
         output_tokens = int(token_count * 1.2)
 
@@ -397,15 +425,15 @@ def estimate():
         estimates = {}
         if all_providers:
             keys = config.get("api_keys", {}) or {}
-            for prov in ("datalab", "anthropic", "openai", "google", "openrouter"):
-                if not keys.get(prov):
+            for prov in PROVIDERS:
+                if not _available(prov) or (prov != "local" and not keys.get(prov, "").strip()):
                     continue
-                for mid, meta in _models_for_provider(prov).items():
+                for mid, meta in _models_for_provider(prov, config).items():
                     estimates[f"{prov}::{mid}"] = cost_for(meta)
             response_provider = 'merged'
         else:
-            provider = provider_req or config.get('active_provider') or 'openrouter'
-            for mid, meta in _models_for_provider(provider).items():
+            provider = provider_req or config['active_provider']
+            for mid, meta in _models_for_provider(provider, config).items():
                 estimates[mid] = cost_for(meta)
             response_provider = provider
 
@@ -423,15 +451,12 @@ def estimate():
             pass
 
 
-_CHECKPOINT_ARTIFACTS = {'checkpoint.json', 'checkpoint.json.tmp'}
-
-
 @app.route('/api/jobs', methods=['GET'])
 def list_jobs():
     """List incomplete conversion jobs that can be resumed."""
     jobs = []
     for d in TEMP_DIR.iterdir():
-        if not d.is_dir():
+        if d.is_symlink() or not d.is_dir() or not re.fullmatch("[a-f0-9]{32}", d.name):
             continue
         checkpoint_file = d / 'checkpoint.json'
         if not checkpoint_file.exists():
@@ -440,8 +465,8 @@ def list_jobs():
             state = json.loads(checkpoint_file.read_text(encoding='utf-8'))
         except (json.JSONDecodeError, OSError):
             continue
-        inputs = [p.name for p in d.iterdir()
-                  if p.is_file() and p.name not in _CHECKPOINT_ARTIFACTS]
+        job = _get_job(d.name)
+        inputs = [job["input_name"]] if job else []
         jobs.append({
             "job_id": d.name,
             "input_files": inputs,
@@ -456,13 +481,18 @@ def list_jobs():
 @app.route('/api/jobs/<job_id>', methods=['DELETE'])
 def delete_job(job_id):
     """Discard a partial job and its checkpoint."""
-    # Prevent path traversal
-    safe_id = Path(job_id).name
-    job_dir = TEMP_DIR / safe_id
-    if job_dir.is_dir() and job_dir.parent == TEMP_DIR:
-        shutil.rmtree(job_dir, ignore_errors=True)
-        return jsonify({"status": "deleted", "job_id": safe_id})
-    return jsonify({"error": "job not found"}), 404
+    if not re.fullmatch("[a-f0-9]{32}", job_id):
+        return jsonify(error="Unknown job"), 404
+    with _JOBS_LOCK:
+        if _JOBS.get(job_id, {}).get("status") in {"queued", "running"}:
+            return jsonify(error="Job is active"), 409
+        job_dir = TEMP_DIR / job_id
+        if job_dir.is_symlink() or not job_dir.is_dir():
+            return jsonify(error="Unknown job"), 404
+        shutil.rmtree(job_dir)
+        _JOBS.pop(job_id, None)
+    return jsonify(status="deleted", job_id=job_id)
+
 
 _OPENROUTER_CACHE = {"models": None, "fetched_at": 0}
 
@@ -472,17 +502,14 @@ def _fetch_openrouter_models():
     IDs. Cached for the lifetime of the process plus 1 hour to avoid
     hammering the endpoint. Returns {} on any failure so the static
     fallback is used."""
-    import time
-    import urllib.request
+    if not cloud_allowed():
+        return {}
     if (_OPENROUTER_CACHE["models"] is not None
             and time.time() - _OPENROUTER_CACHE["fetched_at"] < 3600):
         return _OPENROUTER_CACHE["models"]
     try:
-        req = urllib.request.Request(
-            "https://openrouter.ai/api/v1/models",
-            headers={"User-Agent": "Doc-2-Markdown/2.3"})
-        with urllib.request.urlopen(req, timeout=8) as r:
-            payload = json.loads(r.read().decode("utf-8"))
+        payload = provider_json("openrouter", "https://openrouter.ai/api/v1/models",
+                                method="GET", attempts=2, deadline=time.monotonic() + 8)
         out = {}
         for entry in payload.get("data", []):
             mid = entry.get("id")
@@ -506,71 +533,44 @@ def _fetch_openrouter_models():
         _OPENROUTER_CACHE["fetched_at"] = time.time()
         app.logger.info("Fetched %d OpenRouter models", len(out))
         return out
-    except Exception as e:
-        app.logger.warning("OpenRouter model fetch failed: %s — using static fallback", e)
+    except (ProviderError, TypeError, ValueError):
+        app.logger.warning("Catalog unavailable")
         return {}
 
 
-def _models_for_provider(provider):
-    """Return {model_id: meta} for the given provider. Uses live OpenRouter
-    catalog when available, falls back to the static PROVIDER_MODELS table."""
+def _models_for_provider(provider, config):
+    if not _available(provider):
+        return {}
     if provider == "openrouter":
-        return _fetch_openrouter_models() or PROVIDER_MODELS.get("openrouter", {})
-    return PROVIDER_MODELS.get(provider, {})
+        return _fetch_openrouter_models() or provider_models(provider, config)
+    return provider_models(provider, config)
 
 
-@app.route('/api/models', methods=['GET'])
+@app.get("/api/models")
 def get_models():
-    """Return the model catalog.
-
-    Query params:
-      provider: provider id. Defaults to active provider in config.
-      all_providers: 'true' returns the union of every provider where the
-                     user has an API key configured. Each model entry gains
-                     a 'provider' field so the caller knows which client
-                     to instantiate for that model.
-      vision_only: 'true' filters to vision-capable models only.
-    """
     config = load_config()
-    vision_only = request.args.get('vision_only', '').lower() == 'true'
-
-    if request.args.get('all_providers', '').lower() == 'true':
-        keys = config.get("api_keys", {}) or {}
-        merged = {}
-        providers_seen = []
-        for prov in ("datalab", "anthropic", "openai", "google", "openrouter"):
-            if not keys.get(prov):
+    vision = request.args.get("vision_only") == "true"
+    merged = request.args.get("all_providers") == "true"
+    active = config["active_provider"]
+    requested = request.args.get("provider", active)
+    if not merged and not _available(requested):
+        return jsonify(error="Provider unavailable"), 400
+    models = {}
+    providers = []
+    for provider in PROVIDERS if merged else [requested]:
+        if not _available(provider) or (merged and provider != "local" and
+                                        not config["api_keys"].get(provider, "").strip()):
+            continue
+        providers.append(provider)
+        for model, meta in _models_for_provider(provider, config).items():
+            if vision and not meta.get("vision"):
                 continue
-            for mid, meta in _models_for_provider(prov).items():
-                if vision_only and not meta.get('vision'):
-                    continue
-                entry = dict(meta)
-                entry['provider'] = prov
-                # Namespace the key to avoid collisions across providers
-                # (e.g. "claude-sonnet-4-6" exists on both Anthropic-direct
-                # and as "anthropic/claude-sonnet-4-6" on OpenRouter).
-                merged[f"{prov}::{mid}"] = entry
-            providers_seen.append(prov)
-        return jsonify({
-            "all_providers": True,
-            "providers": providers_seen,
-            "active_provider": config.get("active_provider"),
-            "default": PROVIDER_DEFAULT_MODELS.get(config.get("active_provider")),
-            "models": merged,
-            "model_count": len(merged),
-        })
+            key = f"{provider}::{model}" if merged else model
+            models[key] = dict(meta, provider=provider)
+    return jsonify(models=models, providers=providers, provider=requested,
+                   active_provider=active, default=config["default_model"],
+                   all_providers=merged, model_count=len(models))
 
-    provider = request.args.get('provider') or config.get("active_provider", "openrouter")
-    models = _models_for_provider(provider)
-    if vision_only:
-        models = {k: v for k, v in models.items() if v.get('vision')}
-
-    return jsonify({
-        "provider": provider,
-        "default": PROVIDER_DEFAULT_MODELS.get(provider),
-        "models": models,
-        "model_count": len(models),
-    })
 
 @app.route('/api/logs', methods=['GET'])
 def get_logs():
@@ -594,15 +594,17 @@ def get_logs():
 
 @app.route('/api/download', methods=['GET'])
 def download():
-    path = request.args.get('path')
-    if not path or not os.path.exists(path):
-        return jsonify({"error": "File not found"}), 404
-        
-    return send_from_directory(
-        os.path.dirname(path), 
-        os.path.basename(path),
-        as_attachment=True
-    )
+    job_id = request.args.get("job_id")
+    state = _get_job(job_id)
+    if not state or state["status"] not in {"done", "partial"}:
+        return jsonify(error="Unknown output"), 404
+    directory = TEMP_DIR / job_id
+    output = directory / "output.md"
+    if (directory.is_symlink() or output.is_symlink() or not output.is_file()
+            or output.resolve().parent.parent != TEMP_DIR.resolve()):
+        return jsonify(error="Unknown output"), 404
+    return send_file(output, download_name=state["filename"], as_attachment=True)
+
 
 if __name__ == '__main__':
     port = int(os.environ.get("DOC2MD_PORT", "5005"))
