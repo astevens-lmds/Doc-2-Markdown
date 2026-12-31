@@ -189,6 +189,7 @@ def stopped(job, seconds=60):
     assert job not in app._CANCELS
 
 
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")  # the simulated kill
 def test_web_never_reports_done_for_an_interrupted_or_failed_job(web, tmp_path, monkeypatch):
     from unittest.mock import Mock
     allow(web, tmp_path)
