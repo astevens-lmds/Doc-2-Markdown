@@ -20,6 +20,11 @@ from __future__ import annotations
 
 from . import score as scoring
 
+# Every ``type`` a failure can have. ``doc2md lab score`` prints only these.
+ASSERTION_TYPES = frozenset({
+    "status", "method", "pages", "warnings", "has_warnings", "never_warnings", "contains", "absent",
+    "structure", "min", "max", "error", "expect.json"})
+
 
 def _fail(failures, kind, index, detail):
     failures.append({"type": kind, "index": index, "detail": detail})

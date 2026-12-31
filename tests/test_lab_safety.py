@@ -299,3 +299,23 @@ def test_conversion_and_score_use_the_same_bytes(tmp_path, monkeypatch):
     (entry,) = lab_snapshot.load(out)["files"].values()
     assert entry["recall"] == 1.0
     assert entry["source_sha256"] == hashlib.sha256(original).hexdigest()
+
+
+# --- PR #9 re-review follow-up: manifest values are validated before reports --------
+
+@pytest.mark.parametrize("entry", [
+    {"status": "ok", "expect_failures": [{"type": "Private client name", "index": 0}]},
+    {"status": "ok", "expect_failures": [{"type": "contains", "index": "Private phrase"}]},
+    {"status": "ok", "expect_failures": [{"type": "contains", "index": -1}]},
+    {"status": "ok", "expect_failures": [{"type": "contains", "index": True}]},
+    {"status": "ok", "expect_failures": ["Private phrase"]},
+    {"status": "Private status text"},
+    {"status": "ok", "recall": "Private recall text"},
+    {"status": "ok", "pages": ["Private page"]},
+])
+def test_manifest_values_are_validated_before_reports(tmp_path, capsys, entry):
+    make_snapshot(tmp_path / "a", {"0123456789ab": entry})
+    for args in ((), ("--json",)):
+        code, out, err = run(capsys, "lab", "score", tmp_path / "a", *args)
+        assert code == 1 and "Invalid snapshot manifest" in err
+        assert "Private" not in out + err

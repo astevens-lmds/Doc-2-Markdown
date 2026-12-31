@@ -21,7 +21,8 @@ Privacy rules:
 * outputs are created exclusively relative to the held ``outputs`` folder, so
   swapping a folder for a link mid-run redirects nothing;
 * manifest IDs must be 12 lowercase hex digits, so ``score`` reads only
-  ``outputs/<id>.md`` inside each snapshot;
+  ``outputs/<id>.md`` inside each snapshot; statuses, page statuses, scores
+  and assertion types and indices are validated before any report;
 * nothing is sent anywhere; conversions run with the default local options;
 * printed reports use opaque file IDs and, for expect.json failures, only the
   assertion type and index. File names and asserted text appear only with
@@ -51,6 +52,9 @@ _FILE_ID = re.compile(r"[0-9a-f]{12}")
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _DIRECTORY = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW
+_STATUSES = ("ok", "partial", "error", "crash")
+_PAGE_STATUSES = ("ok", "blank", "failed")
+_NUMBERS = ("recall", "order", "dup", "elapsed_s", "words_ref", "words_out", "replacement_chars")
 
 
 class UnsafeSource(Exception):
@@ -392,6 +396,35 @@ def _snapshot_into(root_fd, out_fd, outputs_fd, api, Doc2MdError, label, stamp, 
     _write_at(out_fd, SNAPSHOT_FILE, json.dumps(record, indent=2, ensure_ascii=False))
 
 
+def _valid_entry(entry) -> bool:
+    """Values that reports print or compute with have the expected types."""
+    if entry.get("status") not in _STATUSES:
+        return False
+    failures = entry.get("expect_failures", [])
+    if not isinstance(failures, list):
+        return False
+    for failure in failures:
+        if not isinstance(failure, dict) or failure.get("type") not in expect_module.ASSERTION_TYPES:
+            return False
+        index = failure.get("index")
+        if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+            return False
+    pages = entry.get("pages", [])
+    if not isinstance(pages, list) or any(page not in _PAGE_STATUSES for page in pages):
+        return False
+    for key in _NUMBERS:
+        value = entry.get(key)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
+            return False
+    warnings = entry.get("warnings", [])
+    if not isinstance(warnings, list):
+        return False
+    for key in ("sha256", "error", "name"):
+        if entry.get(key) is not None and not isinstance(entry.get(key), str):
+            return False
+    return True
+
+
 def load(snapshot_dir) -> dict:
     """Read and validate ``snapshot.json``. IDs must be 12 lowercase hex digits."""
     folder = Path(snapshot_dir).expanduser()
@@ -406,10 +439,8 @@ def load(snapshot_dir) -> dict:
     if not isinstance(files, dict) or record.get("doc2md_snapshot") != 1:
         raise ValueError(f"Not a doc2md snapshot: {snapshot_dir}")
     for fid, entry in files.items():
-        if not isinstance(fid, str) or not _FILE_ID.fullmatch(fid) or not isinstance(entry, dict):
-            raise ValueError(f"Invalid snapshot manifest: {snapshot_dir}")
-        failures = entry.get("expect_failures", [])
-        if not isinstance(failures, list):
+        if not isinstance(fid, str) or not _FILE_ID.fullmatch(fid) or not isinstance(entry, dict) \
+                or not _valid_entry(entry):
             raise ValueError(f"Invalid snapshot manifest: {snapshot_dir}")
     return record
 
