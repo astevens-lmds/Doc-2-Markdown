@@ -1,6 +1,7 @@
 from email.message import EmailMessage
 from pathlib import Path
 import socket
+import struct
 from unittest.mock import Mock
 
 import docx
@@ -41,7 +42,7 @@ def make_book(path):
 
 
 @pytest.mark.parametrize("kind", ["text.pdf", "scan.pdf", "mixed.pdf", "note.docx",
-                                  "note.eml", "note.epub", "note.txt", "note.msg"])
+                                  "note.eml", "note.epub", "note.txt", "note.msg", "note.mobi"])
 def test_offline_batch(tmp_path, kind, monkeypatch):
     attempts = Mock(side_effect=AssertionError("No sockets expected"))
     monkeypatch.setattr(socket.socket, "connect", attempts)
@@ -59,6 +60,20 @@ def test_offline_batch(tmp_path, kind, monkeypatch):
         path.write_bytes(msg.as_bytes())
     elif path.suffix == ".epub":
         make_book(path)
+    elif path.suffix == ".mobi":
+        # Palm database containing one uncompressed MOBI 6 HTML record.
+        body = b"<html><body><p>synthetic record</p></body></html>"
+        database = bytearray(96)
+        database[60:68] = b"BOOKMOBI"
+        header = bytearray(248)
+        struct.pack_into(">HIIII", database, 76, 2, 96, 0, 96 + len(header), 1)
+        struct.pack_into(">HHIHHI", header, 0, 1, 0, len(body), 1, 4096, 0)
+        struct.pack_into(">4sIIIII", header, 16, b"MOBI", 232, 2, 65001, 1, 6)
+        header[40:80] = b"\xff" * 40
+        struct.pack_into(">IIII", header, 80, 2, 0, 0, 9)
+        struct.pack_into(">I", header, 108, 2)
+        struct.pack_into(">I", header, 244, 0xffffffff)
+        path.write_bytes(database + header + body)
     elif path.suffix == ".msg":
         from extract_msg import OleWriter
         msg = OleWriter()

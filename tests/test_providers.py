@@ -111,3 +111,66 @@ def test_checkpoint_only_after_complete_chunk(tmp_path, transport, bad):
     assert parts[0] == "new"
     split = converter._split_text(chunks[1])
     assert "".join(split) == chunks[1] and max(map(len, split)) <= 12000
+
+
+def test_local_http_without_proxy_or_redirects(monkeypatch):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+    seen = []
+
+    class Stub(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.append((self.path, self.headers.get("Authorization"), body))
+            if len(seen) == 2:
+                self.send_response(307)
+                self.send_header("Location", "https://external.invalid/")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(chat("local reply")).encode())
+
+    monkeypatch.setenv("HTTP_PROXY", "http://external.invalid")
+    monkeypatch.setenv("NO_PROXY", "")
+    with HTTPServer(("127.0.0.1", 0), Stub) as stub:
+        worker = Thread(target=stub.serve_forever, daemon=True)
+        worker.start()
+        try:
+            client = core.LocalClient(f"http://127.0.0.1:{stub.server_port}/v1")
+            assert client.enhance_markdown("synthetic", "example")["content"] == "local reply"
+            with pytest.raises(core.ProviderError, match="307"):
+                client.process_with_vision("png", "example")
+        finally:
+            stub.shutdown()
+            worker.join()
+    assert len(seen) == 2
+    assert all(path == "/v1/chat/completions" and not auth for path, auth, _ in seen)
+    assert seen[0][2]["model"] == "example"
+
+
+def test_embedding_gate(monkeypatch):
+    import rag_module
+    sdk = Mock()
+    monkeypatch.setattr(rag_module, "OpenAI", sdk)
+    with pytest.raises(PermissionError):
+        rag_module.EmbeddingClient("test")
+    sdk.assert_not_called()
+    monkeypatch.setenv("DOC2MD_ALLOW_CLOUD", "1")
+    client = rag_module.EmbeddingClient("test")
+    monkeypatch.delenv("DOC2MD_ALLOW_CLOUD")
+    with pytest.raises(PermissionError):
+        client.embed_batch(["synthetic"])
+    with pytest.raises(PermissionError):
+        client.embed_text("synthetic")
+    sdk.return_value.embeddings.create.assert_not_called()
+
+
+def test_datalab_timeout_does_not_duplicate_upload(tmp_path, monkeypatch, transport):
+    monkeypatch.setenv("DOC2MD_ALLOW_CLOUD", "1")
+    path = tmp_path / "source.pdf"
+    path.write_bytes(b"synthetic")
+    transport.side_effect = [requests.ConnectTimeout(), requests.ReadTimeout()]
+    with pytest.raises(core.ProviderError, match="upload interrupted"):
+        core.DatalabClient("test").process_document(path)
+    assert transport.call_count == 2

@@ -1,6 +1,5 @@
 """Isolate application data and deny external DNS and sockets, including at collection."""
 import ipaddress
-import os
 import socket
 import tempfile
 

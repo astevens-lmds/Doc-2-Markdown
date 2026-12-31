@@ -3,14 +3,9 @@ Tests for the PDF-to-Markdown conversion pipeline.
 Tests DocumentConverter, ExportManager, and error handling.
 """
 
-import os
 import sys
-import json
 import tempfile
-import struct
-import zlib
 from pathlib import Path
-from unittest.mock import patch, MagicMock
 
 import pytest
 

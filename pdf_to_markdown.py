@@ -41,9 +41,6 @@ import requests
 import base64
 import re
 import tempfile
-import subprocess
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import queue
 
 # Configuration and cost tracking files.
 # When running from a read-only location (e.g. a mounted .dmg app bundle),
@@ -200,38 +197,20 @@ def get_rag_module():
             pass
     return None
 
-import email
 from email import policy
 from email.parser import BytesParser
 
 
 def check_dependencies():
     """Check required dependencies."""
-    required = {'pymupdf': 'PyMuPDF', 'PIL': 'Pillow'}
-    if not HAS_DOCX:
-        required['python-docx'] = 'python-docx'
-    if not HAS_MSG:
-        required['extract-msg'] = 'extract-msg'
-    if not HAS_TIKTOKEN:
-        required['tiktoken'] = 'tiktoken'
-    if not HAS_EPUB:
-        required['ebooklib'] = 'ebooklib'
-    if not HAS_MOBI:
-        required['mobi'] = 'mobi'
-        
-    missing = []
-    for module, package in required.items():
-        try:
-            if module == 'pymupdf':
-                import pymupdf as fitz
-            elif module == 'python-docx':
-                import docx
-            elif module == 'extract-msg':
-                import extract_msg
-            elif module == 'PIL':
-                from PIL import Image
-        except ImportError:
-            missing.append(package)
+    import importlib.util
+    required = {"pymupdf": "PyMuPDF", "PIL": "Pillow", "docx": "python-docx",
+                "extract_msg": "extract-msg", "ebooklib": "ebooklib", "mobi": "mobi",
+                "pytesseract": "pytesseract"}
+    missing = [package for name, package in required.items()
+               if importlib.util.find_spec(name) is None]
+    if not shutil.which("tesseract"):
+        missing.append("Tesseract OCR executable")
     return missing
 
 
@@ -504,15 +483,19 @@ def provider_json(provider, url, *, method="POST", attempts=3, deadline=None, **
                             raise ProviderError(f"{provider} returned an error response")
                         return payload
                     reason = f"HTTP {status}"
-                    if status not in (408, 429, 500, 502, 503, 504):
+                    if ("files" in kwargs and status != 429) or status not in (408, 429, 500, 502, 503, 504):
                         raise ProviderError(f"{provider} rejected the request ({reason})")
                     retry = response.headers.get("Retry-After", "")
                     if retry.isdigit():
                         delay = max(delay, int(retry))
-            except (requests.RequestException, ValueError):
+            except (requests.RequestException, ValueError) as exc:
+                if "files" in kwargs and not isinstance(exc, requests.ConnectTimeout):
+                    raise ProviderError(f"{provider} upload interrupted. Check its status before retrying.") from exc
                 reason = "connection failure, timeout or invalid JSON"
             if attempt + 1 == attempts or delay > 30 or time.monotonic() + delay >= deadline:
                 raise ProviderError(f"{provider}: {reason}. Check the endpoint and retry.")
+            for _, stream, _ in kwargs.get("files", {}).values():
+                stream.seek(0)
             time.sleep(delay)
     raise ProviderError(f"{provider} request timed out")
 
@@ -653,12 +636,12 @@ class DatalabClient(OpenRouterClient):
         require_cloud()
         deadline = time.monotonic() + 300
         headers = {"X-Api-Key": self.api_key}
-        # An ambiguous upload timeout may have started paid work. Retry only polling.
+        # Retry uploads only on a connect timeout or explicit throttling.
         with open(file_path, "rb") as source:
             result = provider_json(self.provider, self.base_url, headers=headers,
                 files={"file": ("document.pdf", source, "application/pdf")},
                 data={"langs": "English", "force_ocr": str(force_ocr).lower(), "paginate": "true"},
-                deadline=deadline, attempts=1)
+                deadline=deadline)
         poll = result.get("request_check_url")
         if poll:
             parts = urlsplit(poll)
@@ -1513,13 +1496,7 @@ class DocumentConverter:
         if not HAS_EPUB:
             raise Exception("ebooklib not installed.")
 
-        try:
-            import html
-            import re
-            from bs4 import BeautifulSoup
-            HAS_BS4 = True
-        except ImportError:
-            HAS_BS4 = False
+        HAS_BS4 = _lazy_import("bs4") is not None
 
         try:
             # Import epub from ebooklib (lazy loaded)
@@ -1896,12 +1873,15 @@ class DocumentConverter:
             import re
 
             # Extract MOBI content
-            tempdir, filepath = mobi.extract(mobi_path)
+            tempdir, filepath = mobi.extract(str(mobi_path))
 
             # Read the extracted HTML
             content = []
             html_file = Path(tempdir) / filepath
 
+            if html_file.suffix.lower() == ".pdf":
+                markdown, _, metrics = self.convert_pdf_to_markdown(html_file, _publish=False)
+                return markdown, metrics
             if html_file.suffix.lower() == ".epub":
                 return self.convert_epub_to_markdown(str(html_file))
             if html_file.exists():
@@ -2252,8 +2232,7 @@ class MasterIndexGenerator:
         index_content.insert(2, f"**Total Project Tokens:** {total_tokens}\n---\n")
 
         output_file = folder / "master_index.md"
-        with open(output_file, 'w', encoding='utf-8') as f:
-            f.write("\n".join(index_content))
+        publish_output(folder, output_file, "\n".join(index_content))
             
         return output_file
 
@@ -2842,6 +2821,7 @@ class PDFToMarkdownApp:
                 vector_db_path = os.path.join(os.path.dirname(__file__), vector_db_path)
 
             # Initialize components (uses ChromaDB if available, falls back to numpy-based store)
+            from rag_module import get_vector_store, EmbeddingClient, HybridRetriever
             self.vector_store = get_vector_store(persist_dir=vector_db_path)
             self.embedding_client = EmbeddingClient(api_key=api_key, model=rag_settings.get('embedding_model', 'text-embedding-3-large'))
             self.hybrid_retriever = HybridRetriever(self.vector_store, self.embedding_client)
@@ -2909,6 +2889,7 @@ class PDFToMarkdownApp:
 
         # Run vectorization in background
         def vectorize_all():
+            from rag_module import vectorize_markdown_file
             total = len(md_files)
             success = 0
             for i, md_path in enumerate(md_files):
@@ -2924,7 +2905,7 @@ class PDFToMarkdownApp:
                         success += 1
                         self.safe_update(lambda: self.log(f"Vectorized: {md_path.name} ({chunks} chunks)"))
                 except Exception as e:
-                    self.safe_update(lambda: self.log(f"Error vectorizing {md_path.name}: {e}"))
+                    self.safe_update(lambda msg=f"Error vectorizing {md_path.name}: {e}": self.log(msg))
 
             self.safe_update(lambda: self.rag_status_var.set("Ready"))
             self.safe_update(self.refresh_rag_stats)
@@ -3069,6 +3050,7 @@ class PDFToMarkdownApp:
 
         try:
             doc_type = self.config.get('rag_settings', {}).get('default_doc_type', 'default')
+            from rag_module import vectorize_markdown_file
             doc_id, chunks = vectorize_markdown_file(
                 str(md_path),
                 self.vector_store,
@@ -3189,8 +3171,8 @@ class PDFToMarkdownApp:
                 self.safe_update(lambda: messagebox.showinfo("Success", f"Master Index generated at:\n{outfile}"))
                 self.safe_update(lambda: os.startfile(outfile))
             except Exception as e:
-                self.safe_update(lambda: self.log(f"Index generation failed: {e}"))
-                self.safe_update(lambda: messagebox.showerror("Error", f"Failed to generate index: {e}"))
+                self.safe_update(lambda e=e: self.log(f"Index generation failed: {e}"))
+                self.safe_update(lambda e=e: messagebox.showerror("Error", f"Failed to generate index: {e}"))
 
         thread = threading.Thread(target=run_index)
         thread.daemon = True
@@ -3230,20 +3212,24 @@ class PDFToMarkdownApp:
 
                 self.log(f"Processing: {Path(pdf_path).name}")
 
-                content, _, _ = self.converter.convert_pdf_to_markdown(
+                if Path(pdf_path).resolve() == Path(output_file).resolve() or (
+                        Path(output_file).exists() and Path(output_file).samefile(pdf_path)):
+                    raise ValueError("Cannot merge over an input document")
+                content, _, metrics = self.converter.convert_pdf_to_markdown(
                     pdf_path,
                     output_path=None,
                     extract_images=False,
                     detect_headers=True,
-                    use_ai=False
+                    use_ai=False, _publish=False
                 )
+                if metrics.get("failed_pages"):
+                    raise ValueError(f"Review failed pages in {Path(pdf_path).name}")
 
                 merged_content.append(f"# {Path(pdf_path).stem}\n\n{content}")
 
             final_content = "\n\n---\n\n".join(merged_content)
 
-            with open(output_file, 'w', encoding='utf-8') as f:
-                f.write(final_content)
+            publish_output(pdf_path, output_file, final_content)
 
             self.log(f"Merged {len(items)} files to: {output_file}")
             self.last_output_folder = str(Path(output_file).parent)
@@ -3782,8 +3768,7 @@ class PDFToMarkdownApp:
 
              # self.safe_update(lambda: self.log(f"Converting: {filename}")) # Too noisy for parallel
 
-             try:
-                 md_content, out_path, cost_info = self.converter.convert_file(
+             md_content, out_path, cost_info = self.converter.convert_file(
                     input_path,
                     output_path=output_path, output_format=self.output_format.get(),
                     extract_images=self.extract_images.get(),
@@ -3803,38 +3788,13 @@ class PDFToMarkdownApp:
                     use_tika=self.config.get("use_tika", False),
                     use_tabula=self.config.get("use_tabula", False)
                 )
-             except Exception as e:
-                 if use_ai and "API Error" in str(e):
-                     self.safe_update(lambda: self.log(f"AI failed ({e}), falling back to local conversion..."))
-                     # Fallback retry without AI
-                     md_content, out_path, cost_info = self.converter.convert_file(
-                        input_path,
-                        output_path=output_path, output_format=self.output_format.get(),
-                        extract_images=self.extract_images.get(),
-                        detect_headers=True,
-                        progress_callback=progress_cb,
-                        use_ai=False, # Disable AI for retry
-                        ai_client=None,
-                        ai_model=None,
-                        use_ocr=self.use_ocr.get(),
-                        use_tables=self.use_tables.get(),
-                        use_vision=False, # Disable Vision for retry
-                        vision_model=None,
-                        custom_prompt=custom_prompt,
-                        include_metadata=self.include_metadata.get(),
-                        wrap_xml=self.wrap_xml.get(),
-                        check_cancel=lambda: self.cancel_requested,
-                        use_tika=self.config.get("use_tika", False),
-                        use_tabula=self.config.get("use_tabula", False)
-                    )
-                 else:
-                     raise e
-
+             for warning in cost_info.get("warnings", []):
+                 self.safe_update(lambda warning=warning: self.log(warning))
              if cost_info.get("failed_pages"):
                  raise ValueError(f"Partial output. Check pages {cost_info['failed_pages']}")
 
              # Auto-vectorize for RAG if enabled
-             if (use_ai and cloud_allowed() and HAS_RAG and self.config["rag_settings"].get("enabled")
+             if (use_ai and not isinstance(ai_client, LocalClient) and cloud_allowed() and HAS_RAG and self.config["rag_settings"].get("enabled")
                      and self.config["rag_settings"].get("auto_vectorize", False)):
                  md_path = out_path if out_path else output_path
                  if md_path and os.path.exists(md_path):
@@ -3851,7 +3811,7 @@ class PDFToMarkdownApp:
              return True, cost
 
         except Exception as e:
-            self.safe_update(lambda: self.log(f"Error converting {filename}: {str(e)}"))
+            self.safe_update(lambda e=e: self.log(f"Error converting {filename}: {str(e)}"))
             self.safe_update(lambda: self.update_item_status(item, "Failed", "Error", "-"))
             return False, 0
 
@@ -3922,7 +3882,7 @@ class PDFToMarkdownApp:
 
 def main():
     """Main entry point."""
-    missing = check_dependencies()
+    missing = [pkg for pkg in check_dependencies() if pkg != "Tesseract OCR executable"]
 
     if missing:
         print("Missing required packages:")
