@@ -1,9 +1,7 @@
-.git
-.venv
-__pycache__
-*.pyc
-.env
-config.json
-usage.json
-custom_prompts.json
-output/
+# Keep all local data out of the context, including .env, logs, vector
+# stores, prompts, documents, virtual environments and installers.
+**
+!requirements.txt
+!batch_convert.py
+!pdf_to_markdown.py
+!rag_module.py

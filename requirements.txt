@@ -1,4 +1,4 @@
-PyMuPDF>=1.23.0
+PyMuPDF>=1.24.3
 pymupdf4llm>=0.0.17
 Pillow>=10.0.0
 pdfplumber>=0.10.0
@@ -21,5 +21,4 @@ PyYAML>=6.0
 
 # Web Server
 flask>=3.0.0
-flask-cors>=4.0.0
 requests>=2.31.0
