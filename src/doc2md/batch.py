@@ -325,6 +325,9 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
             print(f"Conflicting output: {target}", file=sys.stderr)
             return 1
         targets.add(key)
+        if overwrite and (target.is_symlink() or (target.exists() and not target.is_file())):
+            print(f"Conflicting output (not a regular file, kept): {target}", file=sys.stderr)
+            return 1
         if (target.exists() or target.is_symlink()) and not overwrite:
             print(f"Skipping existing output: {target}", file=out)
             skipped_paths.append(str(source))

@@ -982,6 +982,19 @@ class EmbeddingClient:
         }
 
 
+def _force_hub_offline():
+    """Keep Hugging Face Hub offline even if the host imported it before doc2md
+    (its constants are read at import time, so the environment alone is late)."""
+    import os
+    import sys
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    constants = getattr(sys.modules.get("huggingface_hub"), "constants", None)
+    if constants is not None:
+        constants.HF_HUB_OFFLINE = True
+        constants.HF_HUB_DISABLE_TELEMETRY = True
+
+
 class LocalEmbeddingClient:
     """
     Local embedding client using sentence-transformers.
@@ -1018,6 +1031,7 @@ class LocalEmbeddingClient:
         if not HAS_SENTENCE_TRANSFORMERS:
             raise ImportError("Local embeddings need the [rag-local] extra (sentence-transformers).")
 
+        _force_hub_offline()
         from sentence_transformers import SentenceTransformer
 
         self.model_name = model

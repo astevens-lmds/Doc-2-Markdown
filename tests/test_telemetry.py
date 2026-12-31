@@ -102,3 +102,24 @@ def test_pdf_conversion_in_a_fresh_home_leaves_no_telemetry(tmp_path, entry):
     assert "ORT True" in result.stdout
     assert _telemetry_files(home, tmp) == []
     assert not (home / "Library" / "Application Support" / "Microsoft").exists()
+
+
+def test_entry_points_force_hugging_face_offline():
+    for rel in ["src/doc2md/__init__.py", "src/doc2md/cli.py", "app.py", "batch_convert.py",
+                "rag_module.py", "pdf_to_markdown.py"]:
+        head = (ROOT / rel).read_text()[:3000]
+        assert '_os.environ["HF_HUB_OFFLINE"] = "1"' in head, rel
+        assert '_os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"' in head, rel
+    assert "HF_HUB_OFFLINE=1" in (ROOT / "start_mac.sh").read_text()
+    assert "HF_HUB_OFFLINE=1" in (ROOT / "Dockerfile").read_text()
+
+
+def test_force_hub_offline_patches_preimported_hub(monkeypatch):
+    import sys
+    import types
+    fake = types.ModuleType("huggingface_hub")
+    fake.constants = types.SimpleNamespace(HF_HUB_OFFLINE=False, HF_HUB_DISABLE_TELEMETRY=False)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake)
+    from doc2md.rag import _force_hub_offline
+    _force_hub_offline()
+    assert fake.constants.HF_HUB_OFFLINE and fake.constants.HF_HUB_DISABLE_TELEMETRY

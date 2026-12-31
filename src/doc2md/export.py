@@ -3,6 +3,7 @@ import errno
 import os
 import re
 import shutil
+import stat
 import tempfile
 from pathlib import Path
 
@@ -38,6 +39,27 @@ def file_identity(path):
     return st.st_dev, st.st_ino
 
 
+def require_replaceable(path):
+    """Raise unless ``path`` is absent or a regular file.
+
+    ``--overwrite`` replaces a previous output file only: never a folder, a
+    link or anything else that happens to sit at the output path.
+    """
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(st.st_mode):
+        raise FileExistsError(errno.EEXIST, "Existing output is not a regular file; it was kept", str(path))
+
+
+def _is_regular(path):
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        return False
+
+
 def publish_output(source, target, content, output_format="markdown", *, overwrite=False, unique=False,
                    expected=_CURRENT):
     """Publish a complete file atomically, refusing collisions by default.
@@ -54,31 +76,56 @@ def publish_output(source, target, content, output_format="markdown", *, overwri
     if not isinstance(content, str) or not content.strip():
         raise ValueError("Conversion produced no content")
     target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=target.parent) as stage:
-        staged = Path(stage) / target.name
-        if output_format == "markdown":
-            staged.write_text(content, encoding="utf-8")
-        else:
-            export = {"html": ExportManager.to_html, "txt": ExportManager.to_txt,
-                      "docx": ExportManager.to_docx}[output_format]
-            if not export(content, str(staged)):
-                raise ValueError("Export failed")
-        if not staged.stat().st_size or (output_format != "docx" and
-                                       not staged.read_text(encoding="utf-8").strip()):
-            raise ValueError("Export produced an empty file")
-        if overwrite:
-            if expected is _CURRENT:
-                expected = file_identity(target)
-            _replace_verified(staged, target, expected, Path(stage))
-            return target
-        # A preflight existence check alone races concurrent writers.
-        for candidate in numbered_paths(target):
-            try:
-                _create_exclusive(staged, candidate)
-                return candidate
-            except FileExistsError:
-                if not unique:
-                    raise
+    if overwrite:
+        require_replaceable(target)
+    stage = tempfile.mkdtemp(dir=target.parent)
+    try:
+        return _publish_staged(source, target, content, output_format, overwrite, unique, expected, stage)
+    finally:
+        _cleanup_stage(Path(stage))
+
+
+def _cleanup_stage(stage):
+    """Remove the private stage without ever deleting recursively.
+
+    Only regular files are unlinked. Anything else (for example a folder that
+    was moved aside and could not be put back) is left in place, so nothing
+    the user owns is destroyed by cleanup.
+    """
+    for entry in list(stage.iterdir()):
+        if _is_regular(entry):
+            entry.unlink()
+    try:
+        stage.rmdir()
+    except OSError:
+        pass
+
+
+def _publish_staged(source, target, content, output_format, overwrite, unique, expected, stage):
+    staged = Path(stage) / target.name
+    if output_format == "markdown":
+        staged.write_text(content, encoding="utf-8")
+    else:
+        export = {"html": ExportManager.to_html, "txt": ExportManager.to_txt,
+                  "docx": ExportManager.to_docx}[output_format]
+        if not export(content, str(staged)):
+            raise ValueError("Export failed")
+    if not staged.stat().st_size or (output_format != "docx" and
+                                   not staged.read_text(encoding="utf-8").strip()):
+        raise ValueError("Export produced an empty file")
+    if overwrite:
+        if expected is _CURRENT:
+            expected = file_identity(target)
+        _replace_verified(staged, target, expected, Path(stage))
+        return target
+    # A preflight existence check alone races concurrent writers.
+    for candidate in numbered_paths(target):
+        try:
+            _create_exclusive(staged, candidate)
+            return candidate
+        except FileExistsError:
+            if not unique:
+                raise
 
 
 def _replace_verified(staged, target, expected, stage):
@@ -100,7 +147,7 @@ def _replace_verified(staged, target, expected, stage):
         os.rename(target, aside)
     except FileNotFoundError:
         raise FileExistsError(errno.EEXIST, "Output changed during conversion", str(target)) from None
-    if file_identity(aside) != tuple(expected):
+    if not _is_regular(aside) or file_identity(aside) != tuple(expected):
         _put_back(aside, target)
         raise FileExistsError(errno.EEXIST, "Output changed during conversion", str(target))
     try:

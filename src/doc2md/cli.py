@@ -11,6 +11,10 @@ import os as _os
 # Microsoft 1DS telemetry by default on macOS. It must be off before any import
 # that can load onnxruntime. Set unconditionally; do not let callers re-enable it.
 _os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+# Hugging Face Hub (sentence-transformers, rag-local) makes registry and telemetry
+# requests even with local_files_only=True. Models must already be on disk.
+_os.environ["HF_HUB_OFFLINE"] = "1"
+_os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 
 import argparse
 import json
@@ -68,7 +72,7 @@ def cmd_convert(args):
         if args.verbose:
             print(f"[{event.current}/{event.total}] {event.message}", file=sys.stderr)
 
-    from .export import file_identity
+    from .export import file_identity, require_replaceable
 
     target = expected = None
     if args.output:
@@ -77,6 +81,11 @@ def cmd_convert(args):
         if target.is_dir():
             target = target / (Path(args.file).stem + suffix)
         # --overwrite replaces only this file, as it is now.
+        if args.overwrite:
+            try:
+                require_replaceable(target)
+            except FileExistsError as error:
+                return _error(f"{target}: {error.strerror}")
         expected = file_identity(target)
     try:
         result = doc2md.convert(args.file, _options(args), progress=progress)
