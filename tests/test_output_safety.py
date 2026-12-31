@@ -148,3 +148,32 @@ def test_batch_partial_never_replaces_existing_output(tmp_path, capsys):
     partial = next(r for r in data["results"] if r["status"] == "partial")
     assert partial["output"].endswith("fax.partial.md") and "fax.md kept" in partial["error"]
     assert existing.read_text() == "complete reviewed transcript"
+
+
+# --- PR #9 re-review, blocking 2: an output root that contains the input ------------
+
+def test_ancestor_output_root_never_reenters_the_input(tmp_path, capsys, monkeypatch):
+    # From the parent: batch cases -r -o . -e .pdf -f txt --overwrite. The nested
+    # cases/cases/record.pdf maps to ./cases/record.txt, an unselected original.
+    monkeypatch.chdir(tmp_path)
+    build("text_pdf", tmp_path / "cases" / "cases")
+    original = tmp_path / "cases" / "record.txt"
+    original.write_text("ORIGINAL, not selected by -e .pdf")
+    with pytest.raises(SystemExit):
+        run(capsys, "batch", "cases", "-r", "-o", ".", "-e", ".pdf", "-f", "txt", "--overwrite")
+    assert original.read_text() == "ORIGINAL, not selected by -e .pdf"
+    # No new file inside the input tree either, with or without --overwrite.
+    original.unlink()
+    with pytest.raises(SystemExit):
+        run(capsys, "batch", "cases", "-r", "-o", ".", "-e", ".pdf", "-f", "txt")
+    assert not original.exists()
+    assert sorted(p.name for p in (tmp_path / "cases").iterdir()) == ["cases"]
+
+
+def test_ancestor_output_root_outside_the_input_tree_is_allowed(tmp_path, capsys, monkeypatch):
+    # The same ancestor destination is fine while no target lands in the input.
+    monkeypatch.chdir(tmp_path)
+    build("note_txt", tmp_path / "cases")
+    code, _, _ = run(capsys, "batch", "cases", "-o", ".")
+    assert code == 0 and (tmp_path / "note.md").is_file()
+    assert sorted(p.name for p in (tmp_path / "cases").iterdir()) == ["note.txt"]

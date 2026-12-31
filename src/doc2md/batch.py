@@ -6,6 +6,9 @@ Output-safety rules from v2.4.2/2.4.3 hold unchanged:
 * output goes to a separate folder (default ``<input>/markdown``), never beside
   the sources, and an output folder that is the input (compared by filesystem
   identity, so case and Unicode aliases count) is refused;
+* only a dedicated child destination may lie inside the input tree: with any
+  other destination (for example an ancestor, ``-o .`` from the parent) a plan
+  whose target re-enters the input tree is refused before any work starts;
 * only the selected destination, and outputs a previous default run verifiably
   generated, are left out of the inputs; every other source is converted;
 * the whole plan is validated before any work starts: case-insensitive name
@@ -171,9 +174,10 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
     root = Path(input_dir)
     if is_within(root, output_root) and is_within(output_root, root):
         fail("Choose an output directory separate from the input")
-    # Leave out the selected destination (when it lies inside the input),
-    # nothing else wholesale.
-    if is_within(output_root, root):
+    # A destination inside the input is a dedicated child folder; leave it out
+    # of the inputs, nothing else wholesale.
+    child_destination = is_within(output_root, root)
+    if child_destination:
         files = [f for f in files if not is_within(f, output_root)]
     default_tree = root / "markdown"
     if output and default_tree.is_dir() and not is_within(root, default_tree):
@@ -204,6 +208,12 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
     skipped_paths = []
     for source in files:
         target = destination(source) / (source.stem + OUTPUT_SUFFIX[output_format])
+        if not child_destination and is_within(target, root):
+            # An ancestor destination (-o . from the parent) maps a nested
+            # cases/cases/x.pdf onto cases/x.txt: never write into the input
+            # tree except through a dedicated child destination.
+            fail(f"Output {target} would land inside the input folder. "
+                 "Choose a destination outside it, or a subfolder of it.")
         key = unicodedata.normalize("NFD", str(target.resolve())).casefold()
         clash = key in targets or (target.exists() and identity(target) in inputs)
         # Whatever the filters selected, never write over a file that sits in
