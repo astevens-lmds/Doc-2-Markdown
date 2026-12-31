@@ -118,8 +118,9 @@ def cmd_convert(args):
         suffix = {"markdown": ".md", "html": ".html", "txt": ".txt", "docx": ".docx"}[args.format]
         if target.is_dir():
             target = target / (Path(args.file).stem + suffix)
-        # --overwrite replaces only this file, as it is now.
-        if args.overwrite:
+        # --overwrite replaces only this file, as it is now. (A split export is a folder:
+        # see publish_volumes.)
+        if args.overwrite and not args.split_pages:
             try:
                 require_replaceable(target)
             except FileExistsError as error:
@@ -155,8 +156,22 @@ def cmd_convert(args):
             result.body.keep()  # not published: a rerun reuses every finished page
 
 
+def _report_volumes(volumes):
+    folder, planned = volumes["folder"], volumes["planned"]
+    if volumes["replaced"]:
+        print(f"Moved the previous set to {volumes['replaced']}; doc2md never deletes it. "
+              "Delete it when you no longer need it.", file=sys.stderr)
+    elif volumes["refused"]:
+        print(f"Warning: kept {planned}: it is not an unmodified doc2md set ({volumes['refused']}).",
+              file=sys.stderr)
+    elif folder != planned:
+        print(f"Kept {planned}; use --overwrite to replace an unmodified doc2md set.", file=sys.stderr)
+    print(f"Wrote {len(volumes['volumes'])} volumes and {volumes['index'].name} to {folder}{os.sep}",
+          file=sys.stderr)
+
+
 def _finish_convert(args, result, target, expected, record):
-    from .batch import MANIFEST, read_manifest, record_exports
+    from .batch import MANIFEST, record_exports
     from .export import publish_output, publish_volumes
     for warning in result.warnings:
         print(f"Warning: {warning}", file=sys.stderr)
@@ -173,9 +188,9 @@ def _finish_convert(args, result, target, expected, record):
         try:
             from .batch import partial_path
             base = partial_path(target) if result.failed_pages else target
+            # A partial set never replaces anything, even with --overwrite.
             volumes = publish_volumes(args.file, base, result.body, args.split_pages,
-                                      overwrite=args.overwrite and not result.failed_pages,
-                                      manifest=read_manifest(target.parent), unique=bool(result.failed_pages))
+                                      overwrite=args.overwrite and not result.failed_pages)
             written = volumes["index"]
             for kept in volumes.get("recovered", ()):
                 print(f"Warning: kept {kept} from an interrupted publish; review it", file=sys.stderr)
@@ -183,11 +198,9 @@ def _finish_convert(args, result, target, expected, record):
                 record_exports(target.parent, volumes["digests"])
             except OSError:
                 print(f"Warning: could not update {MANIFEST}", file=sys.stderr)
-        except FileExistsError as error:
-            return _error(f"{error.filename} exists. Use --overwrite only for unmodified doc2md exports.")
         except (OSError, ValueError) as error:
             return _error(str(error))
-        print(f"Wrote {len(volumes['volumes'])} volumes and {written}", file=sys.stderr)
+        _report_volumes(volumes)
     elif target is not None:
         try:
             if result.failed_pages:
@@ -399,7 +412,8 @@ def build_parser():
                    help="Replace only an unmodified doc2md export")
     p.add_argument("--json", action="store_true", help="Print the ConversionResult as JSON")
     p.add_argument("--split-pages", type=int, metavar="N",
-                   help="Write volumes of N pages (name.vol01.md ...) and name.index.md (needs -o)")
+                   help="Write volumes of N pages (name.vol01.md ...) and name.index.md into the folder "
+                        "name.volumes/ (needs -o)")
     _add_conversion_options(p)
     _add_execution_options(p)
     p.set_defaults(func=cmd_convert)

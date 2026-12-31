@@ -290,20 +290,20 @@ def _publish(policy, spec, item, result):
         if not manifest and batch.MANIFEST in os.listdir(fd):
             raise PathDenied()
         record = ExportRecord(manifest.get(target.relative_to(dest).as_posix()))
-    prefix = target.parent.relative_to(dest).as_posix()
-    local = {k.rsplit("/", 1)[-1]: v for k, v in manifest.items()
-             if (k.rsplit("/", 1)[0] if "/" in k else ".") == prefix}
     volumes, digests, recovered = [], {}, []
     with policy.output_directory(target.parent):
         name = Path(target.name)
         split = spec.get("split_pages")
         if split:
+            # One folder, name.volumes/, published by a single rename. A partial set never
+            # replaces anything; with overwrite a verified previous set is renamed aside.
             published = publish_volumes(source, batch.partial_path(name) if result.failed_pages else name,
-                                        result.body, split, overwrite=item["overwrite"] and not result.failed_pages,
-                                        manifest=local, unique=bool(result.failed_pages))
+                                        result.body, split, overwrite=item["overwrite"] and not result.failed_pages)
             actual = published["index"]
-            volumes = [str(target.parent / path.name) for path in published["volumes"]]
-            recovered = [str(target.parent / Path(path).name) for path in published.get("recovered", ())]
+            volumes = [str(target.parent / path) for path in published["volumes"]]
+            recovered = [str(target.parent / path) for path in published.get("recovered", ())]
+            if published["replaced"]:
+                recovered.append(str(target.parent / published["replaced"]))
             digests = published["digests"]
         elif result.failed_pages:
             actual = publish_output(source, batch.partial_path(name), result.body, spec["format"],
@@ -313,7 +313,7 @@ def _publish(policy, spec, item, result):
             actual = publish_output(source, name, result.body, spec["format"],
                                     overwrite=item["overwrite"], expected=item["expected"], record=record)
             digests = {actual.name: record.digest}
-    actual = target.parent / actual.name
+    actual = target.parent / actual
     with policy.output_directory(dest):
         import fcntl
         fd = os.open(".", os.O_RDONLY)
@@ -381,7 +381,8 @@ def convert_one(policy, egress, spec, item, token, progress, checkpoint):
             result.body.keep()
         raise
     for kept in recovered[:20]:
-        # An interrupted earlier publish had moved this file aside; it was put back for review.
+        # Kept for the user: a file an interrupted earlier publish left for review, or the
+        # previous volume set, renamed aside (doc2md never deletes it).
         warnings.append(dict(code="RECOVERED_FILE", path=kept))
     for warning in result.warnings[:20]:
         warnings.append(dict(code="CONVERSION_WARNING", text=untrusted(opaque(source), warning[:300])))

@@ -501,15 +501,17 @@ def test_split_volumes_and_segmented_reads(tmp_path):
                            output={"dir": "vols", "split_pages": 100}, wait_seconds=0)
         done = client.wait(data["job_id"])
         assert done["status"] == "done"
-        names = sorted(p.name for p in (root / "vols").iterdir() if not p.name.startswith("."))
+        assert sorted(p.name for p in (root / "vols").iterdir() if not p.name.startswith(".")) == [
+            "record.volumes"]
+        names = sorted(p.name for p in (root / "vols/record.volumes").iterdir())
         assert names == ["record.index.md", "record.vol01.md", "record.vol02.md", "record.vol03.md"]
-        assert "201–230" in (root / "vols/record.index.md").read_text()
+        assert "201–230" in (root / "vols/record.volumes/record.index.md").read_text()
         # Reading a volume or the index checks the whole set against the index digests.
-        volume = client.call("read_markdown", path="vols/record.vol02.md", max_chars=50)
+        volume = client.call("read_markdown", path="vols/record.volumes/record.vol02.md", max_chars=50)
         assert volume["volume_set"] == {"state": "complete", "count": 3, "problems": []}
-        with open(root / "vols/record.vol03.md", "a") as stream:
+        with open(root / "vols/record.volumes/record.vol03.md", "a") as stream:
             stream.write("edited\n")
-        index = client.call("read_markdown", path="vols/record.index.md", max_chars=50)
+        index = client.call("read_markdown", path="vols/record.volumes/record.index.md", max_chars=50)
         assert index["volume_set"]["state"] == "incomplete"
         assert index["volume_set"]["problems"] == ["record.vol03.md: changed since it was published"]
         # Page windows read only the stored segments they need; offsets page through all text.

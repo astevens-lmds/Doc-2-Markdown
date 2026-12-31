@@ -201,16 +201,20 @@ def test_split_volumes_keep_page_numbers_and_index_bates(tmp_path):
     published = publish_volumes(path, out / "record.md", result.body, 10)
     names = [p.name for p in published["volumes"]]
     assert names == ["record.vol01.md", "record.vol02.md", "record.vol03.md"]
-    third = (out / names[2]).read_text()
+    folder = out / "record.volumes"     # one folder, holding the index too
+    assert published["folder"] == folder and published["index"] == folder / "record.index.md"
+    assert sorted(p.name for p in out.iterdir()) == ["record.volumes"]
+    third = (folder / names[2]).read_text()
     assert re.findall(r"\[\[PAGE_START: (\d+)\]\]", third) == [str(n) for n in range(21, 24)]
     assert "volume: 3 of 3" in third and "volume_pages: 21-23" in third
     index = published["index"].read_text()
     assert "| 1 | record.vol01.md | 1–10 | 10 | SYN0000001–SYN0000010 |" in index
     assert "| 3 | record.vol03.md | 21–23 | 3 | SYN0000021–SYN0000023 |" in index
     assert "ok 23, blank 0, failed 0, skipped 0 (total 23)" in index
-    with pytest.raises(FileExistsError):  # never replaces without the export digest
-        publish_volumes(path, out / "record.md", result.body, 10)
-    body = "".join(re.split(r"\n---\n\n", (out / n).read_text(), maxsplit=1)[-1] for n in names)
+    again = publish_volumes(path, out / "record.md", result.body, 10)   # never replaces: the next free name
+    assert again["folder"] == out / "record.volumes (2)" and again["replaced"] is None
+    assert (folder / "record.index.md").read_text() == index
+    body = "".join(re.split(r"\n---\n\n", (folder / n).read_text(), maxsplit=1)[-1] for n in names)
     assert all(f"Synthetic visit note {i}.0" in body for i in range(1, 24))
 
 

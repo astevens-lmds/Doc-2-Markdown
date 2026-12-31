@@ -613,6 +613,7 @@ def _volume_zip(job_dir, source, result, split_pages, stem):
     folder = job_dir / "volumes"
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir(mode=0o700)
+    # The same publisher as CLI and MCP: a staged, verified folder placed by one rename.
     published = publish_volumes(source, folder / (stem + ".md"), result.body, split_pages)
     if verify_volume_set(published["index"])["state"] != "complete":
         raise RuntimeError("Volume set failed verification")
