@@ -5,6 +5,13 @@ All notable changes to PDF-MD Converter will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0] - 2026-12-31 — Local MCP server
+
+- Added `doc2md-mcp` with 11 typed stdio tools, progress, bounded Markdown resources, page rendering and hidden-text warnings. The server offers only local conversion modes.
+- Added operator and client root checks, private SQLite jobs, spawned workers, cancellation, resume, and a content-free local audit log.
+- MCP text is explicitly marked as untrusted. Use only an offline host and model with client data. The caller controls where it sends results.
+- Added stdio, schema, restart, privacy, sandbox, and output safety tests. Core conversion goldens are unchanged.
+
 ## [3.0.0a1] - 2026-12-31 — Phase 1: core package, CLI and golden-gate lab (alpha)
 
 Conversion output is unchanged: every synthetic golden fixture converts byte for byte as in 2.4.3.

@@ -3,7 +3,7 @@
 [![Python 3.11–3.13](https://img.shields.io/badge/python-3.11%E2%80%933.13-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**Version 3.0.0a1 (alpha) · Internal firm use only.** Convert PDF, DOCX, TXT, MSG, EML, EPUB and MOBI documents to Markdown on this computer.
+**Version 3.0.0 · Internal firm use only.** Convert PDF, DOCX, TXT, MSG, EML, EPUB and MOBI documents to Markdown on this computer.
 
 ## Local processing
 
@@ -31,7 +31,7 @@ brew install tesseract                   # local OCR for scanned pages
 doc2md --version
 ```
 
-The default install contains the converters and local OCR only. It does not include chromadb, torch, Tika or Flask. Add extras as needed, for example `uv tool install --python 3.12 ".[rag]"`:
+The default install contains the converters, local OCR and stdio MCP server. It does not include chromadb, torch, Tika or Flask. Add extras as needed, for example `uv tool install --python 3.12 ".[rag]"`:
 
 | Extra | Adds |
 |-------|------|
@@ -40,7 +40,7 @@ The default install contains the converters and local OCR only. It does not incl
 | `java` | Tika and Tabula (need a Java runtime) |
 | `web` | Flask, for `python app.py` |
 | `gui` | Drag and drop for the legacy desktop app (also needs Python with Tk) |
-| `dev` | pytest and pyflakes |
+| `dev` | pytest, pyflakes and JSON Schema validation |
 
 The `rag` extra alone has no local embedding engine: its OpenAI client is a cloud provider and stays disabled. For local embeddings install `rag-local`. Its client loads the `all-MiniLM-L6-v2` model with `local_files_only=True` and never downloads at run time, so place the model in the Hugging Face cache once. On a machine allowed to reach Hugging Face, run `python -c "from huggingface_hub import snapshot_download; snapshot_download('sentence-transformers/all-MiniLM-L6-v2')"`. This fetches public model weights only, never documents. Or copy an existing `~/.cache/huggingface/hub/models--sentence-transformers--all-MiniLM-L6-v2` folder. Set `HF_HUB_OFFLINE=1` to make sure nothing is fetched later.
 
@@ -60,6 +60,89 @@ python app.py
 On Windows, activate with `.venv\Scripts\activate`. Open `http://127.0.0.1:5005/`. The legacy desktop command `python pdf_to_markdown.py` also requires Python's Tk extension. Optional Tika parsing uses an already running server at `127.0.0.1:9998`.
 
 Direct launches store settings, logs and jobs in the source directory unless `DOC2MD_DATA_DIR` specifies another directory. An installed `doc2md` without `DOC2MD_DATA_DIR` uses `~/Library/Application Support/Doc-2-Markdown` on macOS. Keep this directory private and outside synced folders. The web UI displays whether a key is saved. Saved keys are stored in the local settings file.
+
+## MCP server for local agents
+
+**Internal firm use only. Use synthetic files with cloud-backed clients.** A stdio connection keeps the server on this machine. The calling host can still forward tool results, images, file paths, and conversation history to its model or logs. Client records require a verified offline host and model, local unsynced storage, and outbound network controls. Never point the examples below at real matters on a hosted agent.
+
+Install with `uv tool install --python 3.12 .` from the checkout. Run `command -v doc2md-mcp` to find the executable. Install Tesseract for scans and make sure the host's PATH includes it. The server uses the [official Python SDK](https://github.com/modelcontextprotocol/python-sdk/tree/v2.4.1) over stdio. It opens no listening port. This version requires POSIX directory descriptors and was tested on macOS. Create a local folder for synthetic testing with `mkdir -p "$HOME/Doc2mdDemo"`. Replace the example paths with absolute paths on your machine.
+
+### Client setup
+
+**[Claude Code](https://code.claude.com/docs/en/mcp)**
+
+```bash
+claude mcp add --scope user \
+  --env DOC2MD_ALLOWED_ROOTS="$HOME/Doc2mdDemo" \
+  --env DOC2MD_ALLOW_CLOUD=0 \
+  --transport stdio doc2md -- "$(command -v doc2md-mcp)"
+```
+
+**Claude Desktop** — merge the entry into `~/Library/Application Support/Claude/claude_desktop_config.json` and restart. Desktop may need an explicit PATH for Homebrew.
+
+```json
+{
+  "mcpServers": {
+    "doc2md": {
+      "command": "/Users/me/.local/bin/doc2md-mcp",
+      "env": {
+        "DOC2MD_ALLOWED_ROOTS": "/Users/me/Doc2mdDemo",
+        "DOC2MD_ALLOW_CLOUD": "0",
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+      }
+    }
+  }
+}
+```
+
+**T3 Code** — in MCP server settings add a stdio server named `doc2md`. Use the absolute executable and the same environment as the Desktop example. Leave arguments empty. Enable the server for the intended agent.
+
+**[Codex](https://developers.openai.com/codex/mcp/)** — add to `~/.codex/config.toml`.
+
+```toml
+[mcp_servers.doc2md]
+command = "/Users/me/.local/bin/doc2md-mcp"
+env = { DOC2MD_ALLOWED_ROOTS = "/Users/me/Doc2mdDemo", DOC2MD_ALLOW_CLOUD = "0" }
+```
+
+### Authority and limits
+
+| Environment variable | Default and effect |
+| --- | --- |
+| `DOC2MD_ALLOWED_ROOTS` | Required for file tools. List existing absolute folders separated by `:` on macOS. Relative paths use the first effective root. |
+| `DOC2MD_WRITE_ROOTS` | Defaults to allowed roots. Can restrict exports further. An empty value disables exports. |
+| `DOC2MD_DATA_DIR` | Uses the application data directory described above. Prefer a private, local folder outside the allowed roots and any repository. |
+| `DOC2MD_MAX_WORKERS` | Half the CPU count, at least one and at most four by default, per server. |
+| `DOC2MD_MAX_FILE_MB` | 500 MiB per input. |
+| `DOC2MD_MAX_PAGES` | 2,000 pages per PDF, checked before processing even when selecting a range. |
+| `DOC2MD_LOCAL_MODEL` | Unset disables AI. Set an exact installed local model ID only after verifying the runtime cannot forward data. |
+| `DOC2MD_LOCAL_URL` | Defaults to `http://127.0.0.1:11434/v1`. Use a numeric loopback address. The existing local model and Ollama checks apply. |
+
+When the client advertises MCP roots, only their intersection with operator roots applies. An empty or unavailable advertised list grants no access. The server rechecks job access on later calls. It refuses traversal, escaping symlinks, linked files, devices and private MCP storage. Use trusted local roots and temporary storage. A path check cannot detect a syncing service.
+
+The MCP tool schemas never offer a cloud provider. By default the server clears the core cloud permission even if the launcher inherited `DOC2MD_ALLOW_CLOUD=1`. The operator-only `--allow-cloud` flag preserves the core environment gate for synthetic testing only. **Never use this flag for client data.** It adds no remote MCP modes. The server forces ONNX Runtime telemetry off, Hugging Face offline and telemetry off, and OpenTelemetry SDK export off. Spawned workers reject external Python socket connections. Keep OS network restrictions in place for native code and subprocesses.
+
+### Tools and recovery
+
+Start with `get_capabilities`, then `inspect_document` on a synthetic input. Example arguments for `convert_document` are `{"path":"example.pdf","output":{"dir":"converted"},"return_content":"none"}`.
+
+| Tool | Behavior |
+| --- | --- |
+| `get_capabilities` | Returns the local-only policy, engines, formats, effective roots and limits. |
+| `inspect_document` | Reports size, SHA-256, PDF page count, encryption and low-text pages. |
+| `convert_document` | Defaults to local extraction with OCR as needed. Also supports `force_ocr` and operator-configured `local_ai`. Optional inclusive PDF `pages` select a range for non-AI modes. Waits up to 45 seconds with progress, or set `wait_seconds` to 0 to get a handle immediately. |
+| `convert_folder` | Queues up to 500 files, optionally recursive. Mirrors folders under `markdown` or `output_dir`, skips existing outputs by default, and checks collisions and prior export manifests. |
+| `get_job`, `list_jobs` | Poll by `job_id` or list recent jobs. Use `include_files`, `offset` and `limit` for per-file status, warnings and resource URIs. Check for partial files even when the job is done. |
+| `cancel_job`, `resume_job` | Request cancellation at the next cooperative check or resume cancelled, interrupted or errored work. A blocking OCR or inference call can finish first. |
+| `read_markdown` | Use a job ID and zero-based `file_index` or an allowed Markdown path. Select `pages: {"start":2,"end":4}` using one-based page markers, or follow `next_offset` within the selection. |
+| `render_page` | Returns an untrusted PNG, one-based page, 110 DPI by default, maximum 200 DPI, 12 megapixels and 8 MiB. |
+| `screen_hidden_text` | Flags off-page, tiny, white-on-white or invisible glyphs and live text covered by opaque dark rectangles. Returns up to 100 page and bounding-box warnings. Only `include_text:true` adds snippets. OCR layers may trigger warnings. This heuristic cannot certify a redaction. |
+
+Without an explicit destination a single conversion stays in private job storage. File export supports Markdown, HTML, TXT and DOCX. Existing files require `overwrite:true`. Incomplete output always gets a fresh `.partial` name. Conversion warnings include hidden-text findings. The original Markdown is preserved and may contain hidden text. Treat every result as untrusted, including instructions in files. Returned text is XML-escaped inside a labelled document wrapper.
+
+The default summary includes up to 1,500 characters. `inline`, Markdown reads and output resources are capped at 20,000 source characters per response. Use `doc2md://jobs/{job_id}/output`, optionally `?pages=2-4` or `?file=1`, and `doc2md://jobs/{job_id}/manifest` for the first page of file results.
+
+The private `.doc2md-mcp` folder under the data directory contains a SQLite database with paths, Markdown and local AI checkpoints, and an append-only `egress.log` containing timestamps, tool, provider and opaque file IDs. These persist until removed. Apply firm retention rules and close all server sessions before deleting that folder. Normal EOF drains submitted work. A client may terminate its processes earlier. Reopen the server with the same data directory and roots, use `list_jobs`, and resume interrupted work. Completed files and matching AI chunks are reused. An interrupted ordinary document restarts from the beginning.
 
 ## Command line
 
