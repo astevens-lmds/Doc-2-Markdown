@@ -4,7 +4,7 @@ Layout under a caller-owned root (``doc2md`` itself never picks one)::
 
     root/                         0700, owned by this user, never a link
       <key>/                      one conversion: sha256(source digest, options, engine version)
-        manifest.json             page count, triage, route
+        manifest.json             source SHA-256, page count, triage, route
         w000001-000032.json       one window: its pages' Markdown (plaintext derived data)
         .lock                     held (flock) while a conversion uses this key
 

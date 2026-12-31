@@ -297,3 +297,57 @@ def test_preflight_estimate(tmp_path):
     estimate = doc2md.inspect(path).estimate(workers=4)
     assert estimate["pages"] == 10 and estimate["scanned_pages"] == 2
     assert estimate["est_seconds"] > 0 and "10 pages" in estimate["summary"]
+
+
+# -- PR #12 review, blocker 5: checkpoints are keyed by the source digest ----------
+
+def two_records(tmp_path):
+    first = record_pdf(tmp_path / "first.pdf", 5)
+    second = tmp_path / "second.pdf"
+    with pymupdf.open() as pdf:
+        for i in range(1, 6):
+            pdf.new_page(width=420, height=560).insert_text((36, 110), f"Other record body {i}.", fontsize=11)
+        pdf.save(second)
+    return first, second
+
+
+def test_page_engine_never_resumes_another_documents_checkpoints(tmp_path):
+    import hashlib
+    from doc2md.engine import convert_pdf_pages
+    from doc2md.errors import InvalidOptions
+    first, second = two_records(tmp_path)
+    store = PageCheckpointStore(tmp_path / "pages")
+    execution = Execution(workers=1, window_pages=2, page_store=store, resume=True)
+    # No digest given: the engine hashes the file itself, so two documents never share a key.
+    one = convert_pdf_pages(first, "first.pdf", ConvertOptions(), execution)
+    one.keep()
+    two = convert_pdf_pages(second, "second.pdf", ConvertOptions(), execution)
+    text = two.text()
+    assert "Other record body 1." in text and "Synthetic visit note" not in text
+    assert text == doc2md.convert(second, execution=Execution(workers=1)).markdown
+    two.release()
+    assert len(store.keys()) == 1  # the first document's checkpoints are still its own
+
+    # A digest that does not match the document is refused before any checkpoint is read.
+    wrong = hashlib.sha256(first.read_bytes()).hexdigest()
+    with pytest.raises(InvalidOptions):
+        convert_pdf_pages(second, "second.pdf", ConvertOptions(), execution, source_sha256=wrong)
+    with pytest.raises(InvalidOptions):
+        convert_pdf_pages(second, "second.pdf", ConvertOptions(), execution, source_sha256="not-a-digest")
+    right = hashlib.sha256(second.read_bytes()).hexdigest()
+    again = convert_pdf_pages(second, "second.pdf", ConvertOptions(), execution, source_sha256=right)
+    assert again.text() == text
+    again.release()
+
+    # A checkpoint folder recorded for another source is not reused even under a colliding key.
+    resumed = convert_pdf_pages(first, "first.pdf", ConvertOptions(), execution)
+    key = resumed.run.key
+    resumed.keep()
+    run = store.open(key)
+    manifest = run.read_json("manifest.json")
+    run.write_json("manifest.json", dict(manifest, source_sha256=right))
+    run.close()
+    fresh = convert_pdf_pages(first, "first.pdf", ConvertOptions(), execution)
+    assert fresh.text() == doc2md.convert(first, execution=Execution(workers=1)).markdown
+    assert fresh.run.read_json("manifest.json")["source_sha256"] == hashlib.sha256(first.read_bytes()).hexdigest()
+    fresh.release()

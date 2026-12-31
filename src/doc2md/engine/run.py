@@ -318,12 +318,27 @@ def _open_document(path, shown_name):
     return count, metadata
 
 
+def _sha256_file(path) -> str:
+    import hashlib
+    with open(path, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def convert_pdf_pages(path, source_name: str, options, execution: Optional[Execution] = None,
                       progress=None, cancel=None, source_sha256: str = "") -> PageSet:
-    """Convert the PDF at ``path`` (a private copy) into a :class:`PageSet`."""
+    """Convert the PDF at ``path`` (a private copy) into a :class:`PageSet`.
+
+    Checkpoints are keyed by the SHA-256 of the bytes at ``path``. It is
+    computed here; a ``source_sha256`` the caller passes must equal it, or
+    :class:`InvalidOptions` is raised before any checkpoint is read. A
+    checkpoint folder recorded for another source is never resumed.
+    """
     from ..errors import ConversionFailed, InvalidOptions
     execution = execution or Execution()
     path = str(path)
+    digest = _sha256_file(path)
+    if source_sha256 and source_sha256 != digest:
+        raise InvalidOptions("The source digest does not match the document")
     page_count, metadata = _open_document(path, source_name)
     if options.page_range:
         start, end = options.page_range
@@ -338,7 +353,7 @@ def convert_pdf_pages(path, source_name: str, options, execution: Optional[Execu
     temporary = store is None
     if temporary:
         store = TemporaryPageStore()
-    key = checkpoint_key(source_sha256 or "unknown", fingerprint(options))
+    key = checkpoint_key(digest, fingerprint(options))
     run = store.open(key)
     try:
         run.lock(wait=False)
@@ -350,7 +365,7 @@ def convert_pdf_pages(path, source_name: str, options, execution: Optional[Execu
         run.lock(wait=False)
     try:
         return _convert(run, path, source_name, options, execution, progress, cancel,
-                        page_count, metadata, selected, window)
+                        page_count, metadata, selected, window, digest)
     except BaseException:
         if temporary:
             run.discard()
@@ -366,15 +381,17 @@ def _emit(progress, current, total, message, phase):
 
 
 def _convert(run, path, source_name, options, execution, progress, cancel, page_count, metadata,
-             selected, window):
+             selected, window, digest):
     from .._deps import HAS_PYMUPDF4LLM
     from ..errors import ConversionFailed
     from .pdf_engines import converter
 
     total = len(selected)
-    if not execution.resume:
+    recorded = (run.read_json("manifest.json") or {}).get("source_sha256")
+    if not execution.resume or recorded != digest:
+        # A fresh start, or checkpoints recorded for another source: never reuse them.
         run.remove_windows()
-        run.write_json("manifest.json", {})
+        run.write_json("manifest.json", {"source_sha256": digest})
     manifest = run.read_json("manifest.json") or {}
     planned_windows = len(range(0, total, window))
     runner = _Runner(execution, cancel, planned_windows)
@@ -393,7 +410,7 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
             jobs = [(None, WindowContext(path=path), selected[i:i + batch]) for i in range(0, total, batch)]
             runner.run("classify", jobs, lambda job, out: found.update(out), classified)
             kinds = {str(n): kind for n, kind in found.items()}
-            manifest = {"page_count": page_count, "kinds": kinds}
+            manifest = {"source_sha256": digest, "page_count": page_count, "kinds": kinds}
             run.write_json("manifest.json", manifest)
         page_kinds = {n: kinds[str(n)] for n in selected}
 
