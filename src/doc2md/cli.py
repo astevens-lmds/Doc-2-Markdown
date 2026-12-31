@@ -177,6 +177,8 @@ def _finish_convert(args, result, target, expected, record):
                                       overwrite=args.overwrite and not result.failed_pages,
                                       manifest=read_manifest(target.parent), unique=bool(result.failed_pages))
             written = volumes["index"]
+            for kept in volumes.get("recovered", ()):
+                print(f"Warning: kept {kept} from an interrupted publish; review it", file=sys.stderr)
             try:
                 record_exports(target.parent, volumes["digests"])
             except OSError:

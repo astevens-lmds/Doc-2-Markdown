@@ -286,7 +286,7 @@ def _publish(policy, spec, item, result):
     prefix = target.parent.relative_to(dest).as_posix()
     local = {k.rsplit("/", 1)[-1]: v for k, v in manifest.items()
              if (k.rsplit("/", 1)[0] if "/" in k else ".") == prefix}
-    volumes, digests = [], {}
+    volumes, digests, recovered = [], {}, []
     with policy.output_directory(target.parent):
         name = Path(target.name)
         split = spec.get("split_pages")
@@ -296,6 +296,7 @@ def _publish(policy, spec, item, result):
                                         manifest=local, unique=bool(result.failed_pages))
             actual = published["index"]
             volumes = [str(target.parent / path.name) for path in published["volumes"]]
+            recovered = [str(target.parent / Path(path).name) for path in published.get("recovered", ())]
             digests = published["digests"]
         elif result.failed_pages:
             actual = publish_output(source, batch.partial_path(name), result.body, spec["format"],
@@ -315,7 +316,7 @@ def _publish(policy, spec, item, result):
                                        for n, d in digests.items()})
         finally:
             os.close(fd)
-    return str(actual), volumes
+    return str(actual), volumes, recovered
 
 
 def convert_one(policy, egress, spec, item, token, progress, checkpoint):
@@ -366,11 +367,15 @@ def convert_one(policy, egress, spec, item, token, progress, checkpoint):
         raise error
     try:
         token.raise_if_cancelled()
-        output, volumes = _publish(policy, spec, item, result) if item.get("target") else (None, [])
+        output, volumes, recovered = (_publish(policy, spec, item, result) if item.get("target")
+                                      else (None, [], []))
     except BaseException:
         if hasattr(result.body, "keep"):
             result.body.keep()
         raise
+    for kept in recovered[:20]:
+        # An interrupted earlier publish had moved this file aside; it was put back for review.
+        warnings.append(dict(code="RECOVERED_FILE", path=kept))
     for warning in result.warnings[:20]:
         warnings.append(dict(code="CONVERSION_WARNING", text=untrusted(opaque(source), warning[:300])))
     chars = result.markdown_chars
