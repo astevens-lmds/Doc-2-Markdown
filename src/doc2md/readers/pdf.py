@@ -4,11 +4,13 @@ Moved verbatim from ``DocumentConverter`` in pdf_to_markdown.py; the methods
 are mixed back into :class:`doc2md.readers.converter.DocumentConverter`.
 """
 import base64
+import builtins
 import contextlib
+import importlib.abc
+import importlib.machinery
 import logging
 import re
 import sys
-import threading
 from pathlib import Path
 
 from .._deps import (
@@ -40,39 +42,68 @@ class _LogStream:
 
 
 _library_log = _LogStream(logging.getLogger("doc2md.pymupdf"))
-_stdout_lock = threading.Lock()
-_stdout_depth = 0
-_stdout_saved = None
+_LIBRARY = "pymupdf4llm"
+
+
+def _library_print(*args, sep=" ", end="\n", file=None, flush=False):
+    """``print`` as seen by pymupdf4llm's modules: stdout goes to logging.
+
+    Only that library's own ``print`` calls are redirected; ``sys.stdout``
+    itself is never replaced, so other threads (an MCP stdio server, the CLI's
+    ``--json``) keep writing to the real stream while extraction runs.
+    """
+    if file is None or file is sys.stdout or file is sys.__stdout__:
+        _library_log.write((sep or " ").join(str(arg) for arg in args))
+        return
+    builtins.print(*args, sep=sep, end=end, file=file, flush=flush)
+
+
+class _QuietSourceLoader(importlib.machinery.SourceFileLoader):
+    def exec_module(self, module):
+        module.print = _library_print  # in place before module-level prints run
+        super().exec_module(module)
+
+
+class _QuietLibraryFinder(importlib.abc.MetaPathFinder):
+    """Give pymupdf4llm modules imported from now on the logging ``print``."""
+
+    def find_spec(self, name, path=None, target=None):
+        if name != _LIBRARY and not name.startswith(_LIBRARY + "."):
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(name, path, target)
+        if spec is not None and type(spec.loader) is importlib.machinery.SourceFileLoader:
+            spec.loader = _QuietSourceLoader(spec.loader.name, spec.loader.path)
+        return spec
+
+
+def _install_library_sink():
+    if not any(isinstance(finder, _QuietLibraryFinder) for finder in sys.meta_path):
+        sys.meta_path.insert(0, _QuietLibraryFinder())
+    for name, module in list(sys.modules.items()):
+        if (name == _LIBRARY or name.startswith(_LIBRARY + ".")) and module is not None:
+            if module.__dict__.get("print") is not _library_print:
+                module.print = _library_print
+
+
+_install_library_sink()
 
 
 @contextlib.contextmanager
 def _library_output_to_log():
-    """Keep stdout clean (MCP stdio, ``--json``): pymupdf4llm prints a parser
-    banner and notices to stdout. Route them to logging for the duration of the
-    call; PyMuPDF's own messages go to logging from the first conversion on.
+    """Keep stdout clean (MCP stdio, ``--json``) without touching ``sys.stdout``.
 
-    Reference-counted under a lock so concurrent conversions in threads always
-    restore the real ``sys.stdout``.
+    pymupdf4llm prints a parser banner and notices; its modules get a
+    ``print`` that logs at DEBUG instead (see :func:`_library_print`), and
+    PyMuPDF's own messages go to the same logger.
     """
-    global _stdout_depth, _stdout_saved
     try:
         import pymupdf
         pymupdf.set_messages(stream=_library_log)
     except (ImportError, AttributeError):
         pass
-    with _stdout_lock:
-        if _stdout_depth == 0:
-            _stdout_saved = sys.stdout
-            sys.stdout = _library_log
-        _stdout_depth += 1
-    try:
-        yield
-    finally:
-        with _stdout_lock:
-            _stdout_depth -= 1
-            if _stdout_depth == 0:
-                sys.stdout = _stdout_saved
-                _stdout_saved = None
+    _install_library_sink()  # modules loaded before this module was imported
+    yield
+
 
 class PdfReader:
     def extract_metadata(self, pdf_path):

@@ -196,22 +196,37 @@ def test_legacy_shims_import_without_heavy_modules():
     assert out.stdout.strip() == ""
 
 
-def test_stdout_stays_clean(tmp_path):
+NOISY = (
+    "import pymupdf, pymupdf4llm\n"
+    "original = pymupdf4llm.to_markdown\n"
+    "def noisy(*a, **k):\n"
+    "    print()\n"
+    "    pymupdf.message('=== Document parser messages ===')\n"
+    "    print('Warning: RapidOCR is missing.')\n"
+    "    return original(*a, **k)\n"
+    "pymupdf4llm.to_markdown = noisy\n")
+
+
+def library_code(source, before=""):
+    """Install ``source`` inside pymupdf4llm's namespace, as library code."""
+    return (f"import pymupdf4llm\n{before}"
+            f"exec(compile({source!r}, pymupdf4llm.__file__, 'exec'), vars(pymupdf4llm))\n")
+
+
+@pytest.mark.parametrize("order", ["library first", "doc2md first"])
+def test_stdout_stays_clean(tmp_path, order):
     """No banner or print() may reach stdout during conversion (MCP stdio, --json).
 
     pymupdf4llm prints a "Document parser messages" banner through print() and
-    pymupdf.message(); simulate both so the test does not depend on its version.
+    pymupdf.message(); simulate both from inside the library so the test does
+    not depend on its version.
     """
     path = build("text_pdf", tmp_path)
-    code = ("import logging, sys, pymupdf, pymupdf4llm, doc2md\n"
+    first = "import doc2md.readers.pdf\n" if order == "doc2md first" else ""
+    code = ("import logging, sys\n"
             "logging.basicConfig(level=logging.DEBUG, stream=sys.stderr)\n"
-            "original = pymupdf4llm.to_markdown\n"
-            "def noisy(*a, **k):\n"
-            "    print()\n"
-            "    pymupdf.message('=== Document parser messages ===')\n"
-            "    print('Warning: RapidOCR is missing.')\n"
-            "    return original(*a, **k)\n"
-            "pymupdf4llm.to_markdown = noisy\n"
+            + library_code(NOISY, first) +
+            "import doc2md\n"
             f"r = doc2md.convert({str(path)!r})\n"
             "assert r.method == 'pymupdf4llm' and sys.stdout is sys.__stdout__\n")
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
@@ -219,6 +234,56 @@ def test_stdout_stays_clean(tmp_path):
     assert result.returncode == 0, result.stderr
     assert result.stdout == ""
     assert "Document parser messages" in result.stderr  # kept, as a DEBUG log record
+    assert "RapidOCR is missing" in result.stderr
+
+
+def test_real_extraction_prints_nothing(tmp_path):
+    path = build("text_pdf", tmp_path)
+    code = f"import doc2md; doc2md.convert({str(path)!r})"
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                            cwd=Path(__file__).parents[1])
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+
+
+def test_main_thread_stdout_survives_concurrent_extraction(tmp_path):
+    """An MCP stdio server writes protocol frames while a worker converts.
+
+    The extraction thread blocks inside pymupdf4llm (after its banner) until
+    the main thread has written a frame through sys.stdout and sys.stdout.buffer.
+    Every frame must arrive; no library noise may.
+    """
+    path = build("text_pdf", tmp_path)
+    blocking = (
+        "import threading\n"
+        "inside, written = threading.Event(), threading.Event()\n"
+        "original = to_markdown\n"
+        "def to_markdown(*a, **k):\n"
+        "    print('=== Document parser messages ===')\n"
+        "    inside.set()\n"
+        "    assert written.wait(10)\n"
+        "    print('more library noise')\n"
+        "    return original(*a, **k)\n")
+    code = ("import json, logging, sys, threading\n"
+            "logging.basicConfig(level=logging.DEBUG, stream=sys.stderr)\n"
+            + library_code(blocking) +
+            "import doc2md\n"
+            "out = {}\n"
+            f"worker = threading.Thread(target=lambda: out.update(r=doc2md.convert({str(path)!r})))\n"
+            "worker.start()\n"
+            "assert pymupdf4llm.inside.wait(30)\n"
+            "sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': 1}) + '\\n'); sys.stdout.flush()\n"
+            "sys.stdout.buffer.write(b'{\"jsonrpc\": \"2.0\", \"id\": 2}\\n'); sys.stdout.buffer.flush()\n"
+            "pymupdf4llm.written.set()\n"
+            "worker.join(60)\n"
+            "assert out['r'].method == 'pymupdf4llm'\n"
+            "print(json.dumps({'jsonrpc': '2.0', 'id': 3}))\n")
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                            cwd=Path(__file__).parents[1], timeout=120)
+    assert result.returncode == 0, result.stderr
+    frames = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [f["id"] for f in frames] == [1, 2, 3]
+    assert "Document parser messages" in result.stderr and "more library noise" in result.stderr
 
 
 def test_library_output_redirect_is_thread_safe():
@@ -229,7 +294,7 @@ def test_library_output_redirect_is_thread_safe():
     def work():
         with pdf._library_output_to_log():
             barrier.wait()
-            print("noise from a library")
+            assert sys.stdout is real
     threads = [threading.Thread(target=work) for _ in range(4)]
     for thread in threads:
         thread.start()
