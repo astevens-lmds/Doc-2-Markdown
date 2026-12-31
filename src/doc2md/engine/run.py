@@ -130,9 +130,15 @@ def _single_thread_onnx():
     ort.InferenceSession = Session
 
 
-def _init_worker(cancel_event, progress_queue, quiet, slot_folder, slot_count):
+def _init_worker(cancel_event, progress_queue, quiet, slot_folder, slot_count, scratch=None):
     from .._hardening import harden_worker
     harden_worker(quiet=quiet)
+    if scratch:
+        # OCR images and other temporaries go to the conversion's private, locked
+        # scratch folder, never the shared system temp folder: if the conversion
+        # is killed, the next one removes them.
+        import tempfile
+        os.environ["TMPDIR"] = tempfile.tempdir = scratch
     _single_thread_onnx()
     _worker_state.update(cancel=cancel_event, queue=progress_queue,
                          slots=SlotPool(slot_folder, slot_count) if slot_folder else None)
@@ -167,10 +173,11 @@ def _task(kind, engine, ctx, pages):
 class _Runner:
     """Runs tasks in this process or in a pool of hardened spawned workers."""
 
-    def __init__(self, execution: Execution, cancel, tasks: int):
-        self.execution, self.cancel = execution, cancel
+    def __init__(self, execution: Execution, cancel, tasks: int, store=None):
+        self.execution, self.cancel, self.store = execution, cancel, store
         self.workers = execution.worker_count(tasks)
         self.pool = None
+        self.scratch = None
 
     def cancelled(self):
         return self.cancel is not None and self.cancel.cancelled
@@ -186,10 +193,13 @@ class _Runner:
         context = multiprocessing.get_context("spawn")
         self.cancel_event, self.queue = context.Event(), context.Queue()
         slots = self.execution.slots
+        if self.store is not None and self.scratch is None:
+            self.scratch = self.store.scratch()
         self.pool = ProcessPoolExecutor(
             max_workers=self.workers, mp_context=context, initializer=_init_worker,
             initargs=(self.cancel_event, self.queue, self.execution.quiet_workers,
-                      slots.folder if slots else None, slots.count if slots else 0))
+                      slots.folder if slots else None, slots.count if slots else 0,
+                      str(self.scratch[0]) if self.scratch else None))
 
     def run(self, kind, jobs, on_result, on_page):
         """``jobs``: [(engine, ctx, pages)]. Calls ``on_result(job, output)`` in
@@ -286,9 +296,14 @@ class _Runner:
         self.pool = None
 
     def close(self):
-        if self.pool is not None:
-            self.pool.shutdown(wait=True)
-            self.pool = None
+        try:
+            if self.pool is not None:
+                self.pool.shutdown(wait=True)
+                self.pool = None
+        finally:
+            if self.scratch is not None:
+                scratch, self.scratch = self.scratch, None
+                self.store.remove_scratch(*scratch)
 
 
 def _open_document(path, shown_name):
@@ -403,7 +418,7 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
         run.write_json("manifest.json", {"source_sha256": digest})
     manifest = run.read_json("manifest.json") or {}
     planned_windows = len(range(0, total, window))
-    runner = _Runner(execution, cancel, planned_windows)
+    runner = _Runner(execution, cancel, planned_windows, run.store)
     try:
         # 1. Triage (saved in the manifest, so a resume never repeats it).
         kinds = manifest.get("kinds") if manifest.get("page_count") == page_count else None

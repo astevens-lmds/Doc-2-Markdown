@@ -282,6 +282,62 @@ class PageCheckpointStore:
         self.sweep()
         return RunFolder(self, key, _open_private_dir(key, dir_fd=root), self.temporary)
 
+    # -- scratch: private temporary files of page workers (OCR images, for example)
+    def scratch(self):
+        """A new private scratch folder for page workers: ``(path, lock fd)``.
+
+        The caller holds the lock while workers run and passes the lock fd to
+        :meth:`remove_scratch` afterwards. A folder whose owner was killed
+        (its lock is free) is removed by the next :meth:`sweep_scratch`.
+        """
+        import fcntl
+        root = self._pin()
+        self.sweep_scratch()
+        name = f".scratch-{secrets.token_hex(8)}"
+        os.mkdir(name, 0o700, dir_fd=root)
+        fd = _open_private_dir(name, dir_fd=root, create=False)
+        try:
+            lock = os.open(".lock", os.O_RDWR | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600, dir_fd=fd)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        finally:
+            os.close(fd)
+        return self.root / name, lock
+
+    def remove_scratch(self, path, lock):
+        try:
+            _remove_tree(self._pin(), Path(path).name)
+        finally:
+            os.close(lock)
+
+    def sweep_scratch(self) -> int:
+        """Remove scratch folders whose owner is gone (their lock is free)."""
+        import fcntl
+        removed = 0
+        try:
+            names = [n for n in os.listdir(self._pin()) if n.startswith(".scratch-")]
+        except OSError:
+            return 0
+        for name in names:
+            try:
+                fd = os.open(name, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=self._pin())
+            except OSError:
+                continue
+            try:
+                lock = os.open(".lock", os.O_RDWR | _NOFOLLOW, dir_fd=fd)
+            except OSError:
+                lock = None
+            try:
+                if lock is not None:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                removed += _remove_tree(self._pin(), name)
+            except OSError:
+                pass  # a live conversion's scratch
+            finally:
+                if lock is not None:
+                    os.close(lock)
+                os.close(fd)
+        return removed
+
     def exists(self, key: str) -> bool:
         try:
             return stat.S_ISDIR(os.stat(key, dir_fd=self._pin(), follow_symlinks=False).st_mode)

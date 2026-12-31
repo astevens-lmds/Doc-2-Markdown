@@ -470,3 +470,36 @@ def test_index_bates_ranges_ignore_stray_record_numbers(tmp_path):
     assert "| 1 | record.vol01.md | 1–3 | 3 | — |" in index
     assert "| 2 | record.vol02.md | 4–6 | 3 | SYN0000004–SYN0000006 |" in index
     result.release()
+
+
+# -- PR #12 review follow-up: OCR temporaries stay private --------------------------
+
+@pytest.mark.skipif(not __import__("shutil").which("tesseract"), reason="needs a local Tesseract")
+def test_page_worker_ocr_temporaries_never_reach_the_system_temp_folder(tmp_path):
+    path = record_pdf(tmp_path / "scans.pdf", 16, scans=set(range(1, 17)))
+    data, system = tmp_path / "data", tmp_path / "system-tmp"
+    system.mkdir()
+    env = dict(os.environ, DOC2MD_DATA_DIR=str(data), TMPDIR=str(system))
+    pages = data / "checkpoints" / "pages"
+    cmd = [sys.executable, "-m", "doc2md", "convert", str(path), "-o", str(tmp_path / "out.md"),
+           "--window-pages", "1", "--workers", "2"]
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    seen, deadline = set(), time.monotonic() + 120
+    while time.monotonic() < deadline and len(list(pages.glob("*/w*.json"))) < 4:
+        seen.update(p.name for p in system.rglob("*"))
+        time.sleep(.01)
+    scratch = list(pages.glob(".scratch-*"))
+    proc.send_signal(signal.SIGKILL)   # killed mid-OCR: no cleanup runs
+    proc.wait()
+    seen.update(p.name for p in system.rglob("*"))
+    # Only the CLI's private source copy (a 0700 doc2md-* folder, as in 3.0) uses the
+    # system temp folder; every OCR temporary goes to the private scratch folder.
+    assert not [name for name in seen if not (name.startswith("doc2md-") or name == "scans.pdf")], seen
+    assert len(scratch) == 1 and stat.S_IMODE(scratch[0].stat().st_mode) == 0o700
+    time.sleep(1)   # let the orphaned workers notice and exit
+    done = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stderr
+    assert "SCANNED PAGE 16" in (tmp_path / "out.md").read_text()
+    seen.update(p.name for p in system.rglob("*"))
+    assert not [name for name in seen if not (name.startswith("doc2md-") or name == "scans.pdf")], seen
+    assert not list(pages.glob(".scratch-*"))   # the abandoned scratch was swept
