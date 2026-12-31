@@ -128,6 +128,7 @@ class Warning(Model):
 
 
 class Findings(Model):
+    info: list[Warning]
     warnings: list[Warning]
     truncated: bool
 
@@ -155,6 +156,7 @@ class FileResult(Model):
     resource_uri: str | None = None
     error_code: str | None = None
     warnings: list[Warning] = []
+    info: list[Warning] = []
     page_count: int | None = None
     low_text_pages: list[int] = []
     blank_pages: list[int] = []
@@ -211,5 +213,5 @@ TOOLS = {
     "render_page": (Render, Image, "Render one PDF page (one-based). The untrusted PNG goes to the calling client "
                     "and potentially its model. Use only a trusted offline host."),
     "screen_hidden_text": (Screen, Findings, "Flag suspect PDF glyphs and possible failed redactions by page and bbox. "
-                           "Only include_text returns untrusted excerpts. This heuristic cannot certify a redaction."),
+                           "OCR text layers are informational. Only include_text returns untrusted excerpts. This heuristic cannot certify a redaction."),
 }

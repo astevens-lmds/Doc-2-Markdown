@@ -249,7 +249,7 @@ def convert_one(policy, egress, spec, item, token, progress, checkpoint):
     options = ConvertOptions(force_ocr=spec["mode"] == "force_ocr", ai=ai, checkpoint_store=checkpoint)
     egress.audit("convert_folder" if spec.get("folder") else "convert_document", source,
                  "local" if ai is None else ai.provider)
-    warnings, low = [], []
+    warnings, info, low = [], [], []
     pages = spec.get("pages")
     offset = pages["start"] - 1 if pages else 0
     with policy.snapshot(source) as copy:
@@ -264,6 +264,7 @@ def convert_one(policy, egress, spec, item, token, progress, checkpoint):
                     doc.save(selected / copy.name, garbage=4)
                     copy = selected / copy.name
                 findings = screen(doc, opaque(source), limit=20, cancel=token)
+                info = [dict(entry, page=entry["page"] + offset) for entry in findings["info"]]
                 for warning in findings["warnings"]:
                     warning["page"] += offset
                     warnings.append(warning)
@@ -282,7 +283,7 @@ def convert_one(policy, egress, spec, item, token, progress, checkpoint):
     for warning in result.warnings[:20]:
         warnings.append(dict(code="CONVERSION_WARNING", text=untrusted(opaque(source), warning[:300])))
     return dict(status=result.status, output_path=output, chars=len(result.markdown),
-                page_count=len(result.pages), method=result.method, warnings=warnings,
+                page_count=len(result.pages), method=result.method, warnings=warnings, info=info,
                 low_text_pages=low, failed_pages=result.failed_pages, blank_pages=result.blank_pages,
                 est_tokens=(len(result.markdown) + 3) // 4,
                 tokens=result.usage.input_tokens + result.usage.output_tokens), result.markdown

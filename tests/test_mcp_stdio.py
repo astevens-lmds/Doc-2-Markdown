@@ -331,3 +331,20 @@ def test_progress_is_strictly_increasing_across_30_pages(tmp_path):
         assert all(a["progress"] < b["progress"] for a, b in zip(events, events[1:]))
         assert events[-1]["progress"] == events[-1]["total"]
         assert events[-1]["message"] == "done"
+
+
+def test_ocr_info_is_separate_from_conversion_warnings(tmp_path):
+    from tests.test_mcp_screen import draw
+    root = tmp_path / "cases"
+    root.mkdir()
+    with pymupdf.open() as doc:
+        for case in ("ordinary", "ocr", "image-cover", "highlight"):
+            draw(doc.new_page(width=300, height=300), case)
+        doc.save(root / "scan.pdf")
+    with session(tmp_path) as client:
+        screen = client.call("screen_hidden_text", path="scan.pdf")
+        job = client.call("convert_document", path="scan.pdf", pages={"start": 2, "end": 4})
+        for data in (screen, job["files"][0]):
+            assert [(i["code"], i["page"]) for i in data["info"]] == [("ocr_text_layer", 2)]
+            assert [(w["code"], w["page"]) for w in data["warnings"] if "page" in w] == [
+                ("POSSIBLE_FAILED_REDACTION", 3), ("POSSIBLE_FAILED_REDACTION", 4)]
