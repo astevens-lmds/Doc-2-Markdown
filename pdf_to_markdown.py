@@ -598,6 +598,8 @@ def cloud_model(model):
 
 
 def _remote_details(value):
+    if isinstance(value, str):
+        return value.strip().lower() in {"cloud", "remote"}
     if isinstance(value, list):
         return any(_remote_details(item) for item in value)
     if not isinstance(value, dict):

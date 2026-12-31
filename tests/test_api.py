@@ -128,6 +128,11 @@ def test_partial_status(web, tmp_path, monkeypatch):
     state = finished(web, result.json["job_id"])
     assert state["status"] == "partial" and state["failed_pages"] == [2]
     assert state["provider"] == "local" and state["model"] == "sample"
+    app._JOBS.clear()
+    app.restore_jobs()
+    restored = web.get("/api/jobs").json[0]
+    assert restored["status"] == "partial" and restored["failed_pages"] == [2]
+    assert restored["warnings"] == state["warnings"]
     assert "digital record" in web.get("/api/download?job_id=" + state["job_id"]).text
 
 
@@ -182,7 +187,8 @@ def test_ollama_show_before_picker_and_inference(web):
             client = core.LocalClient(url)
             assert client.enhance_markdown("synthetic", "sample")["content"] == "ok"
             for details in ({"remote_host": "external.invalid"}, {"remote_model": "other"},
-                            {"details": {"cloud": True}}, {"details": {"remote_host": "external.invalid"}}):
+                            {"details": {"cloud": True}}, {"details": {"remote_host": "external.invalid"}},
+                            {"details": {"format": "cloud"}}, {"capabilities": ["remote"]}):
                 metadata.update(details)
                 seen.clear()
                 assert not web.get("/api/models").json["models"]
