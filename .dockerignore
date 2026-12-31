@@ -1,7 +1,10 @@
 # Keep all local data out of the context, including .env, logs, vector
 # stores, prompts, documents, virtual environments and installers.
+# Only the package sources and metadata are copied.
 **
-!requirements.txt
-!batch_convert.py
-!pdf_to_markdown.py
-!rag_module.py
+!pyproject.toml
+!README.md
+!LICENSE
+!src/
+src/**/__pycache__
+src/**/*.pyc

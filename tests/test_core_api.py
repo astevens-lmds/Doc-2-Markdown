@@ -177,7 +177,7 @@ def test_import_is_light():
     """`import doc2md` must stay fast and load no heavy engine (MCP startup budget)."""
     heavy = ["pymupdf", "fitz", "pymupdf4llm", "chromadb", "torch", "tika", "tabula", "tkinter",
              "numpy", "requests", "docx", "extract_msg", "ebooklib", "pdfplumber", "doc2md.rag"]
-    code = ("import sys, time; t = time.perf_counter(); import doc2md; "
+    code = ("import sys, time; t = time.perf_counter(); import doc2md, doc2md.cli; "
             "elapsed = time.perf_counter() - t; "
             f"loaded = [m for m in {heavy!r} if m in sys.modules]; "
             "print(elapsed); print(','.join(loaded))")

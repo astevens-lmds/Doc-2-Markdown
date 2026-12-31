@@ -43,6 +43,9 @@ gui = ["tkinterdnd2>=0.3.0"]
 dev = ["pytest>=8", "pyflakes>=3"]
 all = ["lmds-doc2md[rag,java,web,gui]"]
 
+[project.scripts]
+doc2md = "doc2md.cli:main"
+
 [tool.hatch.version]
 path = "src/doc2md/__init__.py"
 
