@@ -5,6 +5,16 @@ All notable changes to PDF-MD Converter will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.2] - 2026-12-31 — Local conversion safety patch
+
+- AI starts off. Optional local inference accepts only loopback OpenAI-compatible endpoints. Cloud clients and embeddings require an explicit process-level opt-in.
+- The web UI authenticates API requests with a per-launch token. Downloads use job IDs. Settings disclose only whether each credential exists.
+- Batch exports retain relative folders, reject collisions and aliases, and replace validated outputs atomically. Docker runs the same CLI.
+- DOCX, MSG, MOBI and Tika readers and DOCX export load their dependencies on demand. The web app runs without Tk.
+- Scans use per-page OCR. Results flag unreadable pages and report vision fallback. Incomplete responses cannot advance checkpoints. Long sections retain their tails.
+- Provider connections have timeouts and bounded retries. The browser and server enforce the selected provider and model.
+- The macOS launcher uses Python 3.12. Installer and Docker staging use explicit file lists. Generated disk images stay out of Git.
+
 ## [2.3.5] - 2026-05-12 — PDF Return-Shape Fix
 
 ### Fixed
