@@ -54,7 +54,13 @@ def test_convert_output_never_clobbers(tmp_path, capsys):
     code, _, err = run(capsys, "convert", str(source), "-o", str(target))
     assert code == 1 and "--overwrite" in err and target.read_text() == "attorney notes"
     code, _, _ = run(capsys, "convert", str(source), "-o", str(target), "--overwrite")
-    assert code == 0 and "Telephone note" in target.read_text()
+    assert code == 1 and target.read_text() == "attorney notes"
+    target.unlink()
+    assert run(capsys, "convert", str(source), "-o", str(target))[0] == 0
+    assert run(capsys, "convert", str(source), "-o", str(target), "--overwrite")[0] == 0
+    target.write_text("edited")
+    assert run(capsys, "convert", str(source), "-o", str(target), "--overwrite")[0] == 1
+    assert target.read_text() == "edited"
     code, _, _ = run(capsys, "convert", str(source), "-o", str(target.parent), "-f", "html")
     assert code == 0 and (target.parent / "note.html").is_file()
     code, _, err = run(capsys, "convert", str(source), "-o", str(source), "--overwrite")
@@ -85,7 +91,7 @@ def test_batch_separate_folder_skip_and_overwrite(tmp_path, capsys):
     code, out, _ = run(capsys, "batch", str(folder))
     assert code == 0 and "Skipping existing output" in out and edited.read_text() == "edited output"
     code, _, _ = run(capsys, "batch", str(folder), "--overwrite")
-    assert code == 0 and "Telephone note" in edited.read_text()
+    assert code == 1 and edited.read_text() == "edited output"
     with pytest.raises(SystemExit):
         cli.main(["batch", str(folder), "-o", str(folder)])
 

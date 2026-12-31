@@ -19,7 +19,7 @@ _os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 
 import logging
 
-__version__ = "3.0.0a1"
+__version__ = "3.0.0"
 __version_date__ = "2026-12-31"
 
 logging.getLogger(__name__).addHandler(logging.NullHandler())

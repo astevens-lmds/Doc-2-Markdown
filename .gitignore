@@ -93,3 +93,6 @@ vector_store*/
 *.mobi
 *.txt
 !requirements.txt
+
+# Private MCP job database and audit trail
+/.doc2md-mcp/

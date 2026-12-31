@@ -2,6 +2,7 @@
 import json
 import os
 import unicodedata
+from pathlib import Path
 
 import pytest
 
@@ -299,7 +300,24 @@ def test_overwrite_still_replaces_the_checked_file(tmp_path, capsys):
     source = build("note_txt", tmp_path / "in")
     target = tmp_path / "out" / "note.md"
     target.parent.mkdir()
-    target.write_text("old")
+    assert run(capsys, "convert", source, "-o", target)[0] == 0
     code, _, _ = run(capsys, "convert", source, "-o", target, "--overwrite")
     assert code == 0 and "Telephone note" in target.read_text()
-    assert sorted(p.name for p in target.parent.iterdir()) == ["note.md"]
+    assert sorted(p.name for p in target.parent.iterdir()) == [".doc2md-exports.json", "note.md"]
+
+
+def test_edit_during_publication_keeps_same_inode(tmp_path, capsys, monkeypatch):
+    from doc2md import export
+    source = build("note_txt", tmp_path / "in")
+    target = tmp_path / "note.md"
+    assert run(capsys, "convert", source, "-o", target)[0] == 0
+    rename = os.rename
+
+    def edit(src, dst, *args, **kwargs):
+        if Path(src) == target:
+            target.write_text("late edit")
+        return rename(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(export.os, "rename", edit)
+    assert run(capsys, "convert", source, "-o", target, "--overwrite")[0] == 1
+    assert target.read_text() == "late edit"

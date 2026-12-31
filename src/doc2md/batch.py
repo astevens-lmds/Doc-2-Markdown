@@ -18,7 +18,7 @@ Output-safety rules from v2.4.2/2.4.3 hold unchanged:
 * the whole plan is validated before any work starts: case-insensitive name
   collisions and outputs that are hard links to inputs stop the run;
 * existing outputs are skipped unless ``--overwrite`` is given, which replaces
-  only the file seen when the plan was made (same device and inode): a file
+  only an unmodified export seen when the plan was made: a file
   created or swapped in during conversion is kept and reported;
 * a partial conversion is always published exclusively as
   ``<name>.partial.<ext>`` (numbered on collision), even with no existing file,
@@ -78,7 +78,7 @@ def find_convertible_files(directory: str, extensions: list = None, recursive: b
 
 def convert_file(input_path: str, output_dir: str = None, output_format: str = 'markdown',
                  use_ai: bool = False, *, options: ConvertOptions = None,
-                 overwrite: bool = False, expected=_UNCHECKED) -> dict:
+                 overwrite: bool = False, expected=_UNCHECKED, record=None) -> dict:
     """
     Convert a single file and return result info.
 
@@ -96,7 +96,7 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
     Returns:
         Dict with 'input', 'output', 'status', 'error', 'warnings', 'pages', 'elapsed'.
     """
-    from .export import file_identity, publish_output
+    from .export import ExportRecord, file_identity, publish_output
 
     start = time.time()
     input_path = Path(input_path)
@@ -121,6 +121,8 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
         out_path = out_dir / (input_path.stem + OUTPUT_SUFFIX[output_format])
         if expected is _UNCHECKED:
             expected = file_identity(out_path)
+        if record is None:
+            record = ExportRecord(read_manifest(out_dir).get(out_path.name))
         converted = convert(input_path, options)
         result["warnings"] = list(converted.warnings)
         result["pages"] = [page.status for page in converted.pages]
@@ -131,13 +133,13 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
             if os.path.lexists(out_path):
                 kept = out_path
             out_path = publish_output(input_path, partial_path(out_path), converted.markdown,
-                                      output_format, unique=True)
+                                      output_format, unique=True, record=record)
         else:
             try:
                 out_path = publish_output(input_path, out_path, converted.markdown, output_format,
-                                          overwrite=overwrite, expected=expected)
+                                          overwrite=overwrite, expected=expected, record=record)
             except FileExistsError:
-                raise FileExistsError(f"{out_path.name} changed during conversion; kept it. Convert again."
+                raise FileExistsError(f"{out_path.name} changed during conversion or is not an unmodified doc2md export; kept it."
                                       if overwrite else f"{out_path.name} exists; kept it") from None
         if converted.failed_pages:
             message = f"Check pages {converted.failed_pages}; partial result in {out_path.name}"
@@ -167,9 +169,9 @@ MANIFEST = ".doc2md-exports.json"
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
-def _sha256(path):
+def _sha256(path, *, dir_fd=None):
     """SHA-256 of a regular file, never read through a link."""
-    fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+    fd = os.open(path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd)
     with os.fdopen(fd, "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise OSError("not a regular file")
@@ -179,19 +181,20 @@ def _sha256(path):
     return digest.hexdigest()
 
 
-def read_manifest(folder) -> dict:
+def read_manifest(folder, *, dir_fd=None) -> dict:
     """``{relative output path: sha256}`` from the doc2md manifest in ``folder``.
 
     The manifest lists the files a batch run published there. A missing,
     linked or malformed manifest vouches for nothing.
     """
     try:
-        fd = os.open(Path(folder) / MANIFEST, os.O_RDONLY | _NOFOLLOW)
+        fd = os.open(Path(folder) / MANIFEST, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd)
     except OSError:
         return {}
     try:
         with os.fdopen(fd, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 return {}
             data = json.loads(stream.read(16 << 20))
     except (OSError, ValueError):
@@ -207,12 +210,15 @@ def record_exports(output_root, published) -> None:
     """Add ``{relative path: sha256}`` to the manifest in ``output_root``.
 
     Staged in a private exclusive temporary file and renamed into place, so a
-    link planted at the manifest name is replaced, never followed.
+    linked or unrecognized manifest is left alone.
     """
     if not published:
         return
     output_root = Path(output_root)
-    files = {rel: {"sha256": digest} for rel, digest in read_manifest(output_root).items()}
+    prior = read_manifest(output_root)
+    if os.path.lexists(output_root / MANIFEST) and not prior:
+        raise FileExistsError("Unrecognized export manifest")
+    files = {rel: {"sha256": digest} for rel, digest in prior.items()}
     files.update({rel: {"sha256": digest} for rel, digest in published.items()})
     payload = json.dumps({"doc2md_exports": 1, "files": dict(sorted(files.items()))}, indent=1)
     fd, staged = tempfile.mkstemp(prefix=".doc2md-exports-", suffix=".tmp", dir=output_root)
@@ -228,7 +234,7 @@ def record_exports(output_root, published) -> None:
         raise
 
 
-def _verified_export(path, root, manifests) -> bool:
+def _verified_export(path, root, manifests, *, dir_fd=None) -> bool:
     """True if a doc2md manifest in a folder between ``path`` and ``root``
     lists ``path`` with the SHA-256 of its current bytes: an unmodified export
     of an earlier run. Stems and folder names prove nothing."""
@@ -240,7 +246,7 @@ def _verified_export(path, root, manifests) -> bool:
         expected = manifests[folder].get(path.relative_to(folder).as_posix())
         if expected is not None:
             try:
-                digest = digest or _sha256(path)
+                digest = digest or _sha256(path if dir_fd is None else path.name, dir_fd=dir_fd)
             except OSError:
                 return False
             if digest == expected:
@@ -301,7 +307,9 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
 
     # Validate the complete plan before starting any worker, including case
     # collisions on the default macOS filesystem and links to other inputs.
-    from .export import file_identity
+    from .export import ExportRecord, file_identity
+    previous = read_manifest(output_root)
+    records = {}
     inputs = {identity(f) for f in files}
     targets = set()
     planned = []
@@ -337,6 +345,7 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
             planned.append(source)
             # --overwrite replaces only the file seen now (None: none there).
             expected[source] = file_identity(target)
+            records[source] = ExportRecord(previous.get(target.relative_to(output_root).as_posix()))
 
     if dry_run:
         return 0
@@ -345,7 +354,7 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
 
     def one(source):
         return convert_file(str(source), destination(source), output_format,
-                            options=options, overwrite=overwrite, expected=expected[source])
+                            options=options, overwrite=overwrite, expected=expected[source], record=records[source])
 
     # Convert. Every published file goes into the destination's manifest, so a
     # later run can verify it as an export rather than guess.
@@ -358,10 +367,8 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
         print(f"  {status} {Path(r['input']).name} ({r['elapsed']}s)"
               + (f" - {r['error']}" if r['error'] else ""), file=out)
         if r["output"]:
-            try:
-                published[Path(r["output"]).relative_to(output_root).as_posix()] = _sha256(r["output"])
-            except (OSError, ValueError):
-                pass
+            relative = Path(r["output"]).relative_to(output_root).as_posix()
+            published[relative] = records[Path(r["input"])].digest
     try:
         if workers > 1:
             with ThreadPoolExecutor(max_workers=workers) as executor:

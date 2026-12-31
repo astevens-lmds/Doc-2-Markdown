@@ -66,7 +66,8 @@ def _error(message, code=None):
 
 def cmd_convert(args):
     import doc2md
-    from .export import publish_output
+    from .batch import MANIFEST, read_manifest, record_exports
+    from .export import ExportRecord, publish_output
 
     def progress(event):
         if args.verbose:
@@ -86,7 +87,10 @@ def cmd_convert(args):
                 require_replaceable(target)
             except FileExistsError as error:
                 return _error(f"{target}: {error.strerror}")
+        if target.name.casefold() == MANIFEST:
+            return _error("Reserved export manifest name")
         expected = file_identity(target)
+        record = ExportRecord(read_manifest(target.parent).get(target.name))
     try:
         result = doc2md.convert(args.file, _options(args), progress=progress)
     except doc2md.Doc2MdError as error:
@@ -109,11 +113,15 @@ def cmd_convert(args):
                 print(f"{kept} partial result is in {written.name}", file=sys.stderr)
             else:
                 written = publish_output(args.file, target, result.markdown, args.format,
-                                         overwrite=args.overwrite, expected=expected)
+                                         overwrite=args.overwrite, expected=expected, record=record)
+                try:
+                    record_exports(target.parent, {target.name: record.digest})
+                except OSError:
+                    print(f"Warning: could not update {MANIFEST}", file=sys.stderr)
         except FileExistsError:
             if args.overwrite:
-                return _error(f"{target} changed during conversion; kept it. Convert again.")
-            return _error(f"{target} exists. Use --overwrite to replace it.")
+                return _error(f"{target} changed during conversion or is not an unmodified doc2md export; kept it.")
+            return _error(f"{target} exists. Use --overwrite only for unmodified doc2md exports.")
         except (OSError, ValueError) as error:
             return _error(str(error))
         print(f"Wrote {written}", file=sys.stderr)
@@ -265,7 +273,7 @@ def build_parser():
     p.add_argument("-o", "--output", help="Output file or existing folder (never replaced unless --overwrite)")
     p.add_argument("-f", "--format", choices=["markdown", "html", "txt", "docx"], default="markdown")
     p.add_argument("--overwrite", action="store_true",
-                   help="Replace an existing output file (never with a partial result)")
+                   help="Replace only an unmodified doc2md export")
     p.add_argument("--json", action="store_true", help="Print the ConversionResult as JSON")
     _add_conversion_options(p)
     p.set_defaults(func=cmd_convert)
@@ -273,7 +281,7 @@ def build_parser():
     p = sub.add_parser("batch", help="Convert a folder into a separate output folder")
     from .batch import add_arguments
     add_arguments(p)
-    p.add_argument("--overwrite", action="store_true", help="Replace existing output files")
+    p.add_argument("--overwrite", action="store_true", help="Replace only unmodified doc2md exports")
     p.add_argument("--json", action="store_true", help="Print a JSON summary on stdout")
     _add_conversion_options(p)
     p.set_defaults(func=cmd_batch, parser=p)
