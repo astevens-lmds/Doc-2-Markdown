@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
+from . import _clone
 from .errors import (
     Cancelled, CloudDisabled, ConversionFailed, CorruptDocument, Doc2MdError, DocumentNotFound,
     EncryptedDocument, InvalidOptions, MissingDependency, SourceUnreadable, UnsupportedFormat,
@@ -24,6 +25,9 @@ from .errors import (
 from .options import ConvertOptions
 from .progress import CancelToken, ProgressEvent
 from .results import ConversionResult, InspectReport, PageInfo, PageReport, SourceInfo, Usage
+
+if False:  # pragma: no cover - typing only
+    from .engine import Execution
 
 logger = logging.getLogger(__name__)
 
@@ -44,19 +48,36 @@ class _Fingerprint:
 
     def __init__(self, path: Path, copy_to: Optional[Path] = None):
         digest, size, sink = hashlib.sha256(), 0, None
+        self.cloned = False
         try:
             with open(path, "rb") as stream:
                 before = os.fstat(stream.fileno())
                 if copy_to is not None:
                     if not stat.S_ISREG(before.st_mode):
                         raise DocumentNotFound(f"Not a file: {path}")
-                    sink = os.fdopen(os.open(copy_to, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW,
-                                             0o600), "wb")
-                for block in iter(lambda: stream.read(1 << 20), b""):
-                    digest.update(block)
-                    size += len(block)
-                    if sink is not None:
-                        sink.write(block)
+                    # APFS: an instant copy-on-write clone, then hash the clone
+                    # itself, so the digest still describes exactly the bytes
+                    # converted. Elsewhere: hash while streaming a copy.
+                    if _clone.clone_fd(stream.fileno(), copy_to):
+                        self.cloned = True
+                        stream = open(copy_to, "rb")
+                        try:
+                            os.fchmod(stream.fileno(), 0o400)
+                            before = os.fstat(stream.fileno())
+                            for block in iter(lambda: stream.read(1 << 20), b""):
+                                digest.update(block)
+                                size += len(block)
+                        finally:
+                            stream.close()
+                    else:
+                        sink = os.fdopen(os.open(copy_to, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW,
+                                                 0o600), "wb")
+                if not self.cloned:
+                    for block in iter(lambda: stream.read(1 << 20), b""):
+                        digest.update(block)
+                        size += len(block)
+                        if sink is not None:
+                            sink.write(block)
                 if sink is not None:
                     sink.flush()
                     os.fchmod(sink.fileno(), 0o400)
@@ -195,17 +216,42 @@ def _run_readers(path: Path, copy: Path, options: ConvertOptions, progress, canc
     return content, metrics
 
 
+def _run_engine(path: Path, copy: Path, options: ConvertOptions, execution, progress, cancel, sha256):
+    """Convert the private ``copy`` of a PDF with the page-window engine."""
+    from .engine import Execution, convert_pdf_pages
+    from .readers.pdf import _library_output_to_log
+    logger.debug("convert start: format=.pdf engine=page-window")
+    try:
+        with _library_output_to_log():
+            pageset = convert_pdf_pages(copy, path.name, options, execution or Execution(),
+                                        progress, cancel, sha256)
+    except Exception as error:
+        raise _map_error(error, cancel, copy, path) from error
+    if cancel is not None and cancel.cancelled:
+        pageset.release()
+        raise Cancelled("Conversion cancelled")
+    return pageset
+
+
 def convert(path, options: Optional[ConvertOptions] = None, *,
             progress: Optional[Callable[[ProgressEvent], None]] = None,
-            cancel: Optional[CancelToken] = None) -> ConversionResult:
+            cancel: Optional[CancelToken] = None, execution: "Optional[Execution]" = None) -> ConversionResult:
     """Convert one document to Markdown and return a :class:`ConversionResult`.
 
     Raises a :class:`doc2md.Doc2MdError` subclass on failure. Writes nothing:
     no output, no data folder, no checkpoint. AI chunk state goes only to a
-    caller-owned ``options.checkpoint_store``. (The readers work on a private
+    caller-owned ``options.checkpoint_store`` and page checkpoints only to a
+    caller-owned ``execution.page_store``. (The readers work on a private
     read-only copy of the source in a 0700 temporary folder that is removed
     before this returns; local Tesseract OCR uses pytesseract's self-deleting
-    temporary image files.)
+    temporary image files. Without a page store, PDF pages spool to a private
+    0700 temporary folder that :meth:`ConversionResult.release` or garbage
+    collection removes.)
+
+    PDFs without AI or Tika go through the page-window engine
+    (:mod:`doc2md.engine`): windows of pages, optionally in parallel worker
+    processes (``execution.workers``), checkpointed and resumable. The output
+    is byte-identical to the whole-document readers.
     """
     started = time.monotonic()
     options = options or ConvertOptions()
@@ -213,14 +259,39 @@ def convert(path, options: Optional[ConvertOptions] = None, *,
     ext = path.suffix.lower()
     if options.ai and (ext not in (".pdf", ".epub") or (options.ai.vision and ext != ".pdf")):
         raise InvalidOptions("AI requires PDF or EPUB. Vision requires PDF.")
+    from .engine import eligible
+    paged = ext == ".pdf" and eligible(options)
+    if options.page_range and not paged:
+        raise InvalidOptions("A page range needs a PDF without AI or Tika.")
     if cancel is not None:
         cancel.raise_if_cancelled()
-    # The source is read once: hashed and copied into a private folder in the
-    # same pass. The readers convert that copy, so the hash describes exactly
-    # the bytes converted even if the original changes meanwhile.
+    # The source is read once: hashed and copied (cloned on APFS) into a
+    # private folder in the same pass. The readers convert that copy, so the
+    # hash describes exactly the bytes converted even if the original changes.
     with _private_copy(path) as (copy, fingerprint):
-        content, metrics = _run_readers(path, copy, options, progress, cancel)
-        fingerprint.check_unchanged(copy, path)
+        if paged:
+            pageset = _run_engine(path, copy, options, execution, progress, cancel, fingerprint.sha256)
+            try:
+                fingerprint.check_unchanged(copy, path)
+            except Exception:
+                pageset.release()
+                raise
+        else:
+            content, metrics = _run_readers(path, copy, options, progress, cancel)
+            fingerprint.check_unchanged(copy, path)
+
+    if paged:
+        page_count = pageset.page_count
+        pages = tuple(PageReport(n, pageset.statuses[n]) for n in range(1, page_count + 1))
+        usage = Usage(output_tokens=(pageset.chars + 3) // 4, estimated=True)
+        result = ConversionResult(
+            source=_source_info(path, fingerprint, page_count), pages=pages, warnings=tuple(pageset.warnings),
+            method=pageset.method, usage=usage, elapsed_s=round(time.monotonic() - started, 3), body=pageset)
+        if progress is not None:
+            progress(ProgressEvent(1, 1, "Done"))
+        logger.debug("convert done: format=.pdf status=%s pages=%d warnings=%d",
+                     result.status, len(pages), len(result.warnings))
+        return result
 
     page_count = metrics.get("page_count")
     failed, blank = set(metrics.get("failed_pages") or ()), set(metrics.get("blank_pages") or ())

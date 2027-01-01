@@ -19,12 +19,14 @@ Output-safety rules from v2.4.2/2.4.3 hold unchanged:
   collisions and outputs that are hard links to inputs stop the run;
 * existing outputs are skipped unless ``--overwrite`` is given, which replaces
   only an unmodified export seen when the plan was made: a file
-  created or swapped in during conversion is kept and reported;
+  created or swapped in during conversion is kept and reported. The replaced
+  export is moved into ``.doc2md-replaced/`` in its folder, never deleted;
 * a partial conversion is always published exclusively as
   ``<name>.partial.<ext>`` (numbered on collision), even with no existing file,
   and never replaces anything;
 * every file is staged and published atomically without replacing anything
-  (hard link, or an exclusive create on exFAT/FAT/SMB), see ``publish_output``.
+  (an exclusive rename, or an exclusive placeholder on exFAT/FAT/SMB), see
+  ``publish_output``.
 """
 import argparse
 import hashlib
@@ -78,7 +80,7 @@ def find_convertible_files(directory: str, extensions: list = None, recursive: b
 
 def convert_file(input_path: str, output_dir: str = None, output_format: str = 'markdown',
                  use_ai: bool = False, *, options: ConvertOptions = None,
-                 overwrite: bool = False, expected=_UNCHECKED, record=None) -> dict:
+                 overwrite: bool = False, expected=_UNCHECKED, record=None, execution=None) -> dict:
     """
     Convert a single file and return result info.
 
@@ -123,24 +125,29 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
             expected = file_identity(out_path)
         if record is None:
             record = ExportRecord(read_manifest(out_dir).get(out_path.name))
-        converted = convert(input_path, options)
+        converted = convert(input_path, options, execution=execution)
         result["warnings"] = list(converted.warnings)
         result["pages"] = [page.status for page in converted.pages]
+        if converted.outcome == "failed":
+            converted.release()
+            raise converted.all_failed()  # nothing converted: no output, not even .partial
         kept = None
         if converted.failed_pages:
             # A partial result is always published exclusively under a
             # .partial name and never replaces anything, even with --overwrite.
             if os.path.lexists(out_path):
                 kept = out_path
-            out_path = publish_output(input_path, partial_path(out_path), converted.markdown,
+            out_path = publish_output(input_path, partial_path(out_path), converted.body,
                                       output_format, unique=True, record=record)
         else:
             try:
-                out_path = publish_output(input_path, out_path, converted.markdown, output_format,
+                out_path = publish_output(input_path, out_path, converted.body, output_format,
                                           overwrite=overwrite, expected=expected, record=record)
             except FileExistsError:
-                raise FileExistsError(f"{out_path.name} changed during conversion or is not an unmodified doc2md export; kept it."
-                                      if overwrite else f"{out_path.name} exists; kept it") from None
+                moved = f" The previous export is in {record.backup}." if record.backup else ""
+                raise FileExistsError(f"{out_path.name} changed during conversion or is not an unmodified doc2md "
+                                      f"export; kept it.{moved}" if overwrite else f"{out_path.name} exists; kept it"
+                                      ) from None
         if converted.failed_pages:
             message = f"Check pages {converted.failed_pages}; partial result in {out_path.name}"
             if kept is not None:
@@ -148,6 +155,9 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
             result.update(status="partial", output=str(out_path), error=message)
         else:
             result.update(status="success", output=str(out_path))
+        if record.backup:
+            result["backup"] = str(record.backup)
+        converted.release()
 
     except Doc2MdError as e:
         result['error'] = str(e)
@@ -307,7 +317,15 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
 
     # Validate the complete plan before starting any worker, including case
     # collisions on the default macOS filesystem and links to other inputs.
-    from .export import ExportRecord, file_identity
+    from .export import ExportRecord, file_identity, recover
+    if not dry_run:
+        # A publish killed after claiming its output name can leave an empty
+        # placeholder there. Clear it (under each destination's publish lock)
+        # before deciding which outputs already exist, or the retry would skip
+        # that source and report success with its output missing.
+        for folder in sorted({destination(f) for f in files}):
+            if folder.is_dir():
+                recover(folder)
     previous = read_manifest(output_root)
     records = {}
     inputs = {identity(f) for f in files}
@@ -352,9 +370,14 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
     skipped = len(files) - len(planned)
     files = planned
 
+    from .engine import Execution
+    # Files already run in parallel: keep each file's pages in its own thread.
+    execution = Execution(workers=1) if workers > 1 else None
+
     def one(source):
         return convert_file(str(source), destination(source), output_format,
-                            options=options, overwrite=overwrite, expected=expected[source], record=records[source])
+                            options=options, overwrite=overwrite, expected=expected[source], record=records[source],
+                            execution=execution)
 
     # Convert. Every published file goes into the destination's manifest, so a
     # later run can verify it as an export rather than guess.
@@ -366,6 +389,8 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
         status = '✓' if r['status'] == 'success' else '✗'
         print(f"  {status} {Path(r['input']).name} ({r['elapsed']}s)"
               + (f" - {r['error']}" if r['error'] else ""), file=out)
+        if r.get("backup"):
+            print(f"    previous export moved to {r['backup']}", file=out)
         if r["output"]:
             relative = Path(r["output"]).relative_to(output_root).as_posix()
             published[relative] = records[Path(r["input"])].digest

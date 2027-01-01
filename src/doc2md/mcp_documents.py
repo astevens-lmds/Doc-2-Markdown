@@ -1,5 +1,6 @@
 """MCP document operations. Only spawned workers open documents or publish files."""
 import base64
+import hashlib
 import os
 import re
 import stat
@@ -10,7 +11,8 @@ from pathlib import Path
 from . import AiOptions, ConvertOptions, SUPPORTED_EXTENSIONS, batch, convert, inspect
 from ._paths import is_within, same_folder
 from .errors import CloudDisabled, CorruptDocument, EncryptedDocument, InvalidOptions, UnsupportedFormat
-from .export import ExportRecord, file_identity, publish_output
+from .export import ExportRecord, file_identity, publish_output, publish_volumes, recover, verify_volume_set
+from .results import ranges
 from .screen import screen
 from .security import LimitExceeded, PathDenied, opaque, untrusted
 
@@ -38,6 +40,36 @@ def window(text, source_id, args):
                 next_offset=end if end < len(text) else None, page_range=args.get("pages"))
 
 
+def stored_window(store, job_id, idx, source_id, args):
+    """:func:`window` over a job's stored segments, reading only the ones needed.
+
+    Segments are page-aligned slices of the output, so a page range needs the
+    overlapping segments only, and a plain offset window at most two or three.
+    """
+    segments = store.segments(job_id, idx)
+    if not segments:
+        return window(store.markdown(job_id, idx), source_id, args)
+    pages = args.get("pages")
+    if pages:
+        chosen = [seg for seg in segments
+                  if seg[1] <= pages["end"] and (seg[2] >= pages["start"] or seg[2] == 0)]
+        if not chosen:
+            raise InvalidOptions()
+        text = "".join(store.segment_text(job_id, idx, seg[0]) for seg in chosen)
+        return window(text, source_id, args)
+    offset, limit = args["offset"], args["max_chars"]
+    total = segments[-1][3] + segments[-1][4]
+    end = min(offset + limit, total)
+    parts = []
+    for seg, _, _, start, chars in segments:
+        if start + chars <= offset or start >= end:
+            continue
+        text = store.segment_text(job_id, idx, seg)
+        parts.append(text[max(0, offset - start):end - start])
+    return dict(text=untrusted(source_id, "".join(parts)), offset=offset, total_chars=total,
+                next_offset=end if end < total else None, page_range=None)
+
+
 @contextmanager
 def pdf(path, limits, *, encrypted=False):
     import pymupdf
@@ -63,7 +95,13 @@ def examine(policy, egress, tool, args):
         if tool == "read_markdown":
             if path.suffix.lower() not in (".md", ".markdown"):
                 raise UnsupportedFormat()
-            return window(copy.read_text("utf-8"), source_id, args)
+            raw = copy.read_bytes()
+            data = window(raw.decode("utf-8"), source_id, args)
+            # Verified against the exact bytes returned, not the file as it is now.
+            volume_set = _volume_set(policy, path, hashlib.sha256(raw).hexdigest())
+            if volume_set is not None:
+                data["volume_set"] = volume_set
+            return data
         if tool == "inspect_document":
             if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
                 raise UnsupportedFormat()
@@ -77,7 +115,8 @@ def examine(policy, egress, tool, args):
                         sha256=report.source.sha256, page_count=report.source.page_count,
                         encrypted=report.encrypted, has_text_layer=bool(chars), low_text_pages=low,
                         est_tokens=(chars + 3) // 4 if report.pages else None,
-                        recommended_mode="local_ocr")
+                        recommended_mode="local_ocr",
+                        estimate=report.estimate(policy.limits.max_page_workers) if report.pages else None)
         with pdf(copy, policy.limits) as doc:
             if tool == "screen_hidden_text":
                 return screen(doc, source_id, args["include_text"])
@@ -93,6 +132,26 @@ def examine(policy, egress, tool, args):
                 raise LimitExceeded()
             return dict(width=image.width, height=image.height, source_id=source_id,
                         trust="untrusted", png=base64.b64encode(data).decode("ascii"))
+
+
+def _volume_set(policy, path, snapshot_sha256):
+    """Digest check of the split export ``path`` belongs to (None if it is not a volume or index).
+
+    ``complete`` only if ``snapshot_sha256`` (the bytes returned) is what one
+    unchanged, verified index generation lists for ``path``.
+    """
+    from .export import _index_for
+    index = _index_for(path)
+    if index is None:
+        return None
+    try:
+        policy.check(index, missing=True)
+    except (PathDenied, LimitExceeded):
+        return dict(state="unverified", count=0, problems=["index not readable here"])
+    found = verify_volume_set(path, snapshot_sha256)
+    if found["state"] == "none":
+        return None
+    return dict(state=found["state"], count=found["count"], problems=found["problems"][:20])
 
 
 def _target(policy, value, overwrite):
@@ -148,6 +207,10 @@ def plan(policy, args):
             spec["pages"] = args["pages"]
         output = args.get("output") or {}
         spec["format"] = output.get("format", "markdown")
+        if output.get("split_pages"):
+            if path.suffix.lower() != ".pdf" or mode == "local_ai" or spec["format"] != "markdown":
+                raise InvalidOptions()
+            spec["split_pages"] = output["split_pages"]
         ext = batch.OUTPUT_SUFFIX[spec["format"]]
         target = output.get("path")
         if output.get("dir"):
@@ -209,6 +272,12 @@ def plan(policy, args):
                         or (not child and is_within(target.parent, root))):
                     raise PathDenied()
                 targets.add(key)
+                if item.get("skip"):
+                    # Containment is established: clear a placeholder a killed publish left
+                    # before trusting the skip, or the retry would report a missing output.
+                    recover(policy.check(target.parent, directory=True, write=True))
+                    if not os.path.lexists(target):
+                        item.update(skip=False, expected=None)
                 if len(spec["items"]) >= args["max_files"]:
                     raise LimitExceeded()
                 spec["items"].append(item)
@@ -216,6 +285,7 @@ def plan(policy, args):
 
 
 def _publish(policy, spec, item, result):
+    """Publish one result (or its volumes). Returns ``(output path, [volume paths])``."""
     target = Path(item["target"])
     if _target(policy, target, item["overwrite"]) != target:
         raise PathDenied()
@@ -226,27 +296,47 @@ def _publish(policy, spec, item, result):
         if not manifest and batch.MANIFEST in os.listdir(fd):
             raise PathDenied()
         record = ExportRecord(manifest.get(target.relative_to(dest).as_posix()))
+    volumes, digests, recovered = [], {}, []
     with policy.output_directory(target.parent):
         name = Path(target.name)
-        if result.failed_pages:
-            actual = publish_output(source, batch.partial_path(name), result.markdown, spec["format"],
+        split = spec.get("split_pages")
+        if split:
+            # One folder, name.volumes/, published by a single rename. A partial set never
+            # replaces anything; with overwrite a verified previous set is renamed aside.
+            published = publish_volumes(source, batch.partial_path(name) if result.failed_pages else name,
+                                        result.body, split, overwrite=item["overwrite"] and not result.failed_pages)
+            actual = published["index"]
+            volumes = [str(target.parent / path) for path in published["volumes"]]
+            recovered = [str(target.parent / path) for path in published.get("recovered", ())]
+            if published["replaced"]:
+                recovered.append(str(target.parent / published["replaced"]))
+            digests = published["digests"]
+        elif result.failed_pages:
+            actual = publish_output(source, batch.partial_path(name), result.body, spec["format"],
                                     unique=True, record=record)
+            digests = {actual.name: record.digest}
         else:
-            actual = publish_output(source, name, result.markdown, spec["format"],
+            actual = publish_output(source, name, result.body, spec["format"],
                                     overwrite=item["overwrite"], expected=item["expected"], record=record)
-    actual = target.parent / actual.name
+            digests = {actual.name: record.digest}
+            if record.backup:
+                recovered.append(str(target.parent / record.backup))
+    actual = target.parent / actual
     with policy.output_directory(dest):
         import fcntl
         fd = os.open(".", os.O_RDONLY)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            batch.record_exports(".", {actual.relative_to(dest).as_posix(): record.digest})
+            batch.record_exports(".", {(target.parent / n).relative_to(dest).as_posix(): d
+                                       for n, d in digests.items()})
         finally:
             os.close(fd)
-    return str(actual)
+    return str(actual), volumes, recovered
 
 
 def convert_one(policy, egress, spec, item, token, progress, checkpoint):
+    from .engine import Execution
+    from .engine.slots import shared_slots
     source = Path(item["source"])
     ai = None
     if spec["mode"] == "local_ai":
@@ -255,23 +345,27 @@ def convert_one(policy, egress, spec, item, token, progress, checkpoint):
         ai = AiOptions(model=spec["model"], base_url=os.getenv("DOC2MD_LOCAL_URL", AiOptions.base_url))
     elif spec["mode"] not in ("local_ocr", "force_ocr"):
         raise CloudDisabled()
-    options = ConvertOptions(force_ocr=spec["mode"] == "force_ocr", ai=ai, checkpoint_store=checkpoint)
+    pages = spec.get("pages")
+    options = ConvertOptions(force_ocr=spec["mode"] == "force_ocr", ai=ai, checkpoint_store=checkpoint,
+                             page_range=(pages["start"], pages["end"]) if pages else None)
     egress.audit("convert_folder" if spec.get("folder") else "convert_document", source,
                  "local" if ai is None else ai.provider)
     warnings, info, low = [], [], []
-    pages = spec.get("pages")
     offset = pages["start"] - 1 if pages else 0
+    # Page checkpoints live in the private job store, so resume_job continues
+    # from the last finished window. CPU slots are shared by every job.
+    job_id, idx = checkpoint.key
+    limits = policy.limits
+    execution = Execution(page_store=checkpoint.store.page_store(job_id, idx), quiet_workers=True,
+                          workers=limits.max_page_workers,
+                          slots=shared_slots(limits.max_page_workers))
     with policy.snapshot(source) as copy:
         if copy.suffix.lower() == ".pdf":
             with pdf(copy, policy.limits) as doc:
                 if pages:
                     if not offset < pages["end"] <= len(doc):
                         raise InvalidOptions()
-                    doc.select(range(offset, pages["end"]))
-                    selected = copy.parent / "pages"
-                    selected.mkdir()
-                    doc.save(selected / copy.name, garbage=4)
-                    copy = selected / copy.name
+                    doc.select(range(offset, pages["end"]))  # in memory: screen the range only
                 findings = screen(doc, opaque(source), limit=20, cancel=token)
                 info = [dict(entry, page=entry["page"] + offset) for entry in findings["info"]]
                 for warning in findings["warnings"]:
@@ -280,19 +374,31 @@ def convert_one(policy, egress, spec, item, token, progress, checkpoint):
                 if findings["truncated"]:
                     warnings.append({"code": "MORE_FINDINGS"})
                 low = [p.number + 1 + offset for p in doc if len(p.get_text().strip()) < 40]
-        result = convert(copy, options, progress=progress, cancel=token)
-    token.raise_if_cancelled()
-    if offset:
-        from dataclasses import replace
-        markdown = re.sub(r"(?m)^\[\[PAGE_START: (\d+)\]\]$",
-                          lambda m: f"[[PAGE_START: {int(m[1]) + offset}]]", result.markdown)
-        result = replace(result, markdown=markdown,
-                         pages=tuple(replace(p, number=p.number + offset) for p in result.pages))
-    output = _publish(policy, spec, item, result) if item.get("target") else None
+        result = convert(copy, options, progress=progress, cancel=token, execution=execution)
+    if result.outcome == "failed":
+        # Pages failed and none converted: report the file as failed, publish nothing.
+        error = result.all_failed()
+        result.release()
+        raise error
+    try:
+        token.raise_if_cancelled()
+        output, volumes, recovered = (_publish(policy, spec, item, result) if item.get("target")
+                                      else (None, [], []))
+    except BaseException:
+        if hasattr(result.body, "keep"):
+            result.body.keep()
+        raise
+    for kept in recovered[:20]:
+        # Kept for the user: a file an interrupted earlier publish left for review, or the
+        # previous export or volume set, moved aside (doc2md never deletes it).
+        warnings.append(dict(code="RECOVERED_FILE", path=kept))
     for warning in result.warnings[:20]:
         warnings.append(dict(code="CONVERSION_WARNING", text=untrusted(opaque(source), warning[:300])))
-    return dict(status=result.status, output_path=output, chars=len(result.markdown),
-                page_count=len(result.pages), method=result.method, warnings=warnings, info=info,
+    chars = result.markdown_chars
+    selected = [p for p in result.pages if p.status != "skipped"]
+    return dict(status=result.status, output_path=output, chars=chars,
+                page_count=len(selected), method=result.method, warnings=warnings, info=info,
                 low_text_pages=low, failed_pages=result.failed_pages, blank_pages=result.blank_pages,
-                est_tokens=(len(result.markdown) + 3) // 4,
-                tokens=result.usage.input_tokens + result.usage.output_tokens), result.markdown
+                failed_ranges=ranges(result.failed_pages) or None, page_counts=result.page_counts(),
+                volumes=volumes, est_tokens=(chars + 3) // 4,
+                tokens=result.usage.input_tokens + result.usage.output_tokens), result.body

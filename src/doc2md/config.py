@@ -112,6 +112,9 @@ def load_config():
         "local_vision": False,
         "local_acknowledged": False,
         "retention_days": 7,
+        # Web app: folders whose files may be converted by local path
+        # (no upload). Empty means path input is off.
+        "input_roots": [],
         
         # New provider structure
         "active_provider": "local",

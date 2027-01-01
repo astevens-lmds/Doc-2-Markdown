@@ -50,6 +50,25 @@ class ConversionFailed(Doc2MdError, RuntimeError):
     code = "CONVERSION_FAILED"
 
 
+class AllPagesFailed(ConversionFailed):
+    """Pages failed and none produced text: there is no result worth publishing.
+
+    ``details`` carries the page accounting (failed pages and ranges) for the
+    caller's report.
+    """
+    code = "ALL_PAGES_FAILED"
+
+    def __init__(self, message="No page could be converted.", details=None):
+        super().__init__(message)
+        self.details = details or {}
+
+
+class OcrFailed(ConversionFailed):
+    """Local Tesseract could not read one page image. Reported for that page only."""
+
+    code = "OCR_FAILED"
+
+
 class ProviderError(Doc2MdError, RuntimeError):
     """Safe for display. Never include request URLs, bodies, or credentials."""
 

@@ -4,13 +4,13 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Literal, Optional
 
-PageStatus = Literal["ok", "blank", "failed"]
+PageStatus = Literal["ok", "blank", "failed", "skipped"]
 
 
 @dataclass(frozen=True)
 class PageReport:
     number: int           # 1-based
-    status: PageStatus    # ok | blank | failed
+    status: PageStatus    # ok | blank | failed | skipped (outside a requested page range)
 
 
 @dataclass(frozen=True)
@@ -33,15 +33,97 @@ class Usage:
     model: Optional[str] = None
 
 
-@dataclass(frozen=True)
+class TextBody:
+    """Markdown held in memory (non-PDF formats and the whole-document readers)."""
+
+    def __init__(self, text: str):
+        self._text = text
+
+    def text(self) -> str:
+        return self._text
+
+    @property
+    def chars(self) -> int:
+        return len(self._text)
+
+    def iter_markdown(self, volume=None, volumes=0):
+        if self._text:
+            yield self._text
+
+    def write(self, stream, volume=None, volumes=0) -> int:
+        stream.write(self._text.encode("utf-8"))
+        return len(self._text)
+
+    def segments(self, pages_per_segment: int = 100):
+        yield 0, 0, self._text
+
+    def release(self):
+        pass
+
+
+def outcome(ok: int, failed: int) -> str:
+    """``failed`` (pages failed, none converted), ``partial`` (some failed) or ``ok``."""
+    if failed and not ok:
+        return "failed"
+    return "partial" if failed else "ok"
+
+
+def ranges(numbers) -> str:
+    """[1, 2, 3, 5] -> '1–3, 5'."""
+    numbers, parts = sorted(numbers), []
+    for n in numbers:
+        if parts and n == parts[-1][1] + 1:
+            parts[-1][1] = n
+        else:
+            parts.append([n, n])
+    return ", ".join(f"{a}" if a == b else f"{a}–{b}" for a, b in parts)
+
+
+@dataclass(frozen=True, init=False)
 class ConversionResult:
-    markdown: str
+    """The outcome of :func:`doc2md.convert`.
+
+    ``markdown`` is assembled on demand. For PDFs converted by the page-window
+    engine the page texts stay in private checkpoints on disk: use
+    :meth:`write_markdown` or :meth:`iter_markdown` to stream them, and
+    :meth:`release` once the result has been published.
+    """
+
     source: SourceInfo
     pages: tuple = ()      # tuple[PageReport, ...]; empty for unpaginated formats
     warnings: tuple = ()   # tuple[str, ...]
     method: str = ""
     usage: Usage = field(default_factory=Usage)
     elapsed_s: float = 0.0
+    body: object = field(default=None, repr=False, compare=False)
+
+    def __init__(self, markdown: Optional[str] = None, source: Optional[SourceInfo] = None, pages=(),
+                 warnings=(), method="", usage: Optional[Usage] = None, elapsed_s=0.0, body=None):
+        if markdown is not None or body is None:
+            body = TextBody(markdown or "")
+        for name, value in (("source", source), ("pages", tuple(pages)), ("warnings", tuple(warnings)),
+                            ("method", method), ("usage", usage or Usage()), ("elapsed_s", elapsed_s),
+                            ("body", body)):
+            object.__setattr__(self, name, value)
+
+    @property
+    def markdown(self) -> str:
+        return self.body.text()
+
+    @property
+    def markdown_chars(self) -> int:
+        return self.body.chars
+
+    def iter_markdown(self):
+        return self.body.iter_markdown()
+
+    def write_markdown(self, stream) -> int:
+        """Write the Markdown as UTF-8 to a binary stream; return characters written."""
+        return self.body.write(stream)
+
+    def release(self) -> None:
+        """Delete page checkpoints behind this result (after publishing it)."""
+        self.body.release()
 
     @property
     def status(self) -> str:
@@ -56,14 +138,54 @@ class ConversionResult:
     def blank_pages(self) -> list:
         return [p.number for p in self.pages if p.status == "blank"]
 
+    @property
+    def skipped_pages(self) -> list:
+        return [p.number for p in self.pages if p.status == "skipped"]
+
+    def page_counts(self) -> dict:
+        counts = {"ok": 0, "blank": 0, "failed": 0, "skipped": 0}
+        for page in self.pages:
+            counts[page.status] += 1
+        return counts
+
+    @property
+    def outcome(self) -> str:
+        """What the CLI, MCP and web app report: ``failed`` when pages failed and
+        none produced text, ``partial`` when some pages failed, otherwise ``ok``.
+        (:attr:`status` keeps its v3.0 meaning, ``partial`` for any failure.)"""
+        counts = self.page_counts()
+        return outcome(counts["ok"], counts["failed"])
+
+    def all_failed(self):
+        """:class:`AllPagesFailed` for this result, with its page accounting."""
+        from .errors import AllPagesFailed
+        failed = self.failed_pages
+        return AllPagesFailed(f"No page could be converted: pages {ranges(failed)} failed. "
+                              "Nothing was written; review the original (is OCR installed?).",
+                              dict(failed_pages=failed, failed_ranges=ranges(failed),
+                                   page_counts=self.page_counts()))
+
+    def accounting(self) -> str:
+        """One line that accounts for every page, failed ranges collapsed."""
+        if not self.pages:
+            return ""
+        counts = self.page_counts()
+        line = (f"{len(self.pages)} pages: ok {counts['ok']}, blank {counts['blank']}, "
+                f"failed {counts['failed']}, skipped {counts['skipped']}")
+        if counts["failed"]:
+            line += f" (failed: {ranges(self.failed_pages)})"
+        return line
+
     def to_dict(self, include_markdown: bool = True) -> dict:
-        data = asdict(self)
-        data["status"] = self.status
-        data["pages"] = [asdict(p) for p in self.pages]
-        data["warnings"] = list(self.warnings)
-        if not include_markdown:
-            data.pop("markdown")
-            data["markdown_chars"] = len(self.markdown)
+        data = {"source": asdict(self.source) if self.source else None,
+                "pages": [asdict(p) for p in self.pages], "warnings": list(self.warnings),
+                "method": self.method, "usage": asdict(self.usage), "elapsed_s": self.elapsed_s,
+                "status": self.status, "page_counts": self.page_counts(),
+                "failed_ranges": ranges(self.failed_pages)}
+        if include_markdown:
+            data["markdown"] = self.markdown
+        else:
+            data["markdown_chars"] = self.markdown_chars
         return data
 
 
@@ -84,6 +206,25 @@ class InspectReport:
     metadata: dict = field(default_factory=dict)
     warnings: tuple = ()
 
+    def estimate(self, workers: Optional[int] = None, window_pages: int = 32) -> dict:
+        """Preflight estimate for a long job: page mix and expected time.
+
+        ``workers`` is the cap; the estimate uses what the execution planner would
+        actually run (no more workers than windows, one for short documents).
+        """
+        from .engine.run import Execution, estimate_seconds, describe_estimate
+        from .engine.slots import default_workers
+        kinds = [p.kind for p in self.pages]
+        windows = -(-len(kinds) // max(1, window_pages))
+        workers = Execution(workers=workers or default_workers(), window_pages=window_pages).worker_count(windows)
+        counts = {kind: kinds.count(kind) for kind in ("text", "scan", "faint", "blank")}
+        scanned = counts["scan"] + counts["faint"]
+        return {"pages": len(kinds), "text_pages": counts["text"], "scanned_pages": scanned,
+                "blank_pages": counts["blank"],
+                "scanned_share": round(scanned / len(kinds), 3) if kinds else 0.0,
+                "workers": workers, "est_seconds": round(estimate_seconds(kinds, workers), 1),
+                "summary": describe_estimate(kinds, workers) if kinds else ""}
+
     @property
     def scanned_pages(self) -> list:
         return [p.number for p in self.pages if p.kind == "scan"]
@@ -93,4 +234,6 @@ class InspectReport:
         data["pages"] = [asdict(p) for p in self.pages]
         data["warnings"] = list(self.warnings)
         data["scanned_pages"] = self.scanned_pages
+        if self.pages:
+            data["estimate"] = self.estimate()
         return data

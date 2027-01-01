@@ -232,10 +232,36 @@ document.addEventListener('DOMContentLoaded', () => {
         files.forEach(file => startOne(file));
     }
 
-    function startOne(file) {
+    const localPath = document.getElementById('local-path');
+    const pathEstimate = document.getElementById('path-estimate');
+    const splitPages = document.getElementById('split-pages');
+    document.getElementById('check-path').addEventListener('click', async () => {
+        const path = localPath.value.trim();
+        if (!path) return showToast('Enter the full path of a file.');
+        pathEstimate.textContent = 'Checking…';
+        try {
+            const data = await (await api('/api/inspect', {
+                method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({path}),
+            })).json();
+            pathEstimate.textContent = data.pages ? [data.summary,
+                data.over_limit ? 'Over the page limit' : ''].filter(Boolean).join(' · ') :
+                (data.supported ? 'Ready to convert.' : 'Unsupported format.');
+        } catch (error) { pathEstimate.textContent = error.message; }
+    });
+    document.getElementById('convert-path').addEventListener('click', () => {
+        const path = localPath.value.trim();
+        if (!path) return showToast('Enter the full path of a file.');
+        if (fileInput.disabled) return showToast('Wait for settings or select a valid model.');
+        startOne({name: path.split('/').pop() || path}, path);
+    });
+
+    function startOne(file, path) {
         const card = createJobCard(file);
         const formData = new FormData();
-        formData.append('file', file);
+        if (path) formData.append('path', path);
+        else formData.append('file', file);
+        const split = Number(splitPages.value || 0);
+        if (split > 0) formData.append('split_pages', String(Math.floor(split)));
         formData.append('use_ai', useAiToggle.checked);
         formData.append('use_ocr', useOcrToggle.checked);
         // Composite key "<provider>::<model_id>" — split before sending.
@@ -307,14 +333,23 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const state = savedState || await (await api('/api/convert/status/' + encodeURIComponent(jobId))).json();
             const effective = state.model ? state.provider + ' / ' + state.model : 'Local';
+            const paged = Boolean(state.pages);
             if (state.status === 'error') {
+                card.cancelButton?.remove();
+                card.cancelButton = null;
+                if (paged && state.resumable) addResumeButton(actionsEl, card, jobId);
+                if (state.unverified) addReviewDownload(actionsEl, state);
                 addDeleteButton(actionsEl, jobId);
                 return renderError(card, effective + ' · ' + state.error +
-                    (state.resumable ? ' Re-upload the same file to resume.' : ''));
+                    (state.resumable && !paged ? ' Re-upload the same file to resume.' : ''));
             }
             fill.style.width = (state.percent || 0) + '%';
             statusEl.textContent = (state.percent || 0) + '%';
-            messageEl.textContent = state.message;
+            messageEl.textContent = [state.message, state.estimate].filter(Boolean)
+                .filter((text, i, all) => all.indexOf(text) === i).join(' · ');
+            if ((state.status === 'running' || state.status === 'queued') && !card.cancelButton) {
+                addCancelButton(actionsEl, card, jobId);
+            }
             if (state.status === 'done' || state.status === 'partial') {
                 const partial = state.status === 'partial';
                 card.classList.add(partial ? 'error' : 'done');
@@ -323,12 +358,69 @@ document.addEventListener('DOMContentLoaded', () => {
                 const info = state.cost_info || {};
                 const tokens = (info.estimated_tokens ? 'Approx. ' : '') + (info.output_tokens || 0).toLocaleString();
                 messageEl.textContent = [effective, tokens + ' output tokens',
-                    info.cost ? '$' + info.cost.toFixed(4) : '', ...(state.warnings || [])].filter(Boolean).join(' · ');
+                    info.cost ? '$' + info.cost.toFixed(4) : '', state.accounting,
+                    ...(state.warnings || [])].filter(Boolean).join(' · ');
+                card.cancelButton = null;
                 renderDownload(actionsEl, card, state);
                 return addDeleteButton(actionsEl, jobId);
             }
             setTimeout(() => pollJob(jobId, card), 700);
         } catch (error) { renderError(card, error.message); }
+    }
+
+    function addCancelButton(actionsEl, card, id) {
+        const button = document.createElement('button');
+        button.className = 'btn';
+        button.textContent = 'Cancel';
+        button.addEventListener('click', async () => {
+            button.disabled = true;
+            try {
+                await api('/api/jobs/' + encodeURIComponent(id) + '/cancel', {method: 'POST'});
+            } catch (error) { showToast(error.message); }
+        });
+        card.cancelButton = button;
+        actionsEl.appendChild(button);
+    }
+
+    // Output of a job never recorded as finished: offered for review only, named .partial.
+    function addReviewDownload(actionsEl, state) {
+        const button = document.createElement('button');
+        button.className = 'btn';
+        button.textContent = 'Download for review';
+        button.addEventListener('click', async () => {
+            try {
+                const result = await api('/api/download?review=1&job_id=' + encodeURIComponent(state.job_id));
+                const link = document.createElement('a');
+                link.href = URL.createObjectURL(await result.blob());
+                link.download = state.download_name;
+                link.click();
+                setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+            } catch (error) { showToast(error.message); }
+        });
+        actionsEl.appendChild(button);
+    }
+
+    function addResumeButton(actionsEl, card, id) {
+        const button = document.createElement('button');
+        button.className = 'btn btn-primary';
+        button.textContent = 'Resume';
+        button.addEventListener('click', async () => {
+            button.disabled = true;
+            try {
+                await api('/api/jobs/' + encodeURIComponent(id) + '/resume', {method: 'POST'});
+                card.classList.remove('error');
+                card.querySelector('.job-card-error')?.remove();
+                const fill = card.querySelector('.progress-bar-fill');
+                fill.style.background = '';
+                fill.style.animation = '';
+                actionsEl.innerHTML = '';
+                pollJob(id, card);
+            } catch (error) {
+                button.disabled = false;
+                showToast(error.message);
+            }
+        });
+        actionsEl.appendChild(button);
     }
 
     function renderDownload(actionsEl, card, state) {
@@ -341,12 +433,30 @@ document.addEventListener('DOMContentLoaded', () => {
                 const result = await api('/api/download?job_id=' + encodeURIComponent(state.job_id));
                 const link = document.createElement('a');
                 link.href = URL.createObjectURL(await result.blob());
-                link.download = state.filename;
+                link.download = state.download_name || state.filename;
                 link.click();
                 setTimeout(() => URL.revokeObjectURL(link.href), 30000);
             } catch (error) { showToast(error.message); }
         });
         actionsEl.appendChild(btn);
+
+        if (state.volumes && state.volumes.length) {
+            const zip = document.createElement('button');
+            zip.className = 'btn';
+            zip.textContent = 'Volumes';
+            zip.title = state.volumes.join(', ');
+            zip.addEventListener('click', async () => {
+                try {
+                    const result = await api('/api/download?part=volumes&job_id=' + encodeURIComponent(state.job_id));
+                    const link = document.createElement('a');
+                    link.href = URL.createObjectURL(await result.blob());
+                    link.download = state.volumes_name || state.filename.replace(/\.md$/, '') + '.volumes.zip';
+                    link.click();
+                    setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+                } catch (error) { showToast(error.message); }
+            });
+            actionsEl.appendChild(zip);
+        }
 
         const toggle = document.createElement('button');
         toggle.className = 'btn';
@@ -396,6 +506,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const localUrl = document.getElementById('local-url');
     const localModel = document.getElementById('local-model');
     const retentionDays = document.getElementById('retention-days');
+    const inputRoots = document.getElementById('input-roots');
     const localAcknowledged = document.getElementById('local-acknowledged');
     localUrl.addEventListener('input', () => { localAcknowledged.checked = false; });
     const localVision = document.getElementById('local-vision');
@@ -445,6 +556,7 @@ document.addEventListener('DOMContentLoaded', () => {
             localVision.checked = data.local_vision;
             localAcknowledged.checked = data.local_acknowledged;
             retentionDays.value = data.retention_days;
+            inputRoots.value = (data.input_roots || []).join('\n');
             for (const input of keyInputs) {
                 input.value = '';
                 input.placeholder = data.api_keys[input.id.slice(12)] ? 'Saved · leave blank to keep' : 'No key saved';
@@ -468,6 +580,7 @@ document.addEventListener('DOMContentLoaded', () => {
             local_vision: localVision.checked,
             local_acknowledged: localAcknowledged.checked,
             retention_days: Number(retentionDays.value),
+            input_roots: String(inputRoots.value || '').split('\n').map(line => line.trim()).filter(Boolean),
         };
         saving = true;
         saveButton.disabled = providerSelect.disabled = true;

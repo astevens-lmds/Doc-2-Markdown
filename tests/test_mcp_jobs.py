@@ -79,3 +79,19 @@ def test_job_retention_uses_settings_and_preserves_live_jobs(tmp_path, monkeypat
     assert set(restarted.ids()) == ({active, recent} if expired else {active, recent, old})
     with restarted.connect() as db:
         assert db.execute("SELECT count(*) FROM files WHERE job=?", (old,)).fetchone()[0] == (0 if expired else 2)
+
+
+def test_restart_sweeps_scratch_left_by_a_killed_server(tmp_path):
+    # PR #12 review: OCR page images of killed workers must not outlive a server restart.
+    store = JobStore(tmp_path)
+    job = store.create({"items": []})
+    pages = store.page_store(job, 0)
+    live, live_lock = pages.scratch()         # a conversion still running
+    dead, dead_lock = pages.scratch()
+    (dead / "tess_page.png").write_bytes(b"synthetic")
+    os.close(dead_lock)                       # its owner was killed
+    assert dead.is_dir()
+    JobStore(tmp_path)
+    assert not dead.exists() and live.is_dir()
+    pages.remove_scratch(live, live_lock)
+    assert not live.exists()

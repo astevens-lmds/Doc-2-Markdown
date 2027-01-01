@@ -150,7 +150,7 @@ def test_stdio_contract_pdf_ocr_resources_and_restart(tmp_path):
                 jsonschema.Draft202012Validator.check_schema(tool[key])
         caps = client.call("get_capabilities")
         assert caps["egress"].startswith("LOCAL ONLY")
-        assert caps["version"] == "3.0.0"
+        assert caps["version"] == "3.1.0a1"
         assert client.call("inspect_document", path="doc.pdf")["page_count"] == 2
         client.call("convert_document", path="doc.pdf", mode="cloud_vision", error="CLOUD_DISABLED")
         client.call("convert_document", path="doc.pdf", ai={"provider": "remote"}, error="INVALID_OPTIONS")
@@ -231,10 +231,11 @@ def test_cancel_resume_folder_and_limits(tmp_path):
 
 
 def test_partial_and_screen_warnings(tmp_path):
-    from doc2md.lab.synthetic import build_scan_pdf
+    from doc2md.lab.synthetic import build_partial_fax, build_scan_pdf
     root = tmp_path / "cases"
     root.mkdir()
-    build_scan_pdf(root / "fax.pdf")
+    build_partial_fax(root / "fax.pdf")   # page 1 needs OCR, which is unavailable here
+    build_scan_pdf(root / "scan.pdf")      # every page needs OCR
     target = root / "result.md"
     target.write_text("prior complete output")
     (root / "result.partial.md").write_text("prior partial")
@@ -248,6 +249,15 @@ def test_partial_and_screen_warnings(tmp_path):
         assert data["files"][0]["status"] == "partial"
         assert Path(data["output_path"]).name == "result.partial (2).md"
         assert target.read_text() == "prior complete output"
+        assert data["files"][0]["failed_ranges"] == "1"
+        # Every page failed: the file and the job fail, and nothing is published.
+        failed = client.call("convert_document", path="scan.pdf", output={"path": "scan.md"},
+                             error="ALL_PAGES_FAILED")
+        data = client.call("get_job", job_id=failed["job_id"], include_files=True)
+        assert data["status"] == "error" and data["error_code"] == "ALL_PAGES_FAILED"
+        assert data["files"][0]["status"] == "error" and data["files"][0]["failed_ranges"] == "1"
+        assert data["files"][0]["page_counts"] == {"ok": 0, "blank": 0, "failed": 1, "skipped": 0}
+        assert not list(root.glob("scan*.md"))
         data = client.call("screen_hidden_text", path="review.pdf")
         assert "text" not in data["warnings"][0]
         data = client.call("screen_hidden_text", path="review.pdf", include_text=True)
@@ -275,8 +285,12 @@ def test_document_overwrite_requires_export_digest(tmp_path, name, fmt):
         client.call("convert_document", path=source.name, output=output)
         before = target.read_bytes()
         source.write_text("synthetic replacement")
-        client.call("convert_document", path=source.name, output=output)
+        replaced = client.call("convert_document", path=source.name, output=output)
         assert target.read_bytes() != before
+        # The previous export is moved into .doc2md-replaced/, never deleted, and the result says where.
+        [backup] = (root / ".doc2md-replaced").iterdir()
+        assert backup.read_bytes() == before
+        assert {"code": "RECOVERED_FILE", "path": str(backup)} in replaced["files"][0]["warnings"]
         target.write_bytes(b"edited by hand")
         client.call("convert_document", path=source.name, output=output, error="OUTPUT_EXISTS")
         assert target.read_bytes() == b"edited by hand"
@@ -446,3 +460,72 @@ def test_overwrite_refuses_source_and_nonregular_batch_targets(tmp_path):
         client.call("convert_document", path="ok.txt", output=dict(path="ok.txt", format="txt", overwrite=True),
                     error="OUTPUT_EXISTS")
         assert (root / "ok.txt").read_text() == "synthetic"
+
+
+def _record(path, pages):
+    from .test_engine import record_pdf
+    return record_pdf(path, pages)
+
+
+def test_resume_after_sigkill_reuses_page_checkpoints(tmp_path):
+    root = tmp_path / "cases"
+    root.mkdir()
+    _record(root / "record.pdf", 300)
+    pages = tmp_path / "data/.doc2md-mcp/pages"
+    with session(tmp_path, DOC2MD_MAX_PAGE_WORKERS="1") as client:
+        data = client.call("convert_document", path="record.pdf",
+                           output={"path": "resumed.md"}, wait_seconds=0)
+        deadline = time.monotonic() + 60
+        while len(list(pages.glob("*/*/w*.json"))) < 2 and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert list(pages.glob("*/*/w*.json"))
+        worker, = [p for p in psutil.Process(client.proc.pid).children() if "spawn_main" in " ".join(p.cmdline())]
+        worker.kill()
+        assert client.wait(data["job_id"])["status"] == "interrupted"
+        assert list(pages.glob("*/*/w*.json"))  # kept for resume
+        client.call("resume_job", job_id=data["job_id"])
+        done = client.wait(data["job_id"])
+        assert done["status"] == "done", done
+        assert not list(pages.glob("*/*/w*.json"))  # cleaned on success
+        fresh = client.wait(client.call("convert_document", path="record.pdf",
+                                        output={"path": "fresh.md"}, wait_seconds=0)["job_id"])
+        assert fresh["status"] == "done"
+        assert done["files"][0]["page_counts"] == {"ok": 300, "blank": 0, "failed": 0, "skipped": 0}
+    assert (root / "resumed.md").read_bytes() == (root / "fresh.md").read_bytes()
+
+
+def test_split_volumes_and_segmented_reads(tmp_path):
+    root = tmp_path / "cases"
+    root.mkdir()
+    _record(root / "record.pdf", 230)
+    with session(tmp_path) as client:
+        client.call("convert_document", path="record.pdf",
+                    output={"path": "record.md", "split_pages": 100, "format": "docx"}, error="INVALID_OPTIONS")
+        data = client.call("convert_document", path="record.pdf",
+                           output={"dir": "vols", "split_pages": 100}, wait_seconds=0)
+        done = client.wait(data["job_id"])
+        assert done["status"] == "done"
+        assert sorted(p.name for p in (root / "vols").iterdir() if not p.name.startswith(".")) == [
+            "record.volumes"]
+        names = sorted(p.name for p in (root / "vols/record.volumes").iterdir())
+        assert names == ["record.index.md", "record.vol01.md", "record.vol02.md", "record.vol03.md"]
+        assert "201–230" in (root / "vols/record.volumes/record.index.md").read_text()
+        # Reading a volume or the index checks the whole set against the index digests.
+        volume = client.call("read_markdown", path="vols/record.volumes/record.vol02.md", max_chars=50)
+        assert volume["volume_set"] == {"state": "complete", "count": 3, "problems": []}
+        with open(root / "vols/record.volumes/record.vol03.md", "a") as stream:
+            stream.write("edited\n")
+        index = client.call("read_markdown", path="vols/record.volumes/record.index.md", max_chars=50)
+        assert index["volume_set"]["state"] == "incomplete"
+        assert index["volume_set"]["problems"] == ["record.vol03.md: changed since it was published"]
+        # Page windows read only the stored segments they need; offsets page through all text.
+        page = client.call("read_markdown", job_id=data["job_id"], pages={"start": 150, "end": 151})
+        assert "[[PAGE_START: 150]]" in page["text"] and "[[PAGE_START: 152]]" not in page["text"]
+        offset, chunks, total = 0, [], None
+        while offset is not None:
+            window = client.call("read_markdown", job_id=data["job_id"], offset=offset, max_chars=20000)
+            total = window["total_chars"]
+            chunks.append(window["text"])
+            offset = window.get("next_offset")
+        assert len(chunks) > 1 and total > 20000
+        assert all("[[PAGE_START: %d]]" % n in "".join(chunks) for n in (1, 101, 230))

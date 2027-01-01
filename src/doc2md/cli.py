@@ -50,13 +50,43 @@ def _options(args):
 
 def _ranges(numbers):
     """[1, 2, 3, 5] -> '1–3, 5'."""
-    numbers, parts = sorted(numbers), []
-    for n in numbers:
-        if parts and n == parts[-1][1] + 1:
-            parts[-1][1] = n
-        else:
-            parts.append([n, n])
-    return ", ".join(f"{a}" if a == b else f"{a}–{b}" for a, b in parts)
+    from .results import ranges
+    return ranges(numbers)
+
+
+def _add_execution_options(parser):
+    group = parser.add_argument_group("large PDFs (never change the output)")
+    group.add_argument("--workers", type=int, metavar="N",
+                       help="Page-worker processes (default: CPU cores minus 2; 1 = no workers)")
+    group.add_argument("--window-pages", type=int, default=32, metavar="N",
+                       help="Pages per window and checkpoint (default 32)")
+    group.add_argument("--resume", dest="resume", action="store_true", default=True,
+                       help="Continue from the last finished window of an interrupted run (default)")
+    group.add_argument("--no-resume", dest="resume", action="store_false",
+                       help="Ignore earlier checkpoints for this file and start over")
+    group.add_argument("--no-checkpoint", action="store_true",
+                       help="Keep page checkpoints only in a temporary folder (no resume after a crash)")
+
+
+def page_store():
+    """The CLI's private page-checkpoint folder (retention from settings)."""
+    from .config import DATA_DIR, ensure_data_dir
+    from .engine.store import PageCheckpointStore, default_retention_days
+    ensure_data_dir()
+    return PageCheckpointStore(DATA_DIR / "checkpoints" / "pages", retention_days=default_retention_days())
+
+
+def _execution(args):
+    from .engine import Execution
+    if args.window_pages < 1 or (args.workers is not None and args.workers < 1):
+        raise ValueError("--workers and --window-pages must be at least 1")
+    store = None
+    if not args.no_checkpoint and Path(args.file).suffix.lower() == ".pdf":
+        store = page_store()
+    from .engine.slots import shared_slots
+    # One machine-wide worker budget with MCP and the web app (--workers raises it for this run).
+    return Execution(workers=args.workers, window_pages=args.window_pages, page_store=store,
+                     resume=args.resume, slots=shared_slots(args.workers))
 
 
 def _error(message, code=None):
@@ -66,23 +96,31 @@ def _error(message, code=None):
 
 def cmd_convert(args):
     import doc2md
-    from .batch import MANIFEST, read_manifest, record_exports
-    from .export import ExportRecord, publish_output
+    from .batch import MANIFEST, read_manifest
+    from .export import ExportRecord
 
     def progress(event):
-        if args.verbose:
+        if event.phase == "estimate":
+            if event.total >= 100 or args.verbose:
+                print(f"doc2md: {event.message}", file=sys.stderr)
+        elif args.verbose:
             print(f"[{event.current}/{event.total}] {event.message}", file=sys.stderr)
+        elif event.message.startswith("Resumed:"):
+            print(f"doc2md: {event.message}", file=sys.stderr)
 
     from .export import file_identity, require_replaceable
 
     target = expected = None
+    if args.split_pages is not None and (args.split_pages < 1 or not args.output or args.format != "markdown"):
+        return _error("--split-pages needs -o and Markdown output, and must be at least 1")
     if args.output:
         target = Path(args.output)
         suffix = {"markdown": ".md", "html": ".html", "txt": ".txt", "docx": ".docx"}[args.format]
         if target.is_dir():
             target = target / (Path(args.file).stem + suffix)
-        # --overwrite replaces only this file, as it is now.
-        if args.overwrite:
+        # --overwrite replaces only this file, as it is now. (A split export is a folder:
+        # see publish_volumes.)
+        if args.overwrite and not args.split_pages:
             try:
                 require_replaceable(target)
             except FileExistsError as error:
@@ -92,35 +130,102 @@ def cmd_convert(args):
         expected = file_identity(target)
         record = ExportRecord(read_manifest(target.parent).get(target.name))
     try:
-        result = doc2md.convert(args.file, _options(args), progress=progress)
+        execution = _execution(args)
+    except (OSError, ValueError) as error:
+        return _error(str(error))
+    try:
+        result = doc2md.convert(args.file, _options(args), progress=progress, execution=execution)
     except doc2md.Doc2MdError as error:
         if args.json:
             print(json.dumps({"error": {"code": error.code, "message": str(error)}}))
+        if execution.page_store is not None and error.code != "CANCELLED":
+            print("Finished pages are checkpointed; run the same command again to resume.", file=sys.stderr)
         return _error(str(error))
+    except KeyboardInterrupt:
+        if execution.page_store is not None:
+            print("Interrupted. Run the same command again to resume.", file=sys.stderr)
+        return 130
+    code = EXIT_FAILED
+    try:
+        code = _finish_convert(args, result, target, expected, record if target is not None else None)
+        return code
+    finally:
+        if code in (EXIT_OK, EXIT_PARTIAL):
+            result.release()   # published: the page checkpoints are no longer needed
+        elif hasattr(result.body, "keep"):
+            result.body.keep()  # not published: a rerun reuses every finished page
+
+
+def _report_volumes(volumes):
+    folder, planned = volumes["folder"], volumes["planned"]
+    if volumes["replaced"]:
+        print(f"Moved the previous set to {volumes['replaced']}; doc2md never deletes it. "
+              "Delete it when you no longer need it.", file=sys.stderr)
+    elif volumes["refused"]:
+        print(f"Warning: kept {planned}: it is not an unmodified doc2md set ({volumes['refused']}).",
+              file=sys.stderr)
+    elif folder != planned:
+        print(f"Kept {planned}; use --overwrite to replace an unmodified doc2md set.", file=sys.stderr)
+    print(f"Wrote {len(volumes['volumes'])} volumes and {volumes['index'].name} to {folder}{os.sep}",
+          file=sys.stderr)
+
+
+def _finish_convert(args, result, target, expected, record):
+    from .batch import MANIFEST, record_exports
+    from .export import publish_output, publish_volumes
     for warning in result.warnings:
         print(f"Warning: {warning}", file=sys.stderr)
+    if result.outcome == "failed":
+        # Pages failed and none converted: nothing is published, not even a .partial file.
+        error = result.all_failed()
+        if args.json:
+            print(json.dumps({"error": {"code": error.code, "message": str(error), **error.details}}))
+        print(result.accounting(), file=sys.stderr)
+        return _error(str(error))
 
-    written = None
-    if target is not None:
+    written = volumes = None
+    if target is not None and args.split_pages:
+        try:
+            from .batch import partial_path
+            base = partial_path(target) if result.failed_pages else target
+            # A partial set never replaces anything, even with --overwrite.
+            volumes = publish_volumes(args.file, base, result.body, args.split_pages,
+                                      overwrite=args.overwrite and not result.failed_pages)
+            written = volumes["index"]
+            for kept in volumes.get("recovered", ()):
+                print(f"Warning: kept {kept} from an interrupted publish; review it", file=sys.stderr)
+            try:
+                record_exports(target.parent, volumes["digests"])
+            except OSError:
+                print(f"Warning: could not update {MANIFEST}", file=sys.stderr)
+        except (OSError, ValueError) as error:
+            return _error(str(error))
+        _report_volumes(volumes)
+    elif target is not None:
         try:
             if result.failed_pages:
                 # A partial result is always published exclusively under a
                 # .partial name; it never replaces anything, even with --overwrite.
                 from .batch import partial_path
-                written = publish_output(args.file, partial_path(target), result.markdown, args.format,
+                written = publish_output(args.file, partial_path(target), result.body, args.format,
                                          unique=True)
                 kept = f"Kept {target}; the" if os.path.lexists(target) else "The"
                 print(f"{kept} partial result is in {written.name}", file=sys.stderr)
             else:
-                written = publish_output(args.file, target, result.markdown, args.format,
+                written = publish_output(args.file, target, result.body, args.format,
                                          overwrite=args.overwrite, expected=expected, record=record)
+                if record.backup:
+                    print(f"Moved the previous {target.name} to {record.backup}; doc2md never deletes it.",
+                          file=sys.stderr)
                 try:
                     record_exports(target.parent, {target.name: record.digest})
                 except OSError:
                     print(f"Warning: could not update {MANIFEST}", file=sys.stderr)
         except FileExistsError:
             if args.overwrite:
-                return _error(f"{target} changed during conversion or is not an unmodified doc2md export; kept it.")
+                kept = f" The previous export is in {record.backup}." if record.backup else ""
+                return _error(f"{target} changed during conversion or is not an unmodified doc2md export; "
+                              f"kept it.{kept}")
             return _error(f"{target} exists. Use --overwrite only for unmodified doc2md exports.")
         except (OSError, ValueError) as error:
             return _error(str(error))
@@ -129,13 +234,22 @@ def cmd_convert(args):
     if args.json:
         data = result.to_dict(include_markdown=written is None)
         data["output"] = str(written) if written else None
+        if volumes:
+            data["volumes"] = [str(path) for path in volumes["volumes"]]
+        replaced = volumes["replaced"] if volumes else (record.backup if record is not None else None)
+        data["backup"] = str(replaced) if replaced else None
         print(json.dumps(data, ensure_ascii=False))
     elif written is None:
         if args.format != "markdown":
             return _error("--format other than markdown needs --output")
-        sys.stdout.write(result.markdown)
-        if not result.markdown.endswith("\n"):
+        last = ""
+        for chunk in result.iter_markdown():
+            sys.stdout.write(chunk)
+            last = chunk or last
+        if not last.endswith("\n"):
             sys.stdout.write("\n")
+    if result.pages and (len(result.pages) >= 100 or result.failed_pages or result.skipped_pages):
+        print(result.accounting(), file=sys.stderr)
     if result.failed_pages:
         print(f"Partial: pages {_ranges(result.failed_pages)} failed. Review the original.",
               file=sys.stderr)
@@ -177,12 +291,41 @@ def cmd_inspect(args):
             if kind in kinds:
                 print(f"  {kind:<6} {_ranges(kinds[kind])}")
         print(f"Text characters: {sum(p.chars for p in report.pages):,}")
+        print(f"Estimate: {report.estimate()['summary']}")
     for key in ("title", "author", "creationDate"):
         if report.metadata.get(key):
             print(f"{key}: {report.metadata[key]}")
     for warning in report.warnings:
         print(f"Warning: {warning}", file=sys.stderr)
     return EXIT_OK
+
+
+def cmd_checkpoints(args):
+    store = page_store()
+    keys = store.keys()
+    if args.action == "list":
+        print(f"{len(keys)} checkpoint{'s' if len(keys) != 1 else ''} in {store.root}")
+        return EXIT_OK
+    removed = store.purge()
+    print(f"Deleted {removed} of {len(keys)} checkpoints (any in use were kept).", file=sys.stderr)
+    return EXIT_OK
+
+
+def cmd_lab_bench(args):
+    from .lab import bench
+    pages = {"text": args.text_pages, "scanned": args.scanned_pages, "mixed": args.mixed_pages}
+    extra = []
+    if args.workers:
+        extra += ["--workers", str(args.workers)]
+    try:
+        rows = bench.bench(Path(args.out).expanduser(), tuple(args.kind or bench.KINDS), pages, extra=extra,
+                           dpi=args.dpi, reuse=args.reuse)
+    except (OSError, ValueError) as error:
+        return _error(str(error))
+    if rows:
+        print(f"Run folder: {rows[0]['folder']}", file=sys.stderr)
+    print(json.dumps(rows) if args.json else bench.format_rows(rows))
+    return EXIT_OK if all(row["exit_code"] in (0, 3) for row in rows) else EXIT_FAILED
 
 
 def cmd_lab_fixtures(args):
@@ -275,7 +418,11 @@ def build_parser():
     p.add_argument("--overwrite", action="store_true",
                    help="Replace only an unmodified doc2md export")
     p.add_argument("--json", action="store_true", help="Print the ConversionResult as JSON")
+    p.add_argument("--split-pages", type=int, metavar="N",
+                   help="Write volumes of N pages (name.vol01.md ...) and name.index.md into the folder "
+                        "name.volumes/ (needs -o)")
     _add_conversion_options(p)
+    _add_execution_options(p)
     p.set_defaults(func=cmd_convert)
 
     p = sub.add_parser("batch", help="Convert a folder into a separate output folder")
@@ -285,6 +432,10 @@ def build_parser():
     p.add_argument("--json", action="store_true", help="Print a JSON summary on stdout")
     _add_conversion_options(p)
     p.set_defaults(func=cmd_batch, parser=p)
+
+    p = sub.add_parser("checkpoints", help="List or delete page checkpoints of interrupted conversions")
+    p.add_argument("action", choices=["list", "purge"])
+    p.set_defaults(func=cmd_checkpoints)
 
     p = sub.add_parser("inspect", help="Describe a document: pages, text layer, scanned pages")
     p.add_argument("file")
@@ -304,6 +455,20 @@ def build_parser():
     p.add_argument("--json", action="store_true")
     _add_conversion_options(p)
     p.set_defaults(func=cmd_lab_snapshot)
+    p = labsub.add_parser("bench", help="Benchmark large synthetic PDFs (text, scanned, mixed) via the CLI")
+    p.add_argument("out", help="Folder outside any git repository; each run writes only into a new "
+                               "bench-<time>-<random> folder inside it")
+    p.add_argument("--kind", action="append", choices=["text", "scanned", "mixed"],
+                   help="Which documents (repeatable; default all three)")
+    p.add_argument("--text-pages", type=int, default=3000)
+    p.add_argument("--scanned-pages", type=int, default=300)
+    p.add_argument("--mixed-pages", type=int, default=1000)
+    p.add_argument("--dpi", type=int, default=200, help="Scan resolution of synthetic scanned pages")
+    p.add_argument("--workers", type=int, help="Pass --workers to doc2md convert")
+    p.add_argument("--reuse", action="store_true",
+                   help="Read synthetic PDFs already in OUT (regular, single-link files; never changed)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_lab_bench)
     p = labsub.add_parser("score", help="Summarise a snapshot; with --against, gate on regressions")
     p.add_argument("snapshot")
     p.add_argument("--against", help="Baseline snapshot to compare with")

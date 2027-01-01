@@ -116,6 +116,20 @@ def build_scan_pdf(path):
         doc.save(path)
 
 
+def build_partial_fax(path):
+    """A scanned page 1 plus a text page 2: with page 1's OCR failing, a partial result.
+
+    Not a golden fixture; tests that need a partial (not all-failed) result use it.
+    """
+    fitz = _fitz()
+    with fitz.open() as doc:
+        page = doc.new_page(width=PAGE_W, height=PAGE_H)
+        page.insert_image(page.rect, stream=_scan_image(SCAN_TEXT))
+        _lines(doc.new_page(width=PAGE_W, height=PAGE_H), ["Fax cover sheet continues on this page."])
+        doc.save(path)
+    return Path(path)
+
+
 MIXED_P1 = ["Cover letter for the enclosed records.", "Prepared by the records custodian."]
 MIXED_SCAN = "SCANNED EXHIBIT\nHandwritten intake form"
 MIXED_P3 = ["Certification of records follows the exhibit."]

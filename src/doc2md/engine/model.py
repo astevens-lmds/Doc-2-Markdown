@@ -1,0 +1,112 @@
+"""Data model shared by the orchestrator, the page engines and the checkpoints."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Optional, Protocol
+
+from .. import __version__
+
+# Bump the suffix whenever a page engine's output for the same input changes:
+# checkpoints from another engine version are never reused.
+ENGINE_FORMAT = 1
+ENGINE_VERSION = f"{__version__}/pw{ENGINE_FORMAT}"
+PAGE_STATUSES = ("ok", "blank", "failed", "skipped")
+# The page warning every failed OCR attempt leaves (readers/pdf.py ``_page_text``).
+OCR_FAILED = ": local OCR failed ("
+
+
+def ocr_failed(warnings) -> bool:
+    return any(OCR_FAILED in warning for warning in warnings)
+
+
+@dataclass
+class PageResult:
+    """One page's converted body (without its ``[[PAGE_START]]`` marker).
+
+    ``headers`` lists ``[offset, font_size]`` for every heading the fast path
+    found: the ``#`` prefix is inserted at assembly time, once the heading
+    sizes of the whole document are known (pymupdf4llm ranks heading levels
+    over all parsed pages, so a window alone cannot know them).
+    """
+
+    number: int                      # 1-based, in the original document
+    status: str                      # ok | blank | failed | skipped
+    engine: str
+    text: str = ""
+    headers: list = field(default_factory=list)
+    nonempty: bool = True            # body has visible text (fast-path validity rule)
+    warnings: list = field(default_factory=list)
+    kind: str = ""                   # triage: text | scan | faint | blank
+    bates: Optional[str] = None
+    retry: bool = False              # OCR was attempted and failed: redo on resume, even if
+                                     # fallback text made the page usable
+
+    def to_json(self) -> dict:
+        data = {"n": self.number, "s": self.status, "e": self.engine, "t": self.text, "k": self.kind}
+        if self.headers:
+            data["h"] = self.headers
+        if not self.nonempty:
+            data["ne"] = False
+        if self.warnings:
+            data["w"] = self.warnings
+        if self.bates:
+            data["b"] = self.bates
+        if self.retry:
+            data["r"] = True
+        return data
+
+    @classmethod
+    def from_json(cls, data) -> "PageResult":
+        if not isinstance(data, dict):
+            raise ValueError("page")
+        number, status, engine, text = data.get("n"), data.get("s"), data.get("e"), data.get("t")
+        headers, warnings = data.get("h", []), data.get("w", [])
+        if (type(number) is not int or number < 1 or status not in PAGE_STATUSES
+                or not isinstance(engine, str) or not isinstance(text, str)
+                or not isinstance(headers, list) or not isinstance(warnings, list)
+                or not all(isinstance(w, str) for w in warnings)):
+            raise ValueError("page")
+        clean = []
+        for item in headers:
+            if (not isinstance(item, list) or len(item) != 2 or type(item[0]) is not int
+                    or type(item[1]) is not int or not 0 <= item[0] <= len(text)):
+                raise ValueError("page")
+            clean.append(item)
+        bates = data.get("b")
+        return cls(number=number, status=status, engine=engine, text=text, headers=clean,
+                   nonempty=data.get("ne", True) is not False, warnings=list(warnings),
+                   kind=str(data.get("k", "")), bates=bates if isinstance(bates, str) else None,
+                   # Checkpoints written before the flag existed still record the OCR error.
+                   retry=data.get("r") is True or ocr_failed(warnings))
+
+
+@dataclass
+class WindowContext:
+    """Everything a page engine needs, picklable for worker processes."""
+
+    path: str                        # the private copy of the PDF
+    force_ocr: bool = False
+    tables: str = "auto"             # auto | pdfplumber | tabula | off
+    detect_headers: bool = True
+    kinds: dict = field(default_factory=dict)      # page number -> triage kind
+    preflight: dict = field(default_factory=dict)  # page number -> (text, error) from blank-back OCR
+
+
+@dataclass
+class WindowOutput:
+    pages: list                      # [PageResult]
+    warnings: list = field(default_factory=list)   # window-level (table pass), shown once
+    fast_path_ok: bool = True        # False: the fast path could not handle this window
+
+
+class PageEngine(Protocol):
+    """A page-level engine. 3b/3c register Docling and Granite Docling here."""
+
+    name: str
+
+    def run_window(self, ctx: WindowContext, pages: list, check_cancel, page_done) -> WindowOutput:
+        """Convert ``pages`` (1-based numbers, consecutive) and return one
+        :class:`PageResult` per page, in order. Call ``check_cancel()``
+        between pages (it raises when cancelled) and ``page_done(n)`` after
+        each page."""
+        ...

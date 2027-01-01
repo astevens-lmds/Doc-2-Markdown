@@ -19,7 +19,7 @@ _os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 
 import logging
 
-__version__ = "3.0.0"
+__version__ = "3.1.0a1"
 __version_date__ = "2026-12-31"
 
 logging.getLogger(__name__).addHandler(logging.NullHandler())
@@ -33,11 +33,12 @@ from .options import AiOptions, ConvertOptions  # noqa: E402
 from .progress import CancelToken, ProgressEvent  # noqa: E402
 from .results import ConversionResult, InspectReport, PageReport, SourceInfo, Usage  # noqa: E402
 from .api import SUPPORTED_EXTENSIONS, convert, inspect  # noqa: E402
+from .engine.run import Execution  # noqa: E402
 
 __all__ = [
     "__version__", "convert", "inspect", "SUPPORTED_EXTENSIONS",
     "ConvertOptions", "AiOptions", "ConversionResult", "PageReport", "SourceInfo", "Usage",
-    "InspectReport", "ProgressEvent", "CancelToken",
+    "InspectReport", "ProgressEvent", "CancelToken", "Execution",
     "Doc2MdError", "DocumentNotFound", "UnsupportedFormat", "EncryptedDocument", "CorruptDocument",
     "MissingDependency", "Cancelled", "CloudDisabled", "ConversionFailed", "ProviderError",
     "InvalidOptions", "SourceUnreadable",

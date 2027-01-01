@@ -19,11 +19,27 @@ from .._deps import (
     get_pymupdf4llm, get_pytesseract, get_tabula, get_tika_parser,
 )
 from ..config import require_cloud
-from ..errors import ProviderError
+from ..errors import OcrFailed, ProviderError
 from ..export import new_images_directory, publish_output
 from ..providers import DatalabClient, LocalClient, OpenRouterClient, validated_text
 
 logger = logging.getLogger(__name__)
+
+
+def _canonical_tempdir():
+    """Make pytesseract's page images use a canonical temp path.
+
+    Leptonica (inside Tesseract) rewrites any path that begins with ``/tmp/``
+    to the per-user Darwin temp folder, so an image saved under ``/tmp/...``
+    (a ``/tmp`` data folder, or ``TMPDIR=/tmp/...``) is not found. The real
+    path, ``/private/tmp/...``, is left alone.
+    """
+    import os
+    import tempfile
+    current = tempfile.gettempdir()
+    real = os.path.realpath(current)
+    if real != current:
+        tempfile.tempdir = real
 
 
 class _LogStream:
@@ -146,7 +162,8 @@ class PdfReader:
             'page_count': page_count
         }
 
-    def extract_tables_pdfplumber(self, pdf_path, progress_callback=None, check_cancel=None, warnings=None):
+    def extract_tables_pdfplumber(self, pdf_path, progress_callback=None, check_cancel=None, warnings=None,
+                                  pages=None):
         """Extract tables using pdfplumber with optimized parameters (2025 best practices).
 
         Uses tuned table detection settings for higher accuracy:
@@ -188,9 +205,13 @@ class PdfReader:
         tables_by_page = {}
         try:
             _pdfplumber = get_pdfplumber()
-            with _pdfplumber.open(str(pdf_path)) as pdf:
+            # ``pages``: 0-based indices of one window; pdfplumber then parses
+            # only those pages. Keys stay 0-based indices in the document.
+            selection = None if pages is None else [index + 1 for index in pages]
+            with _pdfplumber.open(str(pdf_path), pages=selection) as pdf:
                 total_pages = len(pdf.pages)
-                for page_num, page in enumerate(pdf.pages):
+                for position, page in enumerate(pdf.pages):
+                    page_num = position if pages is None else page.page_number - 1
                     if check_cancel and check_cancel():
                         return {}
 
@@ -233,14 +254,15 @@ class PdfReader:
             raise ValueError("Local Tika returned no text")
         return re.sub(r'\n{3,}', '\n\n', parsed["content"]).strip()
 
-    def extract_tables_tabula(self, pdf_path, total_pages, progress_callback=None, check_cancel=None, warnings=None):
-        """Extract tables using Tabula-py."""
+    def extract_tables_tabula(self, pdf_path, total_pages, progress_callback=None, check_cancel=None, warnings=None,
+                              pages=None):
+        """Extract tables using Tabula-py (``pages``: 0-based indices of one window)."""
         if not HAS_TABULA:
             return {}
         
         tables_by_page = {}
         try:
-            for page_num in range(1, total_pages + 1):
+            for page_num in (range(1, total_pages + 1) if pages is None else [i + 1 for i in pages]):
                 if check_cancel and check_cancel():
                     return {}
                     
@@ -314,8 +336,15 @@ class PdfReader:
         if not engine:
             raise RuntimeError("Tesseract OCR is unavailable")
         pix = page.get_pixmap(dpi=dpi, colorspace=self.fitz.csRGB, alpha=False)
+        _canonical_tempdir()
         with get_pil_image().frombytes("RGB", (pix.width, pix.height), pix.samples) as image:
-            return engine.image_to_string(image, timeout=60)
+            try:
+                return engine.image_to_string(image, timeout=60)
+            except UnicodeDecodeError:
+                # pytesseract decodes Tesseract's stderr as text; when Tesseract
+                # cannot open the image it can echo binary bytes there instead.
+                raise OcrFailed("Tesseract failed on this page and its error output "
+                                "was not readable text") from None
 
     def page_to_base64(self, page, dpi=150):
         """Convert page to base64 encoded image."""
@@ -530,6 +559,45 @@ class PdfReader:
         except Exception as error:
             return "", type(error).__name__
 
+    def _page_text(self, page, number, kind, page_text, *, use_ocr, use_vision, detect_headers, use_ai,
+                   preflight, warnings, progress_callback=None, total_pages=None):
+        """The per-page path for one non-blank page, after any vision attempt.
+
+        Shared by the whole-document loop and the page-window engine so both
+        produce identical text. Returns ``(text, status)``: ``ok``,
+        ``failed`` (OCR failed on a scan; the text carries a review marker)
+        or ``blank`` (a faint page whose OCR found nothing).
+        """
+        status = "ok"
+        needs_scan = kind in ("scan", "faint")
+        if not page_text and (use_vision or use_ocr or needs_scan):
+            if progress_callback:
+                progress_callback(number, total_pages, "Running local OCR...")
+            page_text, error = preflight or self._try_ocr(page)
+            if error:
+                warnings.append(f"Page {number}: local OCR failed ({error}).")
+            if not page_text and needs_scan:
+                if not error and kind == "faint":
+                    status = "blank"
+                elif error or (use_vision and not page.get_text().strip()):
+                    status = "failed"
+                    page_text = f"[Page {number} extraction failed. Review the original.]\n{page.get_text()}"
+                elif not page.get_text().strip():
+                    warnings.append(f"Page {number}: no OCR text. Check visible content.")
+        if not page_text:
+            page_text = (self.detect_headers(page) if detect_headers and not use_ai
+                         else self.extract_text_from_page(page))
+            if not page_text.strip():
+                page_text = page.get_text()
+        return page_text, status
+
+    def _with_tables(self, page_text, tables):
+        if tables:
+            table_md = "\n\n".join([self.table_to_markdown(t) for t in tables])
+            if table_md:
+                page_text += f"\n\n{table_md}"
+        return page_text
+
     def convert_pdf_to_markdown(self, pdf_path, output_path=None, extract_images=False,
                                  detect_headers=True, progress_callback=None,
                                  use_ai=False, ai_client=None, ai_model=None,
@@ -706,32 +774,17 @@ class PdfReader:
                     except Exception as error:
                         reason = str(error) if isinstance(error, ProviderError) else type(error).__name__
                         warnings.append(f"Page {number}: vision failed ({reason}). Trying local OCR.")
-                needs_scan = kinds[page_num] in ("scan", "faint")
-                if not page_text and (use_vision or use_ocr or needs_scan):
-                    if progress_callback:
-                        progress_callback(number, total_pages, "Running local OCR...")
-                    page_text, error = preflight_ocr.get(page_num) or self._try_ocr(page)
-                    if error:
-                        warnings.append(f"Page {number}: local OCR failed ({error}).")
-                    if not page_text and needs_scan:
-                        if not error and kinds[page_num] == "faint":
-                            blank_pages.append(number)
-                        elif error or (use_vision and not page.get_text().strip()):
-                            failed_pages.append(number)
-                            page_text = f"[Page {number} extraction failed. Review the original.]\n{page.get_text()}"
-                        elif not page.get_text().strip():
-                            warnings.append(f"Page {number}: no OCR text. Check visible content.")
-                if not page_text:
-                    page_text = (self.detect_headers(page) if detect_headers and not use_ai
-                                 else self.extract_text_from_page(page))
-                    if not page_text.strip():
-                        page_text = page.get_text()
+                page_text, status = self._page_text(
+                    page, number, kinds[page_num], page_text, use_ocr=use_ocr, use_vision=use_vision,
+                    detect_headers=detect_headers, use_ai=use_ai, preflight=preflight_ocr.get(page_num),
+                    warnings=warnings, progress_callback=progress_callback, total_pages=total_pages)
+                if status == "blank":
+                    blank_pages.append(number)
+                elif status == "failed":
+                    failed_pages.append(number)
 
             # Insert tables from pdfplumber
-            if page_num in tables_by_page:
-                table_md = "\n\n".join([self.table_to_markdown(t) for t in tables_by_page[page_num]])
-                if table_md:
-                    page_text += f"\n\n{table_md}"
+            page_text = self._with_tables(page_text, tables_by_page.get(page_num))
 
             # Prepend page tag for citation support
             page_content_with_tag = f"[[PAGE_START: {page_num + 1}]]\n\n{page_text}"
