@@ -5,6 +5,11 @@ All notable changes to PDF-MD Converter will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **macOS `._` metadata files are no longer taken as documents.** macOS writes a `._name` AppleDouble companion beside every file copied to exFAT, FAT or SMB volumes. CLI batch and MCP `convert_folder` converted `._record.pdf` as input, reported a failure and (CLI) exited 1. They are now left out, identified by their AppleDouble header; a real document whose name merely starts with `._` is still converted.
+
 ## [3.1.0a1] - 2026-12-31 — Phase 3a: page-window engine for large records (alpha)
 
 Conversion output is unchanged: every golden fixture converts byte for byte as in 3.0.0, also with one-page windows.

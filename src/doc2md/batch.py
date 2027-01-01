@@ -40,7 +40,7 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from ._paths import identity, is_within
+from ._paths import identity, is_appledouble, is_within
 from .api import SUPPORTED_EXTENSIONS as _SUPPORTED, convert
 from .errors import Doc2MdError
 from .options import ConvertOptions
@@ -70,10 +70,10 @@ def find_convertible_files(directory: str, extensions: list = None, recursive: b
     if not root.is_dir():
         return []
 
-    if recursive:
-        files = [f for f in root.rglob('*') if f.suffix.lower() in exts and f.is_file()]
-    else:
-        files = [f for f in root.iterdir() if f.suffix.lower() in exts and f.is_file()]
+    candidates = root.rglob('*') if recursive else root.iterdir()
+    # macOS ._name metadata companions (exFAT/SMB volumes) are not documents.
+    files = [f for f in candidates
+             if f.suffix.lower() in exts and f.is_file() and not is_appledouble(f)]
 
     return sorted(files)
 
