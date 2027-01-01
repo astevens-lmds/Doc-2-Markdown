@@ -22,7 +22,7 @@ from typing import Optional
 
 from .. import models
 from ..progress import ProgressEvent
-from .assemble import PageSet, collapse_ranges
+from .assemble import PageSet, collapse_ranges, format_missing_models_warning
 from .model import WindowContext
 from .route import DOCLING, FAST, PER_PAGE, Router, plan_windows
 from .slots import SlotPool, clip_docling_workers, default_workers, shared_slots
@@ -677,7 +677,10 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
             mixed_orientations=mixed_orientations,
             untrusted=set(manifest.get("untrusted", ())),
         )
-        statuses, actual_triages, actual_engines, fallbacks, header_sizes, page_warnings, window_warnings, final_windows, audits = (
+        (
+            statuses, actual_triages, actual_engines, fallbacks, header_sizes,
+            page_warnings, window_warnings, final_windows, audits, missing_model_pages,
+        ) = (
             _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, active_rev,
                       progress, total, docling_models_ready, extra_header_sizes=extra_header_sizes)
         )
@@ -713,6 +716,7 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
         warnings=warnings,
         page_warnings={int(n): list(w) for n, w in page_warnings.items() if w},
         window_warnings=dedup_window_warnings,
+        missing_model_pages=missing_model_pages,
         triages=actual_triages,
         engines=actual_engines,
         fallbacks=fallbacks, audits=audits,
@@ -842,14 +846,11 @@ def _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, activ
         jobs, job_meta = make_jobs(fb_specs)
         runner.run("window", jobs, finished, page_finished)
 
+    missing_model_pages = sorted(set(missing_model_pages))
     if missing_model_pages:
-        label = (f"page {missing_model_pages[0]}" if len(missing_model_pages) == 1
-                 else f"pages {collapse_ranges(missing_model_pages)}")
-        window_warnings.insert(
-            0,
-            f"Docling models are not installed; {label} fell back to local OCR. "
-            f"Run '{models.DOWNLOAD_COMMAND}' (or '{models.OFFLINE_INSTALL_HINT}' offline).",
-        )
+        mm_warning = format_missing_models_warning(missing_model_pages)
+        if mm_warning:
+            window_warnings.insert(0, mm_warning)
 
     final_windows = [(first, last) for first, last, _, _ in plan]
     keep = {run.window_name(first, last) for first, last in final_windows}
@@ -864,4 +865,5 @@ def _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, activ
     return (
         statuses, actual_triages, actual_engines, fallbacks,
         header_sizes, page_warnings, window_warnings, final_windows, audits,
+        missing_model_pages,
     )

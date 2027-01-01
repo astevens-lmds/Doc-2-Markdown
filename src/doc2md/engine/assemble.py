@@ -23,7 +23,24 @@ from .pdf_engines import apply_headers, bates_ranges, header_levels
 _MULTI = re.compile(r"\n{3,}")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 SEPARATOR = "\n\n---\n\n"
+_INTER_PAGE_SEP = b"---\n\n"
+_XML_OPEN_PREFIX = b'<document name="'
+_XML_CLOSE_SUFFIX = b"\n</document>"
 PAGE_MAP_VERSION = 1
+
+
+def format_missing_models_warning(pages: Iterable[int]) -> Optional[str]:
+    """Build the aggregate missing-Docling-models fallback warning for ``pages``."""
+    from .. import models
+
+    nums = sorted({int(n) for n in pages})
+    if not nums:
+        return None
+    label = f"page {nums[0]}" if len(nums) == 1 else f"pages {collapse_ranges(nums)}"
+    return (
+        f"Docling models are not installed; {label} fell back to local OCR. "
+        f"Run '{models.DOWNLOAD_COMMAND}' (or '{models.OFFLINE_INSTALL_HINT}' offline)."
+    )
 
 
 def format_page_body(text: str, *, is_last: bool) -> str:
@@ -188,7 +205,7 @@ def validate_page_map(
         marker_len = len(page_marker_bytes(num))
         if start < marker_len:
             return None
-        if prev_end >= 0 and start - marker_len < prev_end:
+        if prev_end >= 0 and start - marker_len != prev_end + len(_INTER_PAGE_SEP):
             return None
         entries.append({"page": num, "start": start, "end": end, "sha256": sha})
         prev_page = num
@@ -211,11 +228,13 @@ def verify_page_map_stream(
 ) -> Optional[dict]:
     """Stream-verify ``stream`` against ``expected_digest`` and every span in ``page_map``.
 
-    Returns ``{"size": int, "sha256": str, "entries": list[dict], "extracted": bytes | None,
-    "extracted_truncated": bool}`` (plus ``"page_stats": {page: {"chars": int,
-    "has_failure_notice": bool}}`` when ``collect_stats=True``) if the file digest,
-    every page marker immediately before ``start``, and every page span's SHA-256
-    match; otherwise returns ``None``.
+    Verifies the full file SHA-256, every exact inter-page ``---\\n\\n`` separator,
+    every ``[[PAGE_START: n]]`` marker immediately before ``start``, every page
+    span's SHA-256, and the final boundary (EOF, or ``\\n</document>`` only when
+    XML-wrapped). Returns ``{"size": int, "sha256": str, "entries": list[dict],
+    "extracted": bytes | None, "extracted_truncated": bool}`` (plus
+    ``"page_stats": {page: {"chars": int}}`` when ``collect_stats=True``) on
+    success; otherwise returns ``None``.
     """
     entries = validate_page_map(
         page_map, expected_digest=expected_digest, expected_pages=expected_pages
@@ -223,22 +242,27 @@ def verify_page_map_stream(
     if entries is None:
         return None
 
-    # Precompute expected marker spans [start - len(marker), start) for each page.
+    # Precompute expected separator/marker/body spans for each page.
     checks = []
-    for entry in entries:
+    for i, entry in enumerate(entries):
         marker = page_marker_bytes(entry["page"])
+        m_start = entry["start"] - len(marker)
+        sep_start = m_start - len(_INTER_PAGE_SEP) if i > 0 else m_start
         checks.append((
             entry["page"],
-            entry["start"] - len(marker),
+            sep_start,
+            m_start,
             entry["start"],
             entry["end"],
             marker,
             entry["sha256"],
         ))
+    last_end = checks[-1][4]
 
     full_hash = hashlib.sha256()
     idx = 0
     n_checks = len(checks)
+    cur_sep = bytearray()
     cur_marker = bytearray()
     cur_body_hash = hashlib.sha256()
     extracted = bytearray()
@@ -247,12 +271,12 @@ def verify_page_map_stream(
     cur_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace") if collect_stats else None
     cur_pending = ""
     cur_chars = 0
-    cur_has_failure = False
+    head_prefix = bytearray()
+    trailing = bytearray()
     pos = 0
 
-    def _consume_stats_text(text_piece: str, pnum: int, *, final: bool = False):
-        nonlocal cur_pending, cur_chars, cur_has_failure
-        failure_prefix = f"[Page {pnum} extraction failed. Review the original.]"
+    def _consume_stats_text(text_piece: str, *, final: bool = False):
+        nonlocal cur_pending, cur_chars
         buf = cur_pending + text_piece
         if not final:
             nl = buf.rfind("\n")
@@ -266,8 +290,6 @@ def verify_page_map_stream(
             cur_pending = ""
         for line in complete.splitlines():
             cur_chars += len(line.strip())
-            if not cur_has_failure and line.lstrip().startswith(failure_prefix):
-                cur_has_failure = True
 
     while True:
         chunk = stream.read(chunk_size)
@@ -276,10 +298,18 @@ def verify_page_map_stream(
         full_hash.update(chunk)
         chunk_end = pos + len(chunk)
 
+        if len(head_prefix) < len(_XML_OPEN_PREFIX):
+            need = len(_XML_OPEN_PREFIX) - len(head_prefix)
+            head_prefix.extend(chunk[:need])
+
         while idx < n_checks:
-            pnum, m_start, b_start, b_end, expected_marker, expected_sha = checks[idx]
-            if chunk_end <= m_start:
+            pnum, sep_start, m_start, b_start, b_end, expected_marker, expected_sha = checks[idx]
+            if chunk_end <= sep_start:
                 break
+            if sep_start < m_start and pos < m_start and chunk_end > sep_start:
+                s = max(sep_start, pos) - pos
+                e = min(m_start, chunk_end) - pos
+                cur_sep.extend(chunk[s:e])
             if pos < b_start and chunk_end > m_start:
                 s = max(m_start, pos) - pos
                 e = min(b_start, chunk_end) - pos
@@ -290,7 +320,7 @@ def verify_page_map_stream(
                 span_piece = chunk[s:e]
                 cur_body_hash.update(span_piece)
                 if collect_stats:
-                    _consume_stats_text(cur_decoder.decode(span_piece, final=False), pnum)
+                    _consume_stats_text(cur_decoder.decode(span_piece, final=False))
                 if extract_page is not None and pnum == extract_page:
                     if not extracted:
                         extracted.extend(expected_marker)
@@ -300,31 +330,44 @@ def verify_page_map_stream(
                     if len(span_piece) > remaining:
                         extracted_truncated = True
             if chunk_end >= b_end:
+                if sep_start < m_start and bytes(cur_sep) != _INTER_PAGE_SEP:
+                    return None
                 if bytes(cur_marker) != expected_marker:
                     return None
                 if cur_body_hash.hexdigest() != expected_sha:
                     return None
                 if collect_stats:
-                    _consume_stats_text(cur_decoder.decode(b"", final=True), pnum, final=True)
-                    page_stats[pnum] = {
-                        "chars": cur_chars,
-                        "has_failure_notice": cur_has_failure,
-                    }
+                    _consume_stats_text(cur_decoder.decode(b"", final=True), final=True)
+                    page_stats[pnum] = {"chars": cur_chars}
                     cur_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                     cur_pending = ""
                     cur_chars = 0
-                    cur_has_failure = False
                 if extract_page is not None and pnum == extract_page and not extracted:
                     extracted.extend(expected_marker)
                 idx += 1
+                cur_sep = bytearray()
                 cur_marker = bytearray()
                 cur_body_hash = hashlib.sha256()
             else:
                 break
+
+        if chunk_end > last_end:
+            s = max(last_end, pos) - pos
+            trailing.extend(chunk[s:])
+            if len(trailing) > len(_XML_CLOSE_SUFFIX):
+                return None
+
         pos = chunk_end
 
     if idx != n_checks or full_hash.hexdigest() != expected_digest:
         return None
+    is_xml = bytes(head_prefix) == _XML_OPEN_PREFIX
+    if is_xml:
+        if bytes(trailing) != _XML_CLOSE_SUFFIX:
+            return None
+    else:
+        if trailing:
+            return None
     out = {
         "size": pos,
         "sha256": expected_digest,
@@ -352,9 +395,10 @@ def splice_page_stream(
     into ``page_num``'s exact byte span in ``out_stream``.
 
     Every byte outside ``page_num``'s body span (including its ``[[PAGE_START: n]]``
-    marker line and every other page) is copied verbatim. Returns
-    ``{"sha256": new_file_sha, "page_map": new_page_map, "old_body": bytes,
-    "new_body": bytes}`` on success, or ``None`` if verification fails.
+    marker line, inter-page ``---\\n\\n`` separators, and every other page) is copied
+    verbatim. Returns ``{"sha256": new_file_sha, "page_map": new_page_map,
+    "old_body": bytes, "new_body": bytes}`` on success, or ``None`` if verification
+    fails.
     """
     entries = validate_page_map(
         page_map, expected_digest=expected_digest, expected_pages=expected_pages
@@ -372,24 +416,31 @@ def splice_page_stream(
     new_body_sha = hashlib.sha256(new_body_bytes).hexdigest()
 
     checks = []
-    for entry in entries:
+    for i, entry in enumerate(entries):
         marker = page_marker_bytes(entry["page"])
+        m_start = entry["start"] - len(marker)
+        sep_start = m_start - len(_INTER_PAGE_SEP) if i > 0 else m_start
         checks.append((
             entry["page"],
-            entry["start"] - len(marker),
+            sep_start,
+            m_start,
             entry["start"],
             entry["end"],
             marker,
             entry["sha256"],
         ))
+    last_end = checks[-1][4]
 
     old_full_hash = hashlib.sha256()
     new_full_hash = hashlib.sha256()
     old_target_body = bytearray()
     idx = 0
     n_checks = len(checks)
+    cur_sep = bytearray()
     cur_marker = bytearray()
     cur_body_hash = hashlib.sha256()
+    head_prefix = bytearray()
+    trailing = bytearray()
     spliced_written = False
     pos = 0
 
@@ -405,11 +456,19 @@ def splice_page_stream(
         old_full_hash.update(chunk)
         chunk_end = pos + len(chunk)
 
-        # 1. Verify markers and spans overlapping [pos, chunk_end).
+        if len(head_prefix) < len(_XML_OPEN_PREFIX):
+            need = len(_XML_OPEN_PREFIX) - len(head_prefix)
+            head_prefix.extend(chunk[:need])
+
+        # 1. Verify separators, markers, and spans overlapping [pos, chunk_end).
         while idx < n_checks:
-            pnum, m_start, b_start, b_end, expected_marker, expected_sha = checks[idx]
-            if chunk_end <= m_start:
+            pnum, sep_start, m_start, b_start, b_end, expected_marker, expected_sha = checks[idx]
+            if chunk_end <= sep_start:
                 break
+            if sep_start < m_start and pos < m_start and chunk_end > sep_start:
+                s = max(sep_start, pos) - pos
+                e = min(m_start, chunk_end) - pos
+                cur_sep.extend(chunk[s:e])
             if pos < b_start and chunk_end > m_start:
                 s = max(m_start, pos) - pos
                 e = min(b_start, chunk_end) - pos
@@ -422,15 +481,24 @@ def splice_page_stream(
                 if pnum == page_num:
                     old_target_body.extend(span_piece)
             if chunk_end >= b_end:
+                if sep_start < m_start and bytes(cur_sep) != _INTER_PAGE_SEP:
+                    return None
                 if bytes(cur_marker) != expected_marker:
                     return None
                 if cur_body_hash.hexdigest() != expected_sha:
                     return None
                 idx += 1
+                cur_sep = bytearray()
                 cur_marker = bytearray()
                 cur_body_hash = hashlib.sha256()
             else:
                 break
+
+        if chunk_end > last_end:
+            s = max(last_end, pos) - pos
+            trailing.extend(chunk[s:])
+            if len(trailing) > len(_XML_CLOSE_SUFFIX):
+                return None
 
         # 2. Copy everything outside [t_start, t_end) verbatim; emit new_body_bytes once at t_start.
         if chunk_end <= t_start:
@@ -459,6 +527,13 @@ def splice_page_stream(
 
     if idx != n_checks or old_full_hash.hexdigest() != expected_digest:
         return None
+    is_xml = bytes(head_prefix) == _XML_OPEN_PREFIX
+    if is_xml:
+        if bytes(trailing) != _XML_CLOSE_SUFFIX:
+            return None
+    else:
+        if trailing:
+            return None
 
     delta = len(new_body_bytes) - (t_end - t_start)
     new_entries: list[dict] = []
@@ -556,6 +631,7 @@ class PageSet:
     warnings: list = field(default_factory=list)
     page_warnings: dict = field(default_factory=dict)    # number -> list[str]
     window_warnings: list = field(default_factory=list)  # deduplicated document/window warnings
+    missing_model_pages: list = field(default_factory=list)  # sorted pages that fell back due to missing models
     triages: dict = field(default_factory=dict)     # number -> Phase 3b triage class
     engines: dict = field(default_factory=dict)     # number -> engine that produced the page
     fallbacks: dict = field(default_factory=dict)   # number -> bool (True when Docling fell back)

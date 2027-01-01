@@ -36,28 +36,34 @@ def test_rerun_is_enabled_by_default(web, tmp_path):
     assert resp.status_code == 200
 
 
-def test_rerun_unavailable_for_older_job_without_page_map(web, tmp_path):
-    pdf = record_pdf(tmp_path / "legacy.pdf", 2)
-    job_id = submit(web, pdf.name, pdf.read_bytes()).json["job_id"]
-    assert settled(web, job_id)["status"] == "done"
-    stopped(job_id)
+def test_rerun_unavailable_for_older_job_without_page_map(web):
+    import os
+    import shutil
+    import time
+    from pathlib import Path
 
-    # Simulate an older job record created before page maps existed.
+    # Use a real job folder produced by commit 5f9a3b9 (main, before page maps existed).
+    fixture = Path(__file__).resolve().parent / "fixtures" / "legacy" / "5f9a3b9_simple"
+    job_id = "1" * 32
     job_dir = app.TEMP_DIR / job_id
-    record = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
-    record.pop("page_map", None)
-    (job_dir / "job.json").write_text(json.dumps(record), encoding="utf-8")
+    shutil.copytree(fixture, job_dir)
+    now = time.time()
+    for f in job_dir.iterdir():
+        os.utime(f, (now, now))
     app._JOBS.clear()
     app.restore_jobs()
 
     before = (job_dir / "output.md").read_bytes()
     meta = web.get(f"/api/jobs/{job_id}/pages").json
     assert meta["rerun_available"] is False
-    assert "page map" in (meta["rerun_unavailable_reason"] or "").lower()
+    assert meta["has_source_preview"] is False
+    assert "made by an older version; convert again to enable re-run" in (
+        meta["rerun_unavailable_reason"] or ""
+    ).lower()
 
     resp = web.post(f"/api/jobs/{job_id}/page/1/rerun", json={})
     assert resp.status_code == 409
-    assert "page map" in resp.json["error"].lower()
+    assert "made by an older version; convert again to enable re-run" in resp.json["error"].lower()
     assert (job_dir / "output.md").read_bytes() == before
 
 

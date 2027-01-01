@@ -672,3 +672,175 @@ test('review filter after re-run retains qualifying page, wraps to earlier flagg
         assert.ok(!get('review-filter-needs').classList.contains('active'));
     }
 });
+
+test('failed re-run (500 recovery pending or 409) refreshes job, clears cache, and never leaves Done/enabled re-run', async () => {
+    // Case 1: 500 with recovery_pending -> refreshes status, switches pill to Recovery pending,
+    // clears cached markdown, hides/disables re-run, and shows restart instruction.
+    {
+        const jobId = '1'.repeat(32);
+        const recoveryMsg = 'Could not replace output file; recovery is pending and will retry on restart.';
+        let statusFetches = 0;
+        const { get } = makeMockEnv(async (url) => {
+            const ok = obj => ({ ok: true, status: 200, json: async () => obj });
+            if (url === '/api/status') return ok({ status: 'online', features: { rerun_page: true, reveal_in_finder: true } });
+            if (url === '/api/config') return ok({ local_base_url: 'http://127.0.0.1:11434/v1', local_model: '', local_acknowledged: false, retention_days: 7, input_roots: [] });
+            if (url === '/api/about') return ok({ version: '3.2.0a2', licences: [] });
+            if (url === '/api/jobs') return ok([{
+                job_id: jobId, status: 'done', input_name: 'case.pdf', filename: 'case.md',
+                needs_review_count: 0, accounting: '2 pages: ok 2',
+            }]);
+            if (url === `/api/jobs/${jobId}/pages`) return ok({
+                job_id: jobId, filename: 'case.pdf', status: 'done', total_pages: 2,
+                has_source_preview: true, rerun_available: true, accounting: '2 pages: ok 2',
+                page_details: [
+                    { number: 1, status: 'ok', needs_review: false },
+                    { number: 2, status: 'ok', needs_review: false },
+                ],
+            });
+            if (url.startsWith(`/api/jobs/${jobId}/pages?page=`)) return ok({
+                markdown: '[[PAGE_START: 1]]\n\nCached page 1 text.',
+                detail: { number: 1, status: 'ok', needs_review: false },
+                rerun_available: true,
+            });
+            if (url.startsWith(`/api/jobs/${jobId}/page/1/image`)) return { ok: true, status: 200, blob: async () => ({}) };
+            if (url === `/api/jobs/${jobId}/page/1/rerun`) {
+                return {
+                    ok: false,
+                    status: 500,
+                    json: async () => ({ error: recoveryMsg, recovery_pending: true }),
+                };
+            }
+            if (url === `/api/convert/status/${jobId}`) {
+                statusFetches++;
+                return ok({
+                    job_id: jobId, status: 'error', recovery_pending: true,
+                    input_name: 'case.pdf', filename: 'case.md', error: recoveryMsg,
+                });
+            }
+            return ok({});
+        });
+
+        const { state } = frontend.initDoc2MdApp();
+        await new Promise(setImmediate);
+        await new Promise(setImmediate);
+        const findBtn = (node, label) => {
+            if (node.tagName === 'BUTTON' && node.textContent && node.textContent.startsWith(label)) return node;
+            for (const c of node.children || []) { const f = findBtn(c, label); if (f) return f; }
+            return null;
+        };
+        await findBtn(get('history-list').children[0], 'Review').click();
+        await new Promise(setImmediate);
+        await new Promise(setImmediate);
+        assert.equal(get('review-status-pill').textContent, 'Done');
+        assert.ok(!get('btn-rerun-page').classList.contains('hidden'));
+        assert.ok(state.review.mdCache.size > 0);
+
+        await get('btn-rerun-page').click();
+        await new Promise(setImmediate);
+        await new Promise(setImmediate);
+
+        assert.equal(statusFetches, 1);
+        assert.equal(state.review.mdCache.size, 0);
+        assert.equal(state.jobs.get(jobId).status, 'error');
+        assert.equal(state.jobs.get(jobId).recovery_pending, true);
+        assert.equal(get('review-status-pill').textContent, 'Recovery pending');
+        assert.ok(get('btn-rerun-page').classList.contains('hidden'));
+        assert.match(get('review-md-raw').textContent, /restart/i);
+        assert.match(get('review-accounting').textContent, /restart/i);
+    }
+
+    // Case 2: 409 conflict (e.g. record damaged externally) -> refreshes job & pages meta and disables re-run.
+    {
+        const jobId = '2'.repeat(32);
+        const reason = "This job's record was changed outside Doc-2-Markdown. Convert the file again.";
+        let pagesCalls = 0;
+        const { get } = makeMockEnv(async (url) => {
+            const ok = obj => ({ ok: true, status: 200, json: async () => obj });
+            if (url === '/api/status') return ok({ status: 'online', features: { rerun_page: true } });
+            if (url === '/api/config') return ok({ local_base_url: 'http://127.0.0.1:11434/v1', local_model: '', local_acknowledged: false, retention_days: 7, input_roots: [] });
+            if (url === '/api/about') return ok({ version: '3.2.0a2', licences: [] });
+            if (url === '/api/jobs') return ok([{
+                job_id: jobId, status: 'done', input_name: 'case.pdf', filename: 'case.md', needs_review_count: 0,
+            }]);
+            if (url === `/api/jobs/${jobId}/pages`) {
+                pagesCalls++;
+                return ok({
+                    job_id: jobId, filename: 'case.pdf', status: 'done', total_pages: 1,
+                    has_source_preview: true,
+                    rerun_available: pagesCalls === 1,
+                    rerun_unavailable_reason: pagesCalls === 1 ? null : reason,
+                    page_details: [{ number: 1, status: 'ok', needs_review: false }],
+                });
+            }
+            if (url.startsWith(`/api/jobs/${jobId}/pages?page=`)) return ok({
+                markdown: 'Cached page 1', detail: { number: 1, status: 'ok' }, rerun_available: true,
+            });
+            if (url.startsWith(`/api/jobs/${jobId}/page/1/image`)) return { ok: true, status: 200, blob: async () => ({}) };
+            if (url === `/api/jobs/${jobId}/page/1/rerun`) {
+                return { ok: false, status: 409, json: async () => ({ error: reason }) };
+            }
+            if (url === `/api/convert/status/${jobId}`) {
+                return ok({ job_id: jobId, status: 'done', input_name: 'case.pdf', filename: 'case.md' });
+            }
+            return ok({});
+        });
+
+        const { state } = frontend.initDoc2MdApp();
+        await new Promise(setImmediate);
+        await new Promise(setImmediate);
+        const findBtn = (node, label) => {
+            if (node.tagName === 'BUTTON' && node.textContent && node.textContent.startsWith(label)) return node;
+            for (const c of node.children || []) { const f = findBtn(c, label); if (f) return f; }
+            return null;
+        };
+        await findBtn(get('history-list').children[0], 'Review').click();
+        await new Promise(setImmediate);
+        await new Promise(setImmediate);
+        assert.ok(!get('btn-rerun-page').classList.contains('hidden'));
+
+        await get('btn-rerun-page').click();
+        await new Promise(setImmediate);
+        await new Promise(setImmediate);
+
+        assert.equal(state.review.mdCache.size, 0);
+        assert.ok(get('btn-rerun-page').classList.contains('hidden'));
+        assert.equal(get('rerun-unavailable').getAttribute('title'), reason);
+    }
+});
+
+test('read-only mismatched job card offers Review and Download (.partial.md), never Done', async () => {
+    const jobId = '3'.repeat(32);
+    assert.deepEqual(
+        frontend.deriveJobStatus({ status: 'error', record_invalid: true, verified_output_available: true }),
+        { key: 'failed', label: 'Read-only · Verify' },
+    );
+    assert.deepEqual(
+        frontend.deriveJobStatus({ status: 'error', recovery_pending: true }),
+        { key: 'failed', label: 'Recovery pending' },
+    );
+    const { get } = makeMockEnv(async (url) => {
+        const ok = obj => ({ ok: true, status: 200, json: async () => obj });
+        if (url === '/api/status') return ok({ status: 'online', features: { rerun_page: true } });
+        if (url === '/api/config') return ok({ local_base_url: 'http://127.0.0.1:11434/v1', local_model: '', local_acknowledged: false, retention_days: 7, input_roots: [] });
+        if (url === '/api/about') return ok({ version: '3.2.0a2', licences: [] });
+        if (url === '/api/jobs') return ok([{
+            job_id: jobId, status: 'error', record_invalid: true, read_only: true,
+            verified_output_available: true, input_name: 'damaged.pdf', filename: 'damaged.md',
+            error: "This job's record could not be verified, so re-run is disabled.",
+        }]);
+        return ok({});
+    });
+    frontend.initDoc2MdApp();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    const card = get('history-list').children[0];
+    const buttons = [];
+    const walk = node => {
+        if (node.tagName === 'BUTTON') buttons.push(node.textContent);
+        for (const c of node.children || []) walk(c);
+    };
+    walk(card);
+    assert.ok(buttons.includes('Review'));
+    assert.ok(buttons.includes('Download (.partial.md)'));
+    assert.ok(buttons.includes('Delete'));
+});

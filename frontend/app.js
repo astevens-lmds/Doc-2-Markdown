@@ -63,6 +63,8 @@ function deriveJobStatus(job) {
         }
         return { key: 'done', label: 'Done' };
     }
+    if (job.recovery_pending) return { key: 'failed', label: 'Recovery pending' };
+    if (job.record_invalid) return { key: 'failed', label: 'Read-only · Verify' };
     return { key: 'failed', label: job.resumable ? 'Paused' : 'Failed' };
 }
 
@@ -236,7 +238,10 @@ function initDoc2MdApp() {
         });
         if (!response.ok) {
             const data = await response.json().catch(() => ({}));
-            throw new Error(data.error || 'Request failed (' + response.status + ')');
+            const err = new Error(data.error || 'Request failed (' + response.status + ')');
+            err.status = response.status;
+            err.data = data;
+            throw err;
         }
         return response;
     }
@@ -915,7 +920,21 @@ function initDoc2MdApp() {
                 resumeBtn.addEventListener('click', () => resumeJob(job.job_id, resumeBtn));
                 actions.appendChild(resumeBtn);
             }
-            if (job.unverified) {
+            if (job.record_invalid && job.verified_output_available) {
+                const reviewBtn = document.createElement('button');
+                reviewBtn.type = 'button';
+                reviewBtn.className = 'btn btn-secondary btn-sm';
+                reviewBtn.textContent = 'Review';
+                reviewBtn.addEventListener('click', () => openReviewModal(job.job_id, false));
+                actions.appendChild(reviewBtn);
+
+                const revDlBtn = document.createElement('button');
+                revDlBtn.type = 'button';
+                revDlBtn.className = 'btn btn-secondary btn-sm';
+                revDlBtn.textContent = 'Download (.partial.md)';
+                revDlBtn.addEventListener('click', () => downloadJob(job, 'review'));
+                actions.appendChild(revDlBtn);
+            } else if (job.unverified) {
                 const revDlBtn = document.createElement('button');
                 revDlBtn.type = 'button';
                 revDlBtn.className = 'btn btn-secondary btn-sm';
@@ -1306,6 +1325,12 @@ function initDoc2MdApp() {
             return { available: false, reason: 'Re-running a single page is not available in this version.' };
         }
         if (!meta) return { available: false, reason: '' };
+        if (meta.status === 'error' || meta.recovery_pending || meta.record_invalid || meta.read_only) {
+            return {
+                available: false,
+                reason: meta.rerun_unavailable_reason || meta.error || 'Re-run unavailable.',
+            };
+        }
         const details = meta.page_details || [];
         const currentDetail = (pagePayload && pagePayload.detail)
             || details.find(d => d && d.number === pageNum)
@@ -1770,7 +1795,85 @@ function initDoc2MdApp() {
             const usedOcr = Boolean(res.force_ocr);
             showToast(usedOcr ? `Re-ran page ${pageNum} with OCR.` : `Re-ran page ${pageNum}.`);
         } catch (err) {
-            showToast(plainEnglishError(err.message));
+            const msg = plainEnglishError(err.message);
+            showToast(msg);
+            const status = err && typeof err.status === 'number' ? err.status : 0;
+            const isRecoveryOrConflict = status === 500 || status === 409
+                || Boolean(err && err.data && err.data.recovery_pending);
+            if (isRecoveryOrConflict) {
+                state.review.mdCache.clear();
+                state.review.pagePayload = null;
+                let refreshed = null;
+                try {
+                    refreshed = await (await api('/api/convert/status/' + encodeURIComponent(jobId))).json();
+                } catch {
+                    if (err && err.data && err.data.job) {
+                        refreshed = err.data.job;
+                    } else if (err && err.data && err.data.recovery_pending) {
+                        refreshed = {
+                            ...(state.jobs.get(jobId) || { job_id: jobId }),
+                            status: 'error',
+                            recovery_pending: true,
+                            error: err.message,
+                        };
+                    }
+                }
+                if (refreshed) {
+                    state.jobs.set(jobId, refreshed);
+                    renderQueue();
+                    renderHistory();
+                }
+                if (state.review.open && state.review.jobId === jobId) {
+                    const effective = refreshed || state.jobs.get(jobId) || {};
+                    const failedOrPending = effective.status === 'error'
+                        || Boolean(effective.recovery_pending)
+                        || Boolean(effective.record_invalid);
+                    if (failedOrPending) {
+                        const instruction = plainEnglishError(effective.error || err.message, effective);
+                        state.review.meta = {
+                            ...(state.review.meta || {}),
+                            status: effective.status || 'error',
+                            recovery_pending: Boolean(effective.recovery_pending),
+                            record_invalid: Boolean(effective.record_invalid),
+                            read_only: true,
+                            error: instruction,
+                            rerun_available: false,
+                            rerun_unavailable_reason: instruction,
+                            page_details: effective.page_details || (state.review.meta && state.review.meta.page_details) || [],
+                        };
+                        refreshReviewHeader(jobId);
+                        $('review-accounting').textContent = instruction;
+                        $('review-md-skeleton').classList.add('hidden');
+                        $('review-md-raw').textContent = instruction;
+                        renderSafeMarkdown($('review-md-rendered'), '> ' + instruction);
+                        applyMdMode();
+                        $('review-page-img').classList.add('hidden');
+                        syncRerunButton(jobId, null);
+                    } else {
+                        try {
+                            const updatedMeta = await (await api('/api/jobs/' + encodeURIComponent(jobId) + '/pages')).json();
+                            if (state.review.open && state.review.jobId === jobId) {
+                                state.review.meta = updatedMeta;
+                                refreshReviewHeader(jobId);
+                                syncRerunButton(jobId, null);
+                            }
+                        } catch (refreshErr) {
+                            if (state.review.open && state.review.jobId === jobId && state.review.meta) {
+                                const instruction = plainEnglishError(refreshErr.message || err.message);
+                                state.review.meta.status = 'error';
+                                state.review.meta.read_only = true;
+                                state.review.meta.rerun_available = false;
+                                state.review.meta.rerun_unavailable_reason = instruction;
+                                refreshReviewHeader(jobId);
+                                $('review-md-raw').textContent = instruction;
+                                renderSafeMarkdown($('review-md-rendered'), '> ' + instruction);
+                                applyMdMode();
+                                syncRerunButton(jobId, null);
+                            }
+                        }
+                    }
+                }
+            }
         } finally {
             state.review.rerunningJobs.delete(jobId);
             if (state.review.open) syncRerunButton(state.review.jobId);
