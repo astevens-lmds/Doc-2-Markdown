@@ -1249,3 +1249,32 @@ def test_rejected_folder_request_never_recovers_outside_the_destination(tmp_path
     with pytest.raises(PathDenied):
         mcp_documents.plan(policy, dict(_folder_args(inputs, out), recursive=True))
     assert sorted(os.listdir(elsewhere)) == before
+
+
+@FORK
+def test_resume_recovers_an_interrupted_overwrite_before_trusting_a_recorded_result(tmp_path, monkeypatch):
+    """Review 7: a later overwrite killed right after claiming a.md left an empty placeholder
+    there (the original safe in the backup folder). Resuming the first job trusted its
+    recorded ok for a.md, then publishing b.md swept the placeholder: done, a.md missing."""
+    from doc2md import jobs, mcp_documents
+    monkeypatch.setattr(export, "ABANDONED_AGE", 0.0, raising=False)
+    policy, egress = _policy(tmp_path, monkeypatch)
+    inputs, out = _inputs(tmp_path, 2)
+    spec = mcp_documents.plan(policy, _folder_args(inputs, out))
+    store = jobs.JobStore(tmp_path / "store")
+    job = store.create(spec)
+    a = out / "a.md"
+    record = export.ExportRecord()
+    publish_output(inputs / "a.pdf", a, "first run output\n", record=record)
+    store.complete(job, 0, {"status": "ok", "output_path": str(a), "volumes": []}, None)
+    expected = export.file_identity(a)
+    assert _killed_after_placeholder(lambda: publish_output(
+        inputs / "a.pdf", a, "second run output\n", overwrite=True, expected=expected,
+        record=export.ExportRecord(record.digest)), "a.md") == 9
+    assert a.stat().st_size == 0
+    calls = []
+    monkeypatch.setattr(mcp_documents, "convert_one", _fake_convert(calls))
+    jobs._run(store, job, policy, egress, os.getpid())
+    assert sorted(Path(c["target"]).name for c in calls) == ["a.md", "b.md"]
+    assert a.read_text() == "synthetic output\n"
+    assert [p.read_text() for p in backups(out)] == ["first run output\n"]

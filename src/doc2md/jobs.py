@@ -329,7 +329,7 @@ class JobToken:
             raise Cancelled()
 
 
-def _output_present(policy, spec, target, recover_first=True):
+def _output_present(policy, spec, target):
     """True if ``target`` exists, after clearing what a killed publish left in its folder.
 
     Works inside the folder pinned by the path policy, and only within the job's
@@ -344,8 +344,7 @@ def _output_present(policy, spec, target, recover_first=True):
         return True
     try:
         with policy.output_directory(target.parent):
-            if recover_first:
-                recover(Path("."))
+            recover(Path("."))
             return os.path.lexists(target.name)
     except Exception:
         return True
@@ -357,8 +356,10 @@ def _still_complete(policy, spec, item, result):
         return True
     if result.get("status") == "skipped":
         return _output_present(policy, spec, item["target"])
+    # Recover first: an overwrite killed after claiming this name leaves an empty placeholder
+    # there, which is not this result's output.
     paths = [p for p in [result.get("output_path"), *(result.get("volumes") or [])] if p]
-    return all(_output_present(policy, spec, p, recover_first=False) for p in paths)
+    return all(_output_present(policy, spec, p) for p in paths)
 
 
 def _run(store, job_id, policy, egress, owner):
