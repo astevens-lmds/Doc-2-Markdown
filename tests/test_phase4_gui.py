@@ -340,19 +340,23 @@ def test_bounded_queue_serializes_batch_jobs_and_respects_low_memory(web, tmp_pa
         assert finished(web, jid)["status"] == "done"
     assert max_active == 1
 
-    # Verify low_memory flag lowers workers to 1 on 16 GB Mac
-    captured_workers = []
+    # Verify low_memory flag caps workers to 1 and isolates Docling in a child process on 16 GB Mac
+    captured_execs = []
     real_exec = doc2md.engine.Execution
 
     def spy_exec(*args, **kwargs):
-        captured_workers.append(kwargs.get("workers"))
+        captured_execs.append(dict(kwargs))
         return real_exec(*args, **kwargs)
 
     monkeypatch.setattr(doc2md.engine, "Execution", spy_exec)
     pdf = record_pdf(tmp_path / "small.pdf", 2)
     jid = submit(web, "small.pdf", pdf.read_bytes(), low_memory="true").json["job_id"]
     assert settled(web, jid)["status"] == "done"
-    assert captured_workers == [1]
+    assert len(captured_execs) == 1
+    assert captured_execs[0].get("workers") is None
+    assert captured_execs[0].get("max_workers") == 1
+    assert captured_execs[0].get("min_parallel_windows") == 1
+    assert captured_execs[0].get("slots").docling_count == 1
 
 
 def test_launcher_telemetry_and_extras():
@@ -714,3 +718,74 @@ def test_duplicate_filenames_get_distinct_output_names(web, tmp_path):
     assert conv["total"] == 2
     dl_names = sorted(settled(web, j["job_id"])["download_name"] for j in conv["jobs"])
     assert dl_names == ["a (2).md", "a.md"]
+
+
+def test_phase3b_integration_images_docling_workers_and_rerun_cache_clear(web, tmp_path, monkeypatch):
+    """Phase 3b + Phase 4 integration: Docling-aware status/preflight, paged images, rerun cache clear."""
+    from PIL import Image, ImageDraw
+    from doc2md import models as ocr_models
+    from doc2md.engine import docling_engine
+
+    monkeypatch.setenv("DOC2MD_MEMORY_GB", "16")
+    monkeypatch.delenv("DOC2MD_PAGE_WORKERS", raising=False)
+    monkeypatch.setattr(slots.os, "cpu_count", lambda: 10)
+
+    # 1. /api/status and _memory_info expose Docling-aware worker budget
+    st = web.get("/api/status").json
+    assert st["default_workers"] == 4
+    assert st["docling_workers"] == 2
+    for ext in (".tif", ".tiff", ".jpg", ".jpeg", ".png"):
+        assert ext in st["supported_extensions"]
+
+    # 2. Preflight estimate reports Docling worker count (2 on 16 GB) when scanned & models ready
+    scanned = record_pdf(tmp_path / "scan120.pdf", 120, scans=set(range(1, 121)))
+    monkeypatch.setattr(ocr_models, "models_ready", lambda *a, **kw: True)
+    insp = web.post("/api/inspect", data={"file": (io.BytesIO(scanned.read_bytes()), "scan120.pdf")}).json
+    assert insp["uses_docling"] is True
+    assert insp["workers"] == 2
+    assert insp["docling_workers"] == 2
+    assert insp["triage_counts"]["scan_standard"] == 120
+
+    # 3. Images in upload AND /api/convert-folder go through _run_pages (paged=True)
+    monkeypatch.setattr(ocr_models, "models_ready", lambda *a, **kw: False)
+    monkeypatch.setenv("DOC2MD_PAGE_WORKERS", "1")
+    monkeypatch.setattr(docling_engine, "_ocr_pil_tesseract", lambda img: ("Synthetic image OCR text", None))
+    img_path = tmp_path / "exhibit.png"
+    img = Image.new("RGB", (600, 200), "white")
+    ImageDraw.Draw(img).text((20, 40), "Exhibit A", fill="black")
+    img.save(img_path)
+
+    up_resp = submit(web, "exhibit.png", img_path.read_bytes())
+    assert up_resp.status_code == 200
+    up_jid = up_resp.json["job_id"]
+    up_state = settled(web, up_jid)
+    assert up_state["status"] == "done"
+    assert isinstance(app._get_job(up_jid).get("pages"), dict)
+    assert up_state["has_source_preview"] is False
+
+    folder = tmp_path / "img_folder"
+    folder.mkdir()
+    img.save(folder / "scan_page.png")
+    allow(web, folder)
+    fconv = web.post("/api/convert-folder", json={"path": str(folder), "preset": "fast"})
+    assert fconv.status_code == 200 and fconv.json["total"] == 1
+    fjid = fconv.json["jobs"][0]["job_id"]
+    fstate = settled(web, fjid)
+    assert fstate["status"] == "done"
+    assert isinstance(app._get_job(fjid).get("pages"), dict)
+
+    # 4. rerun_job_page clears Docling converter cache in finally
+    cleared = []
+    monkeypatch.setattr(docling_engine, "clear_converter_cache", lambda: cleared.append(True))
+    pdf = record_pdf(tmp_path / "one.pdf", 1)
+    pjid = submit(web, "one.pdf", pdf.read_bytes()).json["job_id"]
+    assert settled(web, pjid)["status"] == "done"
+    stopped(pjid)
+    cleared.clear()
+    r = web.post(f"/api/jobs/{pjid}/page/1/rerun", json={"force_ocr": False})
+    assert r.status_code == 200
+    assert cleared == [True]
+
+    # When RERUN_ENABLED is False (the release default), rerun returns 404
+    monkeypatch.setattr(app, "RERUN_ENABLED", False)
+    assert web.post(f"/api/jobs/{pjid}/page/1/rerun", json={"force_ocr": False}).status_code == 404

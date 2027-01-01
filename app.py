@@ -155,11 +155,13 @@ def _memory_info():
     gb = detected_memory_gb()
     limits = _limits()
     workers = min(limits.max_page_workers, default_workers())
+    docling_workers = min(limits.max_page_workers, default_workers(docling=True))
     low_mem_machine = gb is not None and gb <= 16.5
     return {
         "system_memory_gb": round(gb, 1) if gb is not None else None,
         "low_memory_machine": low_mem_machine,
         "default_workers": workers,
+        "docling_workers": docling_workers,
     }
 
 
@@ -175,6 +177,7 @@ def get_status():
         system_memory_gb=mem["system_memory_gb"],
         low_memory_machine=mem["low_memory_machine"],
         default_workers=mem["default_workers"],
+        docling_workers=mem["docling_workers"],
         features={
             "page_range": True,
             "rerun_page": RERUN_ENABLED,
@@ -1095,7 +1098,7 @@ def _run_pages(job_id, job_dir):
         if spec.get("low_memory"):
             mem = _memory_info()
             cap = 1 if mem["low_memory_machine"] else max(1, min(2, budget // 2))
-            docling_cap = min(docling_cap, cap)
+            docling_cap = 1
         else:
             cap = budget
         execution = Execution(
@@ -1103,6 +1106,7 @@ def _run_pages(job_id, job_dir):
             quiet_workers=True,
             max_workers=cap,
             slots=shared_slots(budget, docling_count=docling_cap),
+            min_parallel_windows=1,
         )
         started = time.monotonic()
         _set_job(job_id, status="running", message="Starting conversion...", started_at=time.time())
@@ -1128,10 +1132,11 @@ def _run_pages(job_id, job_dir):
         volumes = []
         if spec.get("split_pages"):
             volumes, artifacts["volumes.zip"] = _volume_zip(job_dir, input_path, result, spec["split_pages"], stem)
-        screen_findings = _screen_pdf(input_path, job_id, token)
+        is_pdf = input_path.suffix.lower() == ".pdf"
+        screen_findings = _screen_pdf(input_path, job_id, token) if is_pdf else None
         page_details = _build_page_details(
             result.pages, job_dir / "output.md", screen_findings,
-            source_pdf_path=input_path,
+            source_pdf_path=input_path if is_pdf else None,
         )
         cost_info = {"cost": 0, "input_tokens": 0, "output_tokens": result.usage.output_tokens,
                      "estimated_tokens": True, "method": result.method, "page_count": len(result.pages),
@@ -1148,9 +1153,12 @@ def _run_pages(job_id, job_dir):
                  volumes_name=stem + ".volumes.zip" if volumes else None,
                  page_details=page_details, screen_findings=screen_findings,
                  needs_review_count=sum(1 for p in page_details if p.get("needs_review")),
-                 has_source_preview=True)
+                 has_source_preview=is_pdf)
         result.release()
-        _keep_review_source(input_path, job_dir)
+        if is_pdf:
+            _keep_review_source(input_path, job_dir)
+        else:
+            input_path.unlink(missing_ok=True)
     except Exception as exc:
         app.logger.error("Conversion failed (job=%s, type=%s)", job_id, type(exc).__name__)
         error, resumable = _page_error(exc, token.cancelled)
@@ -1264,6 +1272,7 @@ def convert():
     provider, model, api_key, vision = "local", None, "", None
     if raw_ocr is not None and use_ocr and suffix != ".pdf":
         return jsonify(error="OCR requires a PDF"), 400
+    from doc2md.api import IMAGE_EXTENSIONS
     page_range = None
     if page_start_raw or page_end_raw:
         if not (page_start_raw.isdigit() and page_end_raw.isdigit()):
@@ -1271,11 +1280,10 @@ def convert():
         p_start, p_end = int(page_start_raw), int(page_end_raw)
         if not 1 <= p_start <= p_end:
             return jsonify(error="Start page must be at least 1 and no greater than end page"), 400
-        if suffix != ".pdf" or use_ai:
-            return jsonify(error="Page ranges are supported for PDFs converted locally without AI"), 400
+        if (suffix != ".pdf" and suffix not in IMAGE_EXTENSIONS) or use_ai:
+            return jsonify(error="Page ranges are supported for PDFs and multi-page images converted locally without AI"), 400
         page_range = [p_start, p_end]
     split_pages = None
-    from doc2md.api import IMAGE_EXTENSIONS
     if split and split != "0":
         if not split.isdigit() or not 1 <= int(split) <= 100_000:
             return jsonify(error="Pages per volume must be a whole number from 1 to 100000"), 400
@@ -1516,8 +1524,16 @@ def _inspect_payload(report, name, limits):
         "memory_advice": None,
     }
     if report.pages:
-        est = report.estimate(min(limits.max_page_workers, _default_workers()))
+        from doc2md import models as ocr_models
+        from doc2md.engine.triage import TIER1_CLASSES
+        triages = [p.triage or p.kind for p in report.pages]
+        uses_docling = any(t in TIER1_CLASSES for t in triages) and ocr_models.models_ready()
+        worker_cap = mem["docling_workers"] if uses_docling else mem["default_workers"]
+        est = report.estimate(worker_cap)
         data.update(est)
+        data["triage_counts"] = report.triage_counts()
+        data["uses_docling"] = uses_docling
+        data["docling_workers"] = mem["docling_workers"]
         data["over_limit"] = len(report.pages) > limits.max_pages
         scanned_share = est.get("scanned_share", 0.0)
         scanned_pages = est.get("scanned_pages", 0)
@@ -1630,6 +1646,7 @@ def convert_folder():
     if not files:
         return jsonify(error="No supported documents were found in that folder"), 400
 
+    from doc2md.api import IMAGE_EXTENSIONS
     limits = _limits()
     max_bytes = limits.max_file_mb << 20
     started_jobs = []
@@ -1638,7 +1655,7 @@ def convert_folder():
         suffix = candidate.suffix.lower()
         filename = (secure_filename(candidate.stem) or "document") + suffix
         use_ocr = preset == "accurate" and suffix == ".pdf"
-        paged = suffix == ".pdf"
+        paged = suffix == ".pdf" or suffix in IMAGE_EXTENSIONS
         job_id = secrets.token_hex(16)
         job_dir = TEMP_DIR / job_id
         input_path = job_dir / filename
@@ -1887,6 +1904,7 @@ def rerun_job_page(job_id, page_num):
         return jsonify(error="Re-running a single page is not available in this version."), 404
     from doc2md import ConvertOptions, convert as convert_document
     from doc2md.engine import Execution
+    from doc2md.engine.docling_engine import clear_converter_cache
     from doc2md.engine.slots import default_workers, shared_slots
     from doc2md.results import PageReport
     if not _valid_job_id(job_id) or page_num < 1:
@@ -1934,6 +1952,7 @@ def rerun_job_page(job_id, page_num):
 
         limits = _limits()
         budget = min(limits.max_page_workers, default_workers())
+        docling_cap = min(limits.max_page_workers, default_workers(docling=True))
         try:
             with tempfile.TemporaryDirectory(dir=job_dir, prefix=".rerun-") as stage_dir:
                 copy_path = Path(stage_dir) / (state.get("input_name") or "document.pdf")
@@ -1942,7 +1961,12 @@ def rerun_job_page(job_id, page_num):
                 result = convert_document(
                     copy_path,
                     ConvertOptions(force_ocr=force_ocr, page_range=(page_num, page_num)),
-                    execution=Execution(workers=1, quiet_workers=True, slots=shared_slots(budget)),
+                    execution=Execution(
+                        max_workers=1,
+                        min_parallel_windows=1,
+                        quiet_workers=True,
+                        slots=shared_slots(budget, docling_count=docling_cap),
+                    ),
                 )
                 try:
                     page_report = next((p for p in result.pages if p.number == page_num), None)
@@ -2074,6 +2098,7 @@ def rerun_job_page(job_id, page_num):
         updated_detail = next(d for d in new_details if d["number"] == page_num)
         return jsonify(job=_get_job(job_id), page=updated_detail, markdown=new_block, force_ocr=force_ocr)
     finally:
+        clear_converter_cache()
         with _JOBS_LOCK:
             _RERUN_ACTIVE.discard(job_id)
 
