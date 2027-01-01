@@ -531,3 +531,144 @@ test('unavailable re-run hides button, sets tooltip reason, and ignores clicks',
         assert.equal(rerunCalled, 0, `${tc.name}: forced click must not call rerun`);
     }
 });
+
+test('review filter is rebuilt after a page repair (shifts to newly flagged page)', async () => {
+    const jobId = 'e'.repeat(32);
+    const rows = [
+        { number: 1, status: 'failed', needs_review: true },
+        { number: 2, status: 'ok', needs_review: false },
+        { number: 3, status: 'ok', needs_review: false },
+        { number: 4, status: 'ok', needs_review: false },
+    ];
+    const repaired = rows.map(row => ({ ...row, status: 'ok', needs_review: row.number === 2 }));
+    const job = {
+        job_id: jobId, status: 'done', needs_review_count: 1, filename: 'test.md',
+        page_details: repaired, failed_pages: [],
+    };
+    const loadedPages = [];
+    const { get } = makeMockEnv(async url => {
+        const ok = obj => ({ ok: true, json: async () => obj });
+        if (url === '/api/status') return ok({ status: 'online', features: { rerun_page: true } });
+        if (url === '/api/jobs') return ok([]);
+        if (url.endsWith('/page/1/rerun')) return ok({ job });
+        if (url.includes('/pages?page=')) {
+            const m = url.match(/page=(\d+)/);
+            if (m) loadedPages.push(Number(m[1]));
+            return ok({ markdown: 'page', detail: repaired[0], rerun_available: true });
+        }
+        return ok({});
+    });
+    const { state } = frontend.initDoc2MdApp();
+    await new Promise(setImmediate);
+    Object.assign(state.review, {
+        jobId, open: true, meta: { total_pages: 4, page_details: rows, rerun_available: true },
+    });
+    await get('review-filter-needs').click();
+    await new Promise(setImmediate);
+    assert.deepEqual(state.review.pageList, [1]);
+    await get('btn-rerun-page').click();
+    assert.deepEqual(state.review.meta.page_details, repaired);
+    assert.deepEqual(state.review.pageList, [2]);
+    assert.equal(state.review.filter, 'needs');
+    assert.equal(state.review.pageNum, 2);
+    assert.equal(loadedPages.at(-1), 2);
+});
+
+test('review filter after re-run retains qualifying page, wraps to earlier flagged page, or returns to All pages', async () => {
+    const jobId = 'f'.repeat(32);
+
+    // Case 1: current page still qualifies while a new page is also flagged -> stays on current page with updated list.
+    {
+        const rows = [
+            { number: 1, status: 'failed', needs_review: true },
+            { number: 2, status: 'ok', needs_review: false },
+            { number: 3, status: 'ok', needs_review: false },
+        ];
+        const repaired = [
+            { number: 1, status: 'ok', needs_review: true },
+            { number: 2, status: 'ok', needs_review: true },
+            { number: 3, status: 'ok', needs_review: false },
+        ];
+        const { get } = makeMockEnv(async url => {
+            const ok = obj => ({ ok: true, json: async () => obj });
+            if (url === '/api/status') return ok({ status: 'online', features: { rerun_page: true } });
+            if (url === '/api/jobs') return ok([]);
+            if (url.endsWith('/page/1/rerun')) return ok({ job: { job_id: jobId, status: 'done', needs_review_count: 2, page_details: repaired, failed_pages: [] } });
+            if (url.includes('/pages?page=')) return ok({ markdown: 'page', detail: repaired[0], rerun_available: true });
+            return ok({});
+        });
+        const { state } = frontend.initDoc2MdApp();
+        await new Promise(setImmediate);
+        Object.assign(state.review, { jobId, open: true, meta: { total_pages: 3, page_details: rows, rerun_available: true } });
+        await get('review-filter-needs').click();
+        await new Promise(setImmediate);
+        await get('btn-rerun-page').click();
+        assert.deepEqual(state.review.pageList, [1, 2]);
+        assert.equal(state.review.pageNum, 1);
+        assert.equal(state.review.filter, 'needs');
+    }
+
+    // Case 2: current page 3 clears and only earlier page 1 remains flagged -> wraps to page 1.
+    {
+        const rows = [
+            { number: 1, status: 'ok', needs_review: true },
+            { number: 2, status: 'ok', needs_review: false },
+            { number: 3, status: 'failed', needs_review: true },
+        ];
+        const repaired = [
+            { number: 1, status: 'ok', needs_review: true },
+            { number: 2, status: 'ok', needs_review: false },
+            { number: 3, status: 'ok', needs_review: false },
+        ];
+        const { get } = makeMockEnv(async url => {
+            const ok = obj => ({ ok: true, json: async () => obj });
+            if (url === '/api/status') return ok({ status: 'online', features: { rerun_page: true } });
+            if (url === '/api/jobs') return ok([]);
+            if (url.endsWith('/page/3/rerun')) return ok({ job: { job_id: jobId, status: 'done', needs_review_count: 1, page_details: repaired, failed_pages: [] } });
+            if (url.includes('/pages?page=')) return ok({ markdown: 'page', detail: repaired[0], rerun_available: true });
+            return ok({});
+        });
+        const { state } = frontend.initDoc2MdApp();
+        await new Promise(setImmediate);
+        Object.assign(state.review, { jobId, open: true, meta: { total_pages: 3, page_details: rows, rerun_available: true } });
+        await get('review-filter-needs').click();
+        await new Promise(setImmediate);
+        await get('btn-page-next').click();
+        await new Promise(setImmediate);
+        assert.equal(state.review.pageNum, 3);
+        await get('btn-rerun-page').click();
+        assert.deepEqual(state.review.pageList, [1]);
+        assert.equal(state.review.pageNum, 1);
+        assert.equal(state.review.filter, 'needs');
+    }
+
+    // Case 3: last flagged page clears (0 remain) -> returns to All pages while staying on repaired page.
+    {
+        const rows = [
+            { number: 1, status: 'ok', needs_review: false },
+            { number: 2, status: 'failed', needs_review: true },
+            { number: 3, status: 'ok', needs_review: false },
+        ];
+        const repaired = rows.map(r => ({ ...r, status: 'ok', needs_review: false }));
+        const { get } = makeMockEnv(async url => {
+            const ok = obj => ({ ok: true, json: async () => obj });
+            if (url === '/api/status') return ok({ status: 'online', features: { rerun_page: true } });
+            if (url === '/api/jobs') return ok([]);
+            if (url.endsWith('/page/2/rerun')) return ok({ job: { job_id: jobId, status: 'done', needs_review_count: 0, page_details: repaired, failed_pages: [] } });
+            if (url.includes('/pages?page=')) return ok({ markdown: 'page', detail: repaired[1], rerun_available: true });
+            return ok({});
+        });
+        const { state } = frontend.initDoc2MdApp();
+        await new Promise(setImmediate);
+        Object.assign(state.review, { jobId, open: true, meta: { total_pages: 3, page_details: rows, rerun_available: true } });
+        await get('review-filter-needs').click();
+        await new Promise(setImmediate);
+        assert.deepEqual(state.review.pageList, [2]);
+        await get('btn-rerun-page').click();
+        assert.equal(state.review.filter, 'all');
+        assert.deepEqual(state.review.pageList, [1, 2, 3]);
+        assert.equal(state.review.pageNum, 2);
+        assert.ok(get('review-filter-all').classList.contains('active'));
+        assert.ok(!get('review-filter-needs').classList.contains('active'));
+    }
+});

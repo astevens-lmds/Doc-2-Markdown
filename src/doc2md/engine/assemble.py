@@ -12,6 +12,7 @@ joined string.
 """
 from __future__ import annotations
 
+import codecs
 import hashlib
 import re
 from dataclasses import dataclass, field
@@ -205,13 +206,16 @@ def verify_page_map_stream(
     expected_pages: Optional[list[int]] = None,
     extract_page: Optional[int] = None,
     extract_limit: int = 200_000,
+    collect_stats: bool = False,
     chunk_size: int = 1 << 20,
 ) -> Optional[dict]:
     """Stream-verify ``stream`` against ``expected_digest`` and every span in ``page_map``.
 
-    Returns ``{"size": int, "sha256": str, "entries": list[dict], "extracted": bytes | None}``
-    if the file digest, every page marker immediately before ``start``, and every
-    page span's SHA-256 match; otherwise returns ``None``.
+    Returns ``{"size": int, "sha256": str, "entries": list[dict], "extracted": bytes | None,
+    "extracted_truncated": bool}`` (plus ``"page_stats": {page: {"chars": int,
+    "has_failure_notice": bool}}`` when ``collect_stats=True``) if the file digest,
+    every page marker immediately before ``start``, and every page span's SHA-256
+    match; otherwise returns ``None``.
     """
     entries = validate_page_map(
         page_map, expected_digest=expected_digest, expected_pages=expected_pages
@@ -239,7 +243,31 @@ def verify_page_map_stream(
     cur_body_hash = hashlib.sha256()
     extracted = bytearray()
     extracted_truncated = False
+    page_stats = {} if collect_stats else None
+    cur_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace") if collect_stats else None
+    cur_pending = ""
+    cur_chars = 0
+    cur_has_failure = False
     pos = 0
+
+    def _consume_stats_text(text_piece: str, pnum: int, *, final: bool = False):
+        nonlocal cur_pending, cur_chars, cur_has_failure
+        failure_prefix = f"[Page {pnum} extraction failed. Review the original.]"
+        buf = cur_pending + text_piece
+        if not final:
+            nl = buf.rfind("\n")
+            if nl == -1:
+                cur_pending = buf
+                return
+            complete = buf[: nl + 1]
+            cur_pending = buf[nl + 1 :]
+        else:
+            complete = buf
+            cur_pending = ""
+        for line in complete.splitlines():
+            cur_chars += len(line.strip())
+            if not cur_has_failure and line.lstrip().startswith(failure_prefix):
+                cur_has_failure = True
 
     while True:
         chunk = stream.read(chunk_size)
@@ -261,6 +289,8 @@ def verify_page_map_stream(
                 e = min(b_end, chunk_end) - pos
                 span_piece = chunk[s:e]
                 cur_body_hash.update(span_piece)
+                if collect_stats:
+                    _consume_stats_text(cur_decoder.decode(span_piece, final=False), pnum)
                 if extract_page is not None and pnum == extract_page:
                     if not extracted:
                         extracted.extend(expected_marker)
@@ -274,6 +304,16 @@ def verify_page_map_stream(
                     return None
                 if cur_body_hash.hexdigest() != expected_sha:
                     return None
+                if collect_stats:
+                    _consume_stats_text(cur_decoder.decode(b"", final=True), pnum, final=True)
+                    page_stats[pnum] = {
+                        "chars": cur_chars,
+                        "has_failure_notice": cur_has_failure,
+                    }
+                    cur_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                    cur_pending = ""
+                    cur_chars = 0
+                    cur_has_failure = False
                 if extract_page is not None and pnum == extract_page and not extracted:
                     extracted.extend(expected_marker)
                 idx += 1
@@ -285,13 +325,16 @@ def verify_page_map_stream(
 
     if idx != n_checks or full_hash.hexdigest() != expected_digest:
         return None
-    return {
+    out = {
         "size": pos,
         "sha256": expected_digest,
         "entries": entries,
         "extracted": bytes(extracted) if extract_page is not None else None,
         "extracted_truncated": extracted_truncated,
     }
+    if collect_stats:
+        out["page_stats"] = page_stats
+    return out
 
 
 def splice_page_stream(
@@ -511,6 +554,8 @@ class PageSet:
     metadata: Optional[dict] = None   # title, author, creation_date (None: no front matter)
     wrap_xml: bool = False
     warnings: list = field(default_factory=list)
+    page_warnings: dict = field(default_factory=dict)    # number -> list[str]
+    window_warnings: list = field(default_factory=list)  # deduplicated document/window warnings
     triages: dict = field(default_factory=dict)     # number -> Phase 3b triage class
     engines: dict = field(default_factory=dict)     # number -> engine that produced the page
     fallbacks: dict = field(default_factory=dict)   # number -> bool (True when Docling fell back)

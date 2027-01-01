@@ -690,7 +690,8 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
             if number in page_kinds:
                 raise ConversionFailed(f"Page {number} has no result. Convert again.")
             statuses[number] = "skipped"
-    warnings = list(dict.fromkeys(window_warnings))
+    dedup_window_warnings = list(dict.fromkeys(window_warnings))
+    warnings = list(dedup_window_warnings)
     for number in selected:
         warnings.extend(page_warnings.get(number, ()))
     method = _doc_method(actual_engines, statuses)
@@ -710,6 +711,8 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
         metadata=metadata if options.include_metadata else None,
         wrap_xml=options.wrap_xml,
         warnings=warnings,
+        page_warnings={int(n): list(w) for n, w in page_warnings.items() if w},
+        window_warnings=dedup_window_warnings,
         triages=actual_triages,
         engines=actual_engines,
         fallbacks=fallbacks, audits=audits,

@@ -1439,24 +1439,54 @@ function initDoc2MdApp() {
         banner.classList.remove('hidden');
     }
 
+    function buildReviewPageList(filter, meta) {
+        const details = (meta && meta.page_details) || [];
+        if (filter === 'needs') {
+            return details.filter(p => p.needs_review).map(p => p.number);
+        }
+        if (details.length) {
+            return details.map(p => p.number);
+        }
+        const total = Math.max(1, (meta && meta.total_pages) || 1);
+        return Array.from({ length: total }, (_, idx) => idx + 1);
+    }
+
     function setReviewFilter(filter, jumpToPage = null) {
         state.review.filter = filter;
         $('review-filter-all').classList.toggle('active', filter === 'all');
         $('review-filter-needs').classList.toggle('active', filter === 'needs');
-        const meta = state.review.meta || {};
-        const details = meta.page_details || [];
-        if (filter === 'needs') {
-            state.review.pageList = details.filter(p => p.needs_review).map(p => p.number);
-        } else if (details.length) {
-            state.review.pageList = details.map(p => p.number);
-        } else {
-            const total = Math.max(1, meta.total_pages || 1);
-            state.review.pageList = Array.from({ length: total }, (_, idx) => idx + 1);
-        }
+        state.review.pageList = buildReviewPageList(filter, state.review.meta);
         const target = jumpToPage && state.review.pageList.includes(jumpToPage)
             ? jumpToPage
             : (state.review.pageList[0] || 1);
         loadReviewPage(target, 0);
+    }
+
+    function resolvePageAfterRerun(currentPage) {
+        const meta = state.review.meta || {};
+        if (state.review.filter === 'needs') {
+            const flagged = buildReviewPageList('needs', meta);
+            if (flagged.includes(currentPage)) {
+                state.review.pageList = flagged;
+                return currentPage;
+            }
+            if (flagged.length > 0) {
+                state.review.pageList = flagged;
+                const nextFlagged = flagged.find(n => n > currentPage);
+                return nextFlagged !== undefined ? nextFlagged : flagged[0];
+            }
+            state.review.filter = 'all';
+            $('review-filter-all').classList.toggle('active', true);
+            $('review-filter-needs').classList.toggle('active', false);
+            state.review.pageList = buildReviewPageList('all', meta);
+            return state.review.pageList.includes(currentPage)
+                ? currentPage
+                : (state.review.pageList[0] || 1);
+        }
+        state.review.pageList = buildReviewPageList('all', meta);
+        return state.review.pageList.includes(currentPage)
+            ? currentPage
+            : (state.review.pageList[0] || 1);
     }
 
     $('review-filter-all').addEventListener('click', () => setReviewFilter('all'));
@@ -1487,8 +1517,24 @@ function initDoc2MdApp() {
         try {
             let payload = state.review.mdCache.get(cacheKey);
             if (!payload) {
-                const url = `/api/jobs/${encodeURIComponent(jobId)}/pages?page=${pageNum}&offset=${offset}`;
-                payload = await (await api(url)).json();
+                if (meta.page_map_damaged) {
+                    const url = `/api/jobs/${encodeURIComponent(jobId)}/pages?offset=${offset}`;
+                    const unpaginated = offset === 0 && typeof meta.markdown === 'string'
+                        ? meta
+                        : await (await api(url)).json();
+                    payload = {
+                        markdown: (unpaginated.preview_warning ? `> ${unpaginated.preview_warning}\n\n` : '') + (unpaginated.markdown || ''),
+                        detail: null,
+                        offset: unpaginated.offset || offset,
+                        next_offset: unpaginated.next_offset ?? null,
+                        total_chars: unpaginated.total_chars ?? (unpaginated.markdown || '').length,
+                        rerun_available: false,
+                        rerun_unavailable_reason: unpaginated.rerun_unavailable_reason || meta.rerun_unavailable_reason || '',
+                    };
+                } else {
+                    const url = `/api/jobs/${encodeURIComponent(jobId)}/pages?page=${pageNum}&offset=${offset}`;
+                    payload = await (await api(url)).json();
+                }
                 lruSet(state.review.mdCache, cacheKey, payload, PAGE_MD_CACHE_MAX);
             }
             if (state.review.jobId !== jobId || state.review.pageNum !== pageNum) return;
@@ -1701,6 +1747,7 @@ function initDoc2MdApp() {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(body),
             })).json();
+            let targetPage = pageNum;
             if (res.job) {
                 state.jobs.set(jobId, res.job);
                 if (state.review.open && state.review.jobId === jobId && state.review.meta) {
@@ -1708,15 +1755,17 @@ function initDoc2MdApp() {
                     state.review.meta.status = res.job.status;
                     state.review.meta.accounting = res.job.accounting;
                     state.review.meta.failed_pages = res.job.failed_pages || [];
+                    state.review.meta.warnings = res.job.warnings || state.review.meta.warnings;
                     state.review.meta.screen_findings = res.job.screen_findings;
                     refreshReviewHeader(jobId);
+                    targetPage = resolvePageAfterRerun(pageNum);
                 }
                 renderQueue();
                 renderHistory();
             }
             if (state.review.open && state.review.jobId === jobId) {
                 state.review.mdCache.clear();
-                await loadReviewPage(pageNum, 0);
+                await loadReviewPage(targetPage, 0);
             }
             const usedOcr = Boolean(res.force_ocr);
             showToast(usedOcr ? `Re-ran page ${pageNum} with OCR.` : `Re-ran page ${pageNum}.`);
