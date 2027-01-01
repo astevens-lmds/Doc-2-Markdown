@@ -58,3 +58,21 @@ def test_a_fifo_named_like_a_companion_never_blocks(tmp_path):
     fifo = tmp_path / "._waiting.pdf"
     os.mkfifo(fifo)
     assert not is_appledouble(fifo)   # returns at once instead of waiting for a writer
+
+
+def test_mcp_never_reads_a_hard_linked_candidate(tmp_path, monkeypatch):
+    """A hard-linked ._x.pdf is rejected by the regular-file check before any byte is read."""
+    from doc2md import _paths, mcp_documents
+    from doc2md.security import Limits, PathPolicy, private_dir
+    inputs = _folder(tmp_path)
+    os.link(inputs / "._record.pdf", tmp_path / "elsewhere")
+    monkeypatch.setenv("DOC2MD_ALLOWED_ROOTS", str(tmp_path))
+    policy = PathPolicy(private_dir(tmp_path / "private"), Limits(), [tmp_path])
+    seen = []
+    real = _paths.is_appledouble
+    monkeypatch.setattr(mcp_documents, "is_appledouble", lambda name, dir_fd=None: seen.append(name) or real(name, dir_fd))
+    spec = mcp_documents.plan(policy, dict(mode="local_ocr", folder=str(inputs), output_dir=str(tmp_path / "out"),
+                                           recursive=False, extensions=[], overwrite=False, skip_existing=False,
+                                           max_files=100))
+    assert "._record.pdf" not in seen
+    assert sum(1 for i in spec["items"] if i.get("skip")) == 1

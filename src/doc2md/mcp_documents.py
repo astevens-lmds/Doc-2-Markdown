@@ -248,8 +248,8 @@ def plan(policy, args):
             manifests[current] = batch.read_manifest(".", dir_fd=fd)
             for name in sorted(names):
                 source = current / name
-                if source.suffix.lower() not in extensions or is_appledouble(name, dir_fd=fd):
-                    continue   # macOS ._name metadata companions are not documents
+                if source.suffix.lower() not in extensions:
+                    continue
                 entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
                 if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
                     # Keep no usable path to a rejected object in a resumable job.
@@ -259,6 +259,8 @@ def plan(policy, args):
                     continue
                 if policy.check(source) != source:
                     raise PathDenied()
+                if is_appledouble(name, dir_fd=fd):
+                    continue   # a macOS ._name metadata companion, not a document
                 if batch._verified_export(source, root, manifests, dir_fd=fd):
                     continue
                 target = dest / source.relative_to(root).with_suffix(".md")
