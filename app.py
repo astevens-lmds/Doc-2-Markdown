@@ -1863,9 +1863,14 @@ def rerun_job_page(job_id, page_num):
         cur = _JOBS.get(job_id)
         if not cur or cur["status"] not in {"done", "partial"}:
             return jsonify(error="Only finished jobs can re-run a page"), 409
-        known_pages = len(cur.get("page_details") or [])
-        if known_pages and page_num > known_pages:
+        details = [d for d in (cur.get("page_details") or []) if isinstance(d, dict) and "number" in d]
+        if not details:
+            return jsonify(error="This job has no page record. Convert the file again to re-run pages."), 409
+        entry = next((d for d in details if d["number"] == page_num), None)
+        if entry is None:
             return jsonify(error="Page out of range"), 404
+        if entry.get("status") == "skipped":
+            return jsonify(error="This page was not part of the conversion."), 409
         if job_id in _CANCELS:
             return jsonify(error="Job is currently active"), 409
         if job_id in _RERUN_ACTIVE:
@@ -1916,9 +1921,16 @@ def rerun_job_page(job_id, page_num):
                             error=f"Re-run failed on page {page_num}. Previous verified output was kept.",
                             page_status="failed",
                         ), 422
+                    # The saved Markdown must carry exactly the converted pages' markers, in
+                    # order, and the re-run exactly one marker: document text can contain lines
+                    # that read like markers, and any surplus makes page boundaries untrustworthy.
+                    expected = [d["number"] for d in state["page_details"]
+                                if isinstance(d, dict) and d.get("status") != "skipped"]
+                    saved = [int(m.group(1)) for m in PAGE_MARKER_RE.finditer(existing_md)]
+                    rerun = [int(m.group(1)) for m in PAGE_MARKER_RE.finditer(result.markdown)]
                     new_spans = _page_spans(result.markdown, page_num)
                     old_spans = _page_spans(existing_md, page_num)
-                    if len(new_spans) != 1 or len(old_spans) != 1:
+                    if saved != expected or rerun != [page_num] or len(new_spans) != 1 or len(old_spans) != 1:
                         # Document text can contain a line that looks like a page marker.
                         # Never guess which block is the page: refuse and keep the output.
                         return jsonify(error=("This page's boundaries are ambiguous in the saved Markdown; "
@@ -1941,7 +1953,6 @@ def rerun_job_page(job_id, page_num):
             return jsonify(error="Could not re-run this page. Previous verified output was kept."), 500
 
         # Splice the single page back into existing_md at exactly the span compared above.
-        matches = list(PAGE_MARKER_RE.finditer(existing_md))
         start, end = old_start, old_end
         updated_md = existing_md[:start] + new_block.rstrip("\n") + ("\n\n" if end < len(existing_md) else "\n") + existing_md[end:]
 
@@ -1949,7 +1960,7 @@ def rerun_job_page(job_id, page_num):
         new_digest = _stage_file(job_dir, "output.next.md", lambda s: s.write(updated_md.encode("utf-8")))
         old_details = list(state.get("page_details") or [])
         by_num = {d["number"]: d for d in old_details if isinstance(d, dict) and "number" in d}
-        total_pages = max([len(old_details), *(int(m.group(1)) for m in matches), page_num])
+        total_pages = len(old_details)   # trusted page record, never counted from markers
         reports = []
         for n in range(1, total_pages + 1):
             if n == page_num:

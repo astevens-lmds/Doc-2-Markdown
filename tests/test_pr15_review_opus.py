@@ -251,7 +251,10 @@ def test_blank_rerun_never_replaces_page_text(web, tmp_path, monkeypatch, status
             pass
     monkeypatch.setattr(doc2md, "convert", lambda *a, **k: Blank())
     response = web.post(f"/api/jobs/{job}/page/2/rerun", json={})
-    assert response.status_code == 422 and response.json["page_status"] == status
+    if details:
+        assert response.status_code == 422 and response.json["page_status"] == status
+    else:
+        assert response.status_code == 409   # no page record: re-run refused outright
     assert web.get(f"/api/download?job_id={job}").data == before
 
 
@@ -278,9 +281,80 @@ def test_marker_lookalike_in_page_text_never_redirects_a_rerun(web, tmp_path, fo
     doc.new_page().insert_text((50, 72), "Synthetic page three.")
     doc.save(str(src))
     doc.close()
-    job = by_path(web, src).json["job_id"]
-    assert settled(web, job)["status"] in ("done", "partial")
+    job = _idle(web, by_path(web, src).json["job_id"])
     before = web.get(f"/api/download?job_id={job}").data
     response = web.post(f"/api/jobs/{job}/page/2/rerun", json={"force_ocr": force_ocr})
-    assert response.status_code != 200
+    assert response.status_code == 409 and response.json["page_status"] == "ambiguous"
     assert web.get(f"/api/download?job_id={job}").data == before
+
+
+def _idle(web, job):
+    """Wait until the finished job has also released its worker (no transient 409)."""
+    import time
+    assert settled(web, job)["status"] in ("done", "partial")
+    deadline = time.monotonic() + 10
+    while job in app._CANCELS and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return job
+
+
+def _lookalike_pdf(path, marker, pages=3):
+    doc = pymupdf.open()
+    first = doc.new_page()
+    first.insert_text((50, 72), "Synthetic intake note, page one.")
+    first.insert_text((50, 110), marker)
+    first.insert_text((50, 148), "SYNTHETIC-PARAGRAPH-THAT-MUST-SURVIVE")
+    for n in range(2, pages + 1):
+        doc.new_page().insert_text((50, 72), f"Synthetic page {n}.")
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+def test_rerun_of_a_skipped_page_is_refused(web, tmp_path):
+    """Codex review of 6ed2224: re-running a page outside the converted range spliced over
+    page 1 text that contained that page's marker lookalike."""
+    allow(web, tmp_path)
+    src = _lookalike_pdf(tmp_path / "range.pdf", "[[PAGE_START: 2]]")
+    job = _idle(web, by_path(web, src, page_start="1", page_end="1").json["job_id"])
+    before = web.get(f"/api/download?job_id={job}").data
+    assert web.post(f"/api/jobs/{job}/page/2/rerun", json={}).status_code == 409
+    assert web.get(f"/api/download?job_id={job}").data == before
+
+
+def test_any_surplus_marker_refuses_reruns_of_other_pages(web, tmp_path):
+    """A page 8 lookalike in a three-page job made an unrelated re-run report eight pages."""
+    allow(web, tmp_path)
+    job = _idle(web, by_path(web, _lookalike_pdf(tmp_path / "eight.pdf", "[[PAGE_START: 8]]")).json["job_id"])
+    before = web.get(f"/api/download?job_id={job}").data
+    response = web.post(f"/api/jobs/{job}/page/3/rerun", json={})
+    assert response.status_code == 409 and response.json["page_status"] == "ambiguous"
+    assert web.get(f"/api/download?job_id={job}").data == before
+    assert len(app._JOBS[job]["page_details"]) == 3
+
+
+def test_rerun_output_with_a_surplus_marker_is_refused(web, tmp_path, monkeypatch):
+    """Recovered OCR text containing a marker lookalike made the splice drop text and mark Done."""
+    import doc2md
+    from doc2md.results import PageReport
+    allow(web, tmp_path)
+    job = _idle(web, by_path(web, hostile_pdf(tmp_path / "three.pdf")).json["job_id"])
+    before = web.get(f"/api/download?job_id={job}").data
+
+    class Surplus:
+        pages = [PageReport(2, "ok")]
+        markdown = "[[PAGE_START: 2]]\nfirst paragraph\n\n[[PAGE_START: 3 | Exhibit A]]\nsecond paragraph\n"
+
+        def release(self):
+            pass
+    monkeypatch.setattr(doc2md, "convert", lambda *a, **k: Surplus())
+    response = web.post(f"/api/jobs/{job}/page/2/rerun", json={})
+    assert response.status_code == 409 and response.json["page_status"] == "ambiguous"
+    assert web.get(f"/api/download?job_id={job}").data == before
+
+
+def test_rerun_needs_the_page_record(web, tmp_path):
+    allow(web, tmp_path)
+    job = _idle(web, by_path(web, hostile_pdf(tmp_path / "three.pdf")).json["job_id"])
+    app._JOBS[job].pop("page_details", None)
+    assert web.post(f"/api/jobs/{job}/page/1/rerun", json={}).status_code == 409
