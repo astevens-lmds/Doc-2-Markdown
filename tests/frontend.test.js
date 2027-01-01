@@ -230,3 +230,102 @@ test('LRU cache caps page images and revokes evicted Blob URLs for 16 GB Macs', 
     assert.equal(map.size, frontend.IMAGE_CACHE_MAX);
     assert.deepEqual(evicted, ['blob:page-1', 'blob:page-2', 'blob:page-3']);
 });
+
+test('renderSafeMarkdown preserves line breaks and handles pipe lines safely', () => {
+    makeMockEnv(async () => ({ ok: true, json: async () => ({}) }));
+    const root = global.document.createElement('div');
+    frontend.renderSafeMarkdown(root, 'Line one\nLine two\nLine three\n\n| Patient ID | 0000\nNext line');
+    const paras = root.children.filter(c => c.tagName === 'P');
+    assert.equal(paras.length, 2);
+    const textOf = node => (node.textContent || '') + (node.children || []).map(textOf).join('');
+    assert.equal(textOf(paras[0]), 'Line one\nLine two\nLine three');
+    assert.equal(textOf(paras[1]), '| Patient ID | 0000\nNext line');
+});
+
+test('review header matches queue status and zoom has a single Fit control', async () => {
+    const fs = require('node:fs');
+    const html = fs.readFileSync(path.join(__dirname, '../frontend/index.html'), 'utf8');
+    assert.ok(html.includes('href="/favicon.svg"'));
+    assert.ok(!html.includes('id="zoom-label"'), 'duplicated Fit label should be removed');
+    assert.equal((html.match(/>Fit</g) || []).length, 1);
+
+    const jobId = 'b'.repeat(32);
+    let rerunCalled = 0;
+    const { get } = makeMockEnv(async (url, options) => {
+        if (url === '/api/status') return { ok: true, json: async () => ({ status: 'online', supported_extensions: ['.pdf'] }) };
+        if (url === '/api/config') return { ok: true, json: async () => ({ local_base_url: 'http://127.0.0.1:11434/v1', local_model: '', local_acknowledged: false, retention_days: 7, input_roots: [] }) };
+        if (url === '/api/about') return { ok: true, json: async () => ({ version: '3.2.0a1', licences: [] }) };
+        if (url === '/api/jobs') return {
+            ok: true,
+            json: async () => [{
+                job_id: jobId, status: 'done', input_name: 'redacted.pdf', filename: 'redacted.md',
+                needs_review_count: 1, screen_findings: { warning_count: 1, summary: { POSSIBLE_FAILED_REDACTION: [1] }, warnings: [{ code: 'POSSIBLE_FAILED_REDACTION', page: 1 }] },
+                accounting: '1 pages: ok 1, blank 0, failed 0, skipped 0',
+            }],
+        };
+        if (url === `/api/jobs/${jobId}/pages`) return {
+            ok: true,
+            json: async () => ({
+                job_id: jobId, filename: 'redacted.pdf', status: 'done', total_pages: 1,
+                has_source_preview: true, accounting: '1 pages: ok 1, blank 0, failed 0, skipped 0',
+                screen_findings: { warning_count: 1, summary: { POSSIBLE_FAILED_REDACTION: [1] }, warnings: [{ code: 'POSSIBLE_FAILED_REDACTION', page: 1 }] },
+                page_details: [{ number: 1, status: 'ok', needs_review: true, reasons: ['Possible failed redaction'] }],
+            }),
+        };
+        if (url.startsWith(`/api/jobs/${jobId}/pages?page=1`)) return {
+            ok: true,
+            json: async () => ({ markdown: '[[PAGE_START: 1]]\n\nSynthetic text', detail: { number: 1, status: 'ok', needs_review: true } }),
+        };
+        if (url.startsWith(`/api/jobs/${jobId}/page/1/image`)) return { ok: true, blob: async () => ({}) };
+        if (url === `/api/jobs/${jobId}/page/1/rerun`) {
+            rerunCalled++;
+            const body = JSON.parse(options.body || '{}');
+            assert.equal(body.force_ocr, undefined, 'default rerun should defer to job original mode');
+            return {
+                ok: true,
+                json: async () => ({
+                    force_ocr: false,
+                    job: {
+                        job_id: jobId, status: 'partial', input_name: 'redacted.pdf', filename: 'redacted.md',
+                        failed_pages: [1], needs_review_count: 1,
+                        accounting: '1 pages: ok 0, blank 0, failed 1, skipped 0 (failed: 1)',
+                        page_details: [{ number: 1, status: 'failed', needs_review: true }],
+                    },
+                }),
+            };
+        }
+        return { ok: true, json: async () => [] };
+    });
+
+    const app = frontend.initDoc2MdApp();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+
+    // Open review via clicking Inspect/Review button in history or calling click on generated card
+    const cards = get('history-list').children;
+    assert.ok(cards.length === 1);
+    const findBtn = (node, label) => {
+        if (node.tagName === 'BUTTON' && node.textContent && node.textContent.startsWith(label)) return node;
+        for (const c of node.children || []) {
+            const found = findBtn(c, label);
+            if (found) return found;
+        }
+        return null;
+    };
+    const reviewBtn = findBtn(cards[0], 'Review');
+    await reviewBtn.click();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+
+    // Header pill must say "Needs review" (matching queue), NOT "Done"
+    assert.equal(get('review-status-pill').textContent, 'Needs review');
+
+    // Re-running a page refreshes the header pill to Partial when status becomes partial
+    get('rerun-mode').value = 'auto';
+    await get('btn-rerun-page').click();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    assert.equal(rerunCalled, 1);
+    assert.equal(get('review-status-pill').textContent, 'Partial · .partial.md');
+    assert.match(get('review-accounting').textContent, /failed 1/);
+});

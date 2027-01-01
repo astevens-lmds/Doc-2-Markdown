@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Doc-2-Markdown</title>
     <meta name="session-token" content="{{ session_token }}">
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
     <link rel="stylesheet" href="index.css">
 </head>
 <body>
@@ -247,6 +248,10 @@
                             <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-download-all-zip">Download all (.zip)</button>
                         </div>
                     </div>
+                    <div class="advice-banner warning hidden" id="queue-missing-banner" role="alert">
+                        <span id="queue-missing-text"></span>
+                        <button type="button" class="btn btn-ghost btn-xs" id="btn-dismiss-missing" aria-label="Dismiss notice">Dismiss</button>
+                    </div>
                     <div id="queue-list" class="job-list" aria-live="polite"></div>
                     <div class="empty-state" id="queue-empty">
                         <p>Drop a PDF, Word file, email, or folder above to get started.</p>
@@ -305,7 +310,7 @@
                     <!-- Retention -->
                     <div class="card">
                         <h3>Job retention</h3>
-                        <p class="card-desc">Saved outputs and resume checkpoints live in a private folder on this Mac and are permanently deleted on startup after this many days.</p>
+                        <p class="card-desc">Saved outputs, private PDF review copies (<code>.review-source.pdf</code>), and resume checkpoints live in a private folder on this Mac and are permanently deleted when the job expires on startup or when you delete it.</p>
                         <div class="field inline-field">
                             <label for="retention-days">Keep jobs for</label>
                             <input id="retention-days" type="number" min="1" max="365" value="7">
@@ -433,6 +438,11 @@
 
                 <div class="review-page-actions">
                     <span class="page-badges" id="review-page-badges"></span>
+                    <select id="rerun-mode" class="rerun-mode-select hidden" aria-label="Re-run mode">
+                        <option value="auto">Job default</option>
+                        <option value="text">Text layer</option>
+                        <option value="ocr">Force OCR</option>
+                    </select>
                     <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-rerun-page">Re-run this page</button>
                 </div>
             </div>
@@ -444,9 +454,8 @@
                         <span>Original page</span>
                         <div class="zoom-controls" id="zoom-controls">
                             <button type="button" class="btn btn-ghost btn-xs" id="btn-zoom-out" aria-label="Zoom out">−</button>
-                            <span id="zoom-label">Fit</span>
+                            <button type="button" class="btn btn-ghost btn-xs zoom-btn-fit" id="btn-zoom-fit" aria-label="Reset zoom to fit">Fit</button>
                             <button type="button" class="btn btn-ghost btn-xs" id="btn-zoom-in" aria-label="Zoom in">+</button>
-                            <button type="button" class="btn btn-ghost btn-xs" id="btn-zoom-fit">Fit</button>
                         </div>
                     </div>
                     <div class="pane-body image-pane-body" id="review-image-container">
