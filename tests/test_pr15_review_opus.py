@@ -17,6 +17,13 @@ from doc2md.engine import slots
 from .test_api import finished, submit, web  # noqa: F401
 from .test_web_pages import allow, by_path, settled
 
+
+@pytest.fixture(autouse=True)
+def _rerun_enabled(monkeypatch):
+    """Single-page re-run ships disabled; these tests keep its code covered for the rebuild."""
+    monkeypatch.setattr(app, "RERUN_ENABLED", True)
+
+
 HOSTILE = (
     "# Intake note\n\n"
     "<script>window.__pwned=1</script>\n\n"

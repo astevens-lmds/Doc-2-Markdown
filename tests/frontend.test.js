@@ -252,7 +252,7 @@ test('review header matches queue status and zoom has a single Fit control', asy
     const jobId = 'b'.repeat(32);
     let rerunCalled = 0;
     const { get } = makeMockEnv(async (url, options) => {
-        if (url === '/api/status') return { ok: true, json: async () => ({ status: 'online', supported_extensions: ['.pdf'] }) };
+        if (url === '/api/status') return { ok: true, json: async () => ({ status: 'online', supported_extensions: ['.pdf'], features: { rerun_page: true, reveal_in_finder: true, ocr_models: false } }) };
         if (url === '/api/config') return { ok: true, json: async () => ({ local_base_url: 'http://127.0.0.1:11434/v1', local_model: '', local_acknowledged: false, retention_days: 7, input_roots: [] }) };
         if (url === '/api/about') return { ok: true, json: async () => ({ version: '3.2.0a1', licences: [] }) };
         if (url === '/api/jobs') return {

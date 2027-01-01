@@ -1,4 +1,5 @@
 """Phase 4 GUI backend API, security, launcher, and 16 GB Mac memory tests."""
+import pytest
 import io
 import json
 import os
@@ -17,6 +18,12 @@ from doc2md.launcher import find_app_dir, pick_port
 from .test_api import finished, submit, web  # noqa: F401
 from .test_engine import record_pdf
 from .test_web_pages import allow, by_path, scan_ocr, settled, stopped
+
+
+@pytest.fixture(autouse=True)
+def _rerun_enabled(monkeypatch):
+    """Single-page re-run ships disabled; these tests keep its code covered for the rebuild."""
+    monkeypatch.setattr(app, "RERUN_ENABLED", True)
 
 
 ROOT = Path(__file__).resolve().parents[1]

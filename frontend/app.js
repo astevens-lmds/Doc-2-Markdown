@@ -245,7 +245,7 @@ function initDoc2MdApp() {
     const state = {
         preset: 'fast',
         supportedExtensions: ['.pdf', '.docx', '.txt', '.msg', '.eml', '.epub', '.mobi'],
-        features: { reveal_in_finder: true, ocr_models: false },
+        features: { reveal_in_finder: true, ocr_models: false, rerun_page: false },
         systemMemoryGb: null,
         lowMemoryMachine: false,
         config: null,
@@ -1247,7 +1247,7 @@ function initDoc2MdApp() {
 
     function syncRerunButton(jobId) {
         const meta = state.review.meta;
-        const canRerun = Boolean(meta && meta.has_source_preview);
+        const canRerun = Boolean(state.features.rerun_page && meta && meta.has_source_preview);
         const btn = $('btn-rerun-page');
         const modeSelect = $('rerun-mode');
         btn.classList.toggle('hidden', !canRerun);

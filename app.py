@@ -173,7 +173,7 @@ def get_status():
         default_workers=mem["default_workers"],
         features={
             "page_range": True,
-            "rerun_page": True,
+            "rerun_page": RERUN_ENABLED,
             "hidden_text_screen": True,
             "ocr_models": _has_ocr_models(),
             "reveal_in_finder": sys.platform == "darwin",
@@ -1850,9 +1850,17 @@ def _backup_output_file(job_dir):
         raise
 
 
+# Single-page re-run is off in this release. Page boundaries live inside the Markdown as
+# [[PAGE_START]] lines, and document text can imitate them; reviews kept finding splices that
+# lost text. It returns once page boundaries are stored outside the text (see CHANGELOG).
+RERUN_ENABLED = False
+
+
 @app.post("/api/jobs/<job_id>/page/<int:page_num>/rerun")
 def rerun_job_page(job_id, page_num):
     """Re-run OCR/conversion on a single PDF page and splice it atomically into the verified output."""
+    if not RERUN_ENABLED:
+        return jsonify(error="Re-running a single page is not available in this version."), 404
     from doc2md import ConvertOptions, convert as convert_document
     from doc2md.engine import Execution
     from doc2md.engine.slots import default_workers, shared_slots
