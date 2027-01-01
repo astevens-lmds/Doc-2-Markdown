@@ -649,3 +649,99 @@ def test_a_runner_holding_one_slot_never_waits_for_another(tmp_path):
     SlotPool.release(other)
     assert "error" not in done, done.get("error")
     assert done["result"].markdown == doc2md.convert(path, execution=Execution(workers=1)).markdown
+
+
+# -- PR #12 review 4: OCR under a /tmp/ data folder; failed forced OCR is retried on resume -------
+
+def _tmp_alias_dir():
+    """A fresh folder under the literal ``/tmp/`` path (not ``/private/tmp``), as a user may set."""
+    import tempfile
+    return Path(tempfile.mkdtemp(prefix="d2m-r4-", dir="/tmp"))
+
+
+@pytest.mark.skipif(sys.platform != "darwin" or not __import__("shutil").which("tesseract"),
+                    reason="needs macOS (Leptonica's /tmp/ rewrite) and a local Tesseract")
+def test_default_parallel_ocr_works_with_a_tmp_data_folder(tmp_path):
+    import shutil
+    path = record_pdf(tmp_path / "scans.pdf", 65, scans={1, 33, 65})
+    data = _tmp_alias_dir()
+    try:
+        env = dict(os.environ, DOC2MD_DATA_DIR=str(data))
+        env.pop("DOC2MD_PAGE_WORKERS", None)
+        out = tmp_path / "out.md"
+        done = subprocess.run([sys.executable, "-m", "doc2md", "convert", str(path), "-o", str(out)],
+                              env=env, capture_output=True, text=True, timeout=600)
+        assert done.returncode == 0, done.stderr
+        text = out.read_text()
+        for number in (1, 33, 65):
+            assert f"SCANNED PAGE {number}" in text, number
+        assert "extraction failed" not in text
+    finally:
+        shutil.rmtree(data, ignore_errors=True)
+
+
+@pytest.mark.skipif(not __import__("shutil").which("tesseract"), reason="needs a local Tesseract")
+def test_single_process_ocr_works_with_a_tmp_temp_folder(tmp_path, monkeypatch):
+    import shutil
+    import tempfile
+    path = record_pdf(tmp_path / "scan.pdf", 1, scans={1})
+    alias = _tmp_alias_dir()
+    try:
+        monkeypatch.setattr(tempfile, "tempdir", str(alias))
+        result = doc2md.convert(path, execution=Execution(workers=1))
+        assert "SCANNED PAGE 1" in result.markdown and result.failed_pages == []
+        result.release()
+    finally:
+        shutil.rmtree(alias, ignore_errors=True)
+
+
+def test_unreadable_tesseract_stderr_is_an_ocr_failure_for_that_page(tmp_path, monkeypatch):
+    import pytesseract
+    from doc2md.errors import OcrFailed
+
+    def binary_stderr(*args, **kwargs):
+        b"\x89PNG".decode("utf-8")   # what pytesseract's get_errors does with binary stderr
+    monkeypatch.setattr(pytesseract, "image_to_string", binary_stderr)
+    path = record_pdf(tmp_path / "scan.pdf", 2, scans={2})
+    reader = core.DocumentConverter()
+    with pymupdf.open(path) as pdf:
+        with pytest.raises(OcrFailed):
+            reader.ocr_page(pdf[1])
+        assert reader._try_ocr(pdf[1]) == ("", "OcrFailed")
+    result = doc2md.convert(path, execution=Execution(workers=1))
+    assert result.failed_pages == [2] and "Section 1" in result.markdown
+    result.release()
+
+
+@pytest.mark.skipif(not __import__("shutil").which("tesseract"), reason="needs a local Tesseract")
+def test_resume_retries_forced_ocr_that_failed_behind_usable_text(tmp_path, monkeypatch):
+    path = record_pdf(tmp_path / "text.pdf", 6)
+    options = ConvertOptions(force_ocr=True)
+    fresh = doc2md.convert(path, options, execution=Execution(workers=1))
+    store = PageCheckpointStore(tmp_path / "pages")
+    execution = Execution(workers=2, window_pages=2, page_store=store)
+
+    # Tesseract absent (the page workers inherit PATH): every page falls back to its text layer.
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    first = doc2md.convert(path, options, execution=execution)
+    assert first.failed_pages == [] and first.markdown != fresh.markdown
+    first.body.keep()   # not published: the checkpoints stay for a resume
+    (key,) = store.keys()
+    saved = json.loads((tmp_path / "pages" / key / "w000001-000002.json").read_text())
+    assert all(page.get("r") is True for page in saved["pages"])
+
+    # Tesseract restored: the resume must redo those pages and equal a fresh run.
+    monkeypatch.undo()
+    resumed = doc2md.convert(path, options, execution=execution)
+    assert resumed.markdown == fresh.markdown
+    assert not [w for w in resumed.warnings if "local OCR failed" in w]
+    resumed.release()
+    fresh.release()
+
+
+def test_older_checkpoints_with_an_ocr_error_are_retried():
+    from doc2md.engine.model import PageResult
+    old = {"n": 3, "s": "ok", "e": "pymupdf", "t": "text layer", "k": "text",
+           "w": ["Page 3: local OCR failed (TesseractNotFoundError)."]}
+    assert PageResult.from_json(old).retry
+    assert not PageResult.from_json(dict(old, w=[])).retry
