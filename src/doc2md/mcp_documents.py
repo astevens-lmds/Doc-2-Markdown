@@ -313,6 +313,8 @@ def _publish(policy, spec, item, result):
             actual = publish_output(source, name, result.body, spec["format"],
                                     overwrite=item["overwrite"], expected=item["expected"], record=record)
             digests = {actual.name: record.digest}
+            if record.backup:
+                recovered.append(str(target.parent / record.backup))
     actual = target.parent / actual
     with policy.output_directory(dest):
         import fcntl
@@ -382,7 +384,7 @@ def convert_one(policy, egress, spec, item, token, progress, checkpoint):
         raise
     for kept in recovered[:20]:
         # Kept for the user: a file an interrupted earlier publish left for review, or the
-        # previous volume set, renamed aside (doc2md never deletes it).
+        # previous export or volume set, moved aside (doc2md never deletes it).
         warnings.append(dict(code="RECOVERED_FILE", path=kept))
     for warning in result.warnings[:20]:
         warnings.append(dict(code="CONVERSION_WARNING", text=untrusted(opaque(source), warning[:300])))

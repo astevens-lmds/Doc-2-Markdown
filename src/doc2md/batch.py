@@ -19,12 +19,14 @@ Output-safety rules from v2.4.2/2.4.3 hold unchanged:
   collisions and outputs that are hard links to inputs stop the run;
 * existing outputs are skipped unless ``--overwrite`` is given, which replaces
   only an unmodified export seen when the plan was made: a file
-  created or swapped in during conversion is kept and reported;
+  created or swapped in during conversion is kept and reported. The replaced
+  export is moved into ``.doc2md-replaced/`` in its folder, never deleted;
 * a partial conversion is always published exclusively as
   ``<name>.partial.<ext>`` (numbered on collision), even with no existing file,
   and never replaces anything;
 * every file is staged and published atomically without replacing anything
-  (hard link, or an exclusive create on exFAT/FAT/SMB), see ``publish_output``.
+  (an exclusive rename, or an exclusive placeholder on exFAT/FAT/SMB), see
+  ``publish_output``.
 """
 import argparse
 import hashlib
@@ -142,8 +144,10 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
                 out_path = publish_output(input_path, out_path, converted.body, output_format,
                                           overwrite=overwrite, expected=expected, record=record)
             except FileExistsError:
-                raise FileExistsError(f"{out_path.name} changed during conversion or is not an unmodified doc2md export; kept it."
-                                      if overwrite else f"{out_path.name} exists; kept it") from None
+                moved = f" The previous export is in {record.backup}." if record.backup else ""
+                raise FileExistsError(f"{out_path.name} changed during conversion or is not an unmodified doc2md "
+                                      f"export; kept it.{moved}" if overwrite else f"{out_path.name} exists; kept it"
+                                      ) from None
         if converted.failed_pages:
             message = f"Check pages {converted.failed_pages}; partial result in {out_path.name}"
             if kept is not None:
@@ -151,6 +155,8 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
             result.update(status="partial", output=str(out_path), error=message)
         else:
             result.update(status="success", output=str(out_path))
+        if record.backup:
+            result["backup"] = str(record.backup)
         converted.release()
 
     except Doc2MdError as e:
@@ -375,6 +381,8 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
         status = '✓' if r['status'] == 'success' else '✗'
         print(f"  {status} {Path(r['input']).name} ({r['elapsed']}s)"
               + (f" - {r['error']}" if r['error'] else ""), file=out)
+        if r.get("backup"):
+            print(f"    previous export moved to {r['backup']}", file=out)
         if r["output"]:
             relative = Path(r["output"]).relative_to(output_root).as_posix()
             published[relative] = records[Path(r["input"])].digest

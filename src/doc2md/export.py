@@ -69,9 +69,14 @@ def _is_regular(path):
 
 @dataclass
 class ExportRecord:
-    """Manifest proof for the prior file and hash of the bytes we actually staged."""
+    """Manifest proof for the prior file and hash of the bytes we actually staged.
+
+    After an overwrite, ``backup`` is where the replaced file now is (see
+    :func:`publish_output`); None if nothing was replaced.
+    """
     prior: str | None = None
     digest: str | None = None
+    backup: Path | None = None
 
     def matches(self, path):
         if not self.prior:
@@ -86,6 +91,23 @@ class ExportRecord:
             return False
 
 
+# Every name doc2md derives from an output name has to fit the filesystem's
+# NAME_MAX (255 on APFS and exFAT): " (n)" for a numbered name,
+# ".replaced-<date>T<time> (n)" for a backup, ".new-" for the staged copy. An
+# output name that leaves no room for them is refused before any work.
+_NAME_ROOM = 40
+
+
+def check_name(folder, name):
+    """Raise ValueError if ``name`` leaves no room under NAME_MAX for doc2md's derived names."""
+    try:
+        limit = os.pathconf(folder, "PC_NAME_MAX")
+    except (OSError, ValueError):
+        limit = 255
+    size = len(os.fsencode(name))
+    if size + _NAME_ROOM > limit:
+        raise ValueError(f"The output name is too long ({size} bytes): doc2md needs room for numbered and "
+                         f"backup names. Use a name of at most {limit - _NAME_ROOM} bytes.")
 
 
 def publish_output(source, target, content, output_format="markdown", *, overwrite=False, unique=False,
@@ -98,6 +120,9 @@ def publish_output(source, target, content, output_format="markdown", *, overwri
     created or swapped in meanwhile is kept and ``FileExistsError`` is raised.
     Without ``expected`` the identity is taken now. CLI and MCP supply an
     ExportRecord to require a matching digest as well as filesystem identity.
+    The replaced file is never deleted or written over: it is renamed (the same
+    file, with anything written to it meanwhile) into ``.doc2md-replaced/``
+    beside the output under a dated name, which ``record.backup`` reports.
 
     The file is written in full in a private stage folder beside the output,
     flushed to disk and hashed there. Bytes are never written under the final
@@ -113,19 +138,20 @@ def publish_output(source, target, content, output_format="markdown", *, overwri
     elif not hasattr(content, "iter_markdown"):
         raise ValueError("Conversion produced no content")
     target.parent.mkdir(parents=True, exist_ok=True)
+    check_name(target.parent, target.name)
+    _report(recover(target.parent))   # a placeholder a killed publish left must not block this name
     if overwrite:
         require_replaceable(target)
-        if expected is not None and record is not None and not record.matches(target):
+        if (expected is not None and record is not None and os.path.lexists(target)
+                and not record.matches(target)):
             raise FileExistsError(errno.EEXIST, "Not an unmodified doc2md export", str(target))
     elif not unique and os.path.lexists(target):
         raise FileExistsError(errno.EEXIST, "Output exists", str(target))
     stage = _Stage.create(target.parent)
     try:
         staged = stage / (".new-" + target.name)
-        _write_output(staged, content, output_format)
-        digest = _file_sha256(staged)
-        if digest is None:
-            raise OSError(errno.EIO, "The staged output could not be verified", str(staged))
+        digest = _write_stage(staged, content, output_format)
+        stage.keep(staged, digest)
         if record is not None:
             record.digest = digest
         with destination_lock(target.parent):
@@ -419,12 +445,20 @@ class destination_lock:
 # Everything is published by a single rename of a complete, verified file or
 # folder that never replaces anything. Where the filesystem has an exclusive
 # rename (renamex_np RENAME_EXCL on macOS, renameat2 RENAME_NOREPLACE on Linux)
-# that is used. Where it does not (exFAT, some SMB shares), the final name is
-# first claimed with an empty placeholder created exclusively (an O_EXCL file,
-# or mkdir for a folder), recorded in the stage's journal, and, still under the
-# publish lock, checked to be that same empty placeholder just before the
-# finished file is renamed over it. rename() of a folder onto a non-empty folder
-# fails, so a folder placeholder someone has put a file into is never replaced.
+# that is used. Where it does not (exFAT, some SMB shares), the intent to claim
+# the final name is first journaled in the stage, then the name is claimed
+# with an empty placeholder created exclusively (an O_EXCL file, or mkdir for
+# a folder) and, still under the publish lock, checked to be that same empty
+# placeholder just before the finished file is renamed over it. rename() of a
+# folder onto a non-empty folder fails, so a folder placeholder someone has put
+# a file into is never replaced. A sweep after a kill removes a journaled
+# placeholder only while it is still an empty file or folder.
+#
+# Accepted residual risk: such filesystems have no atomic no-replace rename, so
+# a program other than doc2md that writes into that exact zero-byte placeholder
+# in the microseconds between the recheck and the rename can lose its bytes. No
+# POSIX call closes that window; refusing exFAT would break external drives.
+# See the README ("External drives").
 
 _RENAME_UNSUPPORTED = {errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS}
 
@@ -462,13 +496,17 @@ def _install(stage, source, target, directory=False):
     """Move ``source`` to ``target`` with one rename, never replacing anything.
 
     Raises FileExistsError if ``target`` exists (or appears). The caller
-    holds the destination lock; ``target`` is in the stage's parent folder.
+    holds the destination lock; ``target`` is in the stage's parent folder
+    or its ``.doc2md-replaced/``.
     """
     target = Path(target)
     if _rename_noreplace(source, target):
         return
-    # Claim the name: the intent is journaled first, then the placeholder's identity.
-    stage.note(placeholder={"name": target.name, "directory": directory})
+    folder = stage.path.parent
+    # Journaled before the placeholder exists: a kill right after the create leaves a
+    # placeholder the next sweep recognises.
+    stage.note(placeholder={"path": os.path.relpath(target, folder), "source": os.path.relpath(source, folder),
+                            "directory": directory, "pid": os.getpid(), "token": stage.token})
     try:
         if directory:
             os.mkdir(target, 0o700)
@@ -477,9 +515,9 @@ def _install(stage, source, target, directory=False):
     except FileExistsError:
         stage.note(placeholder=None)
         raise
-    claimed = list(file_identity(target))
-    stage.note(placeholder={"name": target.name, "directory": directory, "identity": claimed})
+    claimed = file_identity(target)
     try:
+        # The recheck under the lock (see the residual risk above).
         if not _placeholder_intact(target, claimed, directory):
             raise FileExistsError(errno.EEXIST, "Output appeared while publishing", str(target))
         try:
@@ -497,18 +535,7 @@ def _install(stage, source, target, directory=False):
 
 def _placeholder_intact(target, claimed, directory):
     """True if ``target`` is still the empty placeholder with identity ``claimed``."""
-    try:
-        info = os.lstat(target)
-    except FileNotFoundError:
-        return False
-    if [info.st_dev, info.st_ino] != list(claimed):
-        return False
-    if directory:
-        try:
-            return stat.S_ISDIR(info.st_mode) and not os.listdir(target)
-        except OSError:
-            return False
-    return stat.S_ISREG(info.st_mode) and info.st_size == 0
+    return file_identity(target) == tuple(claimed) and _empty_entry(target, directory)
 
 
 def _drop_placeholder(target, claimed, directory):
@@ -522,72 +549,78 @@ def _drop_placeholder(target, claimed, directory):
     return True
 
 
-def _replace_verified(staged, target, expected, stage, record=None, digest=None):
+def _empty_entry(path, directory):
+    """True if ``path`` is an empty folder (``directory``) or a zero-byte regular file."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if directory:
+        try:
+            return stat.S_ISDIR(info.st_mode) and not os.listdir(path)
+        except OSError:
+            return False
+    return stat.S_ISREG(info.st_mode) and info.st_size == 0
+
+
+REPLACED_FOLDER = ".doc2md-replaced"
+
+
+def _replace_verified(staged, target, expected, stage, record=None):
     """Replace ``target`` with ``staged`` only if it is still ``expected``.
 
-    The current file is renamed into the private stage (atomic) and checked
-    there; anything other than the expected file is put back. The new file is
-    then installed under the free name. The predecessor is deleted only once
-    the installed file has the staged digest, and only if it still has the
-    bytes that were checked when it was hashed again just before deletion: a
-    fresh mismatch always wins, and the file is put back beside the output
-    (numbered) and reported. If this process dies first, the next publish's
-    sweep makes the same decision from the stage's journal.
+    With a ``record``, the file must also still have the recorded digest.
+    Anything else is refused and left where it is. The previous file is never
+    deleted or written over: it is renamed (the same file, with anything an
+    open editor writes to it later) into ``.doc2md-replaced/`` beside the
+    output under a dated name, then the new file is installed under the free
+    name. ``record.backup`` names the backup. Returns it (None if nothing was
+    there to replace).
     """
-    if expected is None:
+    target = Path(target)
+    if expected is None or not os.path.lexists(target):
+        # Nothing was there, or what was there is gone: the new file is created exclusively.
         try:
             _install(stage, staged, target)
         except FileExistsError:
             raise FileExistsError(errno.EEXIST, "Output changed during conversion", str(target)) from None
-        return
-    target = Path(target)
-    if digest is None:
-        digest = _file_sha256(staged)
+        return None
     prior = record.prior if record is not None and isinstance(record.prior, str) else None
-    if prior is not None and not re.fullmatch(r"[0-9a-f]{64}", prior):
-        prior = None
-    aside = stage / _ASIDE
-    stage.note(replacing={"name": target.name, "prior": prior, "new": digest})
-    try:
-        os.rename(target, aside)
-    except FileNotFoundError:
-        raise FileExistsError(errno.EEXIST, "Output changed during conversion", str(target)) from None
-    seen = _snapshot(aside)
-    if (seen is None or seen[0] != tuple(expected)
-            or (record is not None and seen[1] != prior)):
-        _restore(stage, aside, target)
-        stage.note(replacing=None)
+    seen = _snapshot(target)
+    if seen is None or seen[0] != tuple(expected) or (record is not None and seen[1] != prior):
         raise FileExistsError(errno.EEXIST, "Output changed during conversion", str(target))
-    stage.note(replacing={"name": target.name, "prior": prior, "new": digest, "seen": seen[1]})
+    backup = _back_up(stage, target)
+    if record is not None:
+        record.backup = backup
+    if file_identity(backup) != tuple(expected):
+        # Swapped in the instant between the check and the rename: kept in the backup
+        # folder, and nothing is installed.
+        raise FileExistsError(errno.EEXIST, "Output changed during conversion; the file found at the output "
+                              f"name was moved to {backup}", str(target))
     try:
         _install(stage, staged, target)
-    except BaseException:
-        _restore(stage, aside, target)
-        stage.note(replacing=None)
-        raise
-    kept = _retire(stage, aside, target, seen[1], digest)
-    stage.note(replacing=None)
-    if kept is not None:
-        _report([kept])
+    except FileExistsError:
+        raise FileExistsError(errno.EEXIST, "Output appeared while publishing; the previous export is "
+                              f"in {backup}", str(target)) from None
+    _log.info("Moved the previous %s to %s", target.name, backup)
+    return backup
 
 
-def _retire(stage, aside, target, old, new):
-    """Delete the moved-aside predecessor if the replacement verifies and it is unchanged.
-
-    Returns None if deleted, else where it was put back.
-    """
-    if _file_sha256(target) == new and _file_sha256(aside) == old:
-        os.unlink(aside)
-        return None
-    return _restore(stage, aside, target)
-
-
-def _restore(stage, path, target):
-    """Put ``path`` back at ``target``, or the first free numbered name beside it. Never replaces."""
-    directory = stat.S_ISDIR(os.lstat(path).st_mode)
-    for candidate in numbered_paths(Path(target)):
+def _back_up(stage, target):
+    """Rename ``target`` into ``.doc2md-replaced/`` beside it under a dated, unique name."""
+    folder = target.parent / REPLACED_FOLDER
+    try:
+        os.mkdir(folder, 0o700)
+    except FileExistsError:
+        pass
+    info = os.lstat(folder)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        raise FileExistsError(errno.EEXIST, "The backup folder is not a folder of yours; the export was kept",
+                              str(folder))
+    stamp = datetime.datetime.now().strftime("%Y-%m-%dT%H%M%S")
+    for candidate in numbered_paths(folder / f"{target.stem}.replaced-{stamp}{target.suffix}"):
         try:
-            _install(stage, path, candidate, directory)
+            _install(stage, target, candidate)
             return candidate
         except FileExistsError:
             continue
@@ -612,20 +645,20 @@ def _snapshot(path):
 # A stage is ``.doc2md-stage-<32 hex>`` beside the output, holding a ``.lock``
 # whose JSON repeats that token and names the owning process, and a
 # ``.journal`` of what the publisher is doing. Only folders that match both
-# are ever cleaned, and inside them only what doc2md writes: ``.new-*``
-# (a staged file), ``set/`` (a staged volume folder, with the names the journal
-# lists), ``.journal``, ``.lock`` and macOS ``._`` companions of those. The
-# journal also records a name claimed with a placeholder (removed only while
-# it is still that empty placeholder) and a file moved aside to be replaced
-# (``.replaced``: deleted only if the replacement verifies and it still has
-# the bytes that were checked; otherwise put back beside the output and
-# reported). Anything else keeps the stage in place.
+# are ever cleaned. The journal records the SHA-256 of every file written in
+# the stage (``.new-<name>``, ``set/<name>``) once it is complete, and a name
+# being claimed with a placeholder. Cleaning deletes a file only if the journal
+# has its digest and the file still has those bytes; it removes a journaled
+# placeholder only while it is still an empty file or folder. Nothing is ever
+# deleted by name or prefix alone. A stage left holding anything else stays
+# where it is and is reported once (the journal marks it ``kept``), not retried
+# at every publish; it is removed later only if what is left is doc2md's own.
 
 _STAGE_PREFIX = ".doc2md-stage-"
 _STAGE_NAME = re.compile(r"\.doc2md-stage-([0-9a-f]{32})")
-_ASIDE = ".replaced"
 _SET_DIR = "set"
 _JOURNAL = ".journal"
+_APPLEDOUBLE = b"\x00\x05\x16\x07"
 
 
 class _Stage:
@@ -655,26 +688,35 @@ class _Stage:
                 self.journal.pop(key, None)
             else:
                 self.journal[key] = value
-        staged = self.path / (_JOURNAL + ".new")
-        with open(staged, "w", encoding="utf-8") as stream:
-            json.dump(self.journal, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(staged, self.path / _JOURNAL)
+        _write_journal(self.path, self.journal)
+
+    def keep(self, path, digest):
+        """Journal the digest of a complete file written in this stage."""
+        files = dict(self.journal.get("files") or {})
+        files[os.path.relpath(path, self.path)] = digest
+        self.note(files=files)
 
     def cleanup(self):
-        """Remove this stage. Anything still to put back is handled under the publish lock."""
+        """Remove this stage. A placeholder still journaled is handled under the publish lock."""
         try:
-            if (self.journal.get("placeholder") or self.journal.get("replacing")
-                    or os.path.lexists(self.path / _ASIDE)):
+            if self.journal.get("placeholder"):
                 try:
                     with destination_lock(self.path.parent):
-                        return _clean_stage(self.path, self)
+                        return _finish_stage(self.path)
                 except OSError:
                     return [self.path]   # left as it is; the next publish's sweep finishes it
-            return _clean_stage(self.path, self)
+            return _finish_stage(self.path)
         finally:
             os.close(self.lock)
+
+
+def _write_journal(stage, journal):
+    staged = stage / (_JOURNAL + ".new")
+    with open(staged, "w", encoding="utf-8") as stream:
+        json.dump(journal, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(staged, stage / _JOURNAL)
 
 
 def _stage_owner(stage):
@@ -701,6 +743,19 @@ def _plain_name(name):
     return isinstance(name, str) and name not in ("", ".", "..") and Path(name).name == name
 
 
+def _journaled(base, relative, first=()):
+    """``base / relative`` if ``relative`` is a plain name, or ``<one of first>/<plain name>``; else None."""
+    if not isinstance(relative, str):
+        return None
+    parts = relative.split("/")
+    if len(parts) == 1 and _plain_name(parts[0]):
+        return base / parts[0]
+    if len(parts) == 2 and _plain_name(parts[1]) and any(
+            parts[0] == f if isinstance(f, str) else f.fullmatch(parts[0]) for f in first):
+        return base / parts[0] / parts[1]
+    return None
+
+
 def _load_journal(stage):
     loaded = _read_regular(stage / _JOURNAL, 1 << 20)
     if loaded is None:
@@ -712,107 +767,96 @@ def _load_journal(stage):
     return journal if isinstance(journal, dict) else {}
 
 
-def _companion(name, ours):
-    """True for macOS's ``._name`` companion of a file doc2md wrote."""
-    return name.startswith("._") and (name[2:] in ours or name[2:].startswith(".new-"))
+def _is_appledouble(path):
+    """True for a macOS ``._name`` metadata file (exFAT keeps extended attributes in them)."""
+    if not path.name.startswith("._"):
+        return False
+    loaded = _read_regular(path, 1 << 20)
+    return loaded is not None and loaded[0][:4] == _APPLEDOUBLE
 
 
-def _clean_stage(stage, live):
-    """Finish or undo what a stage's journal records, then remove doc2md's own files.
+def _finish_stage(stage):
+    """Undo a journaled placeholder, then delete the files whose digest the journal recorded
+    and that still have those bytes. Returns paths kept for a person to review.
 
-    ``live`` is the caller's own stage (placeholders it needs are journaled
-    there). Returns paths kept for a person to review. Never deletes
-    recursively and never deletes anything it cannot identify; the folder
-    stays while anything else is left in it.
+    Never deletes recursively and never deletes anything by name alone: the
+    stage folder is removed only once nothing but its ``.lock`` and
+    ``.journal`` (and their macOS ``._`` metadata files) is left in it.
+    Otherwise it stays, is reported once, and is marked ``kept``.
     """
     kept = []
     journal = _load_journal(stage)
     folder = stage.parent
 
     held = journal.get("placeholder")
-    if isinstance(held, dict) and _plain_name(held.get("name")):
-        target, claimed, directory = folder / held["name"], held.get("identity"), bool(held.get("directory"))
-        if isinstance(claimed, list) and len(claimed) == 2:
-            if not _drop_placeholder(target, claimed, directory) and file_identity(target) == tuple(claimed):
-                kept.append(target)   # our placeholder, but no longer empty: left for review
-        elif _empty_entry(target, directory):
-            kept.append(target)   # killed before its identity was recorded: cannot prove it is ours
+    if isinstance(held, dict):
+        target = _journaled(folder, held.get("path"), (REPLACED_FOLDER,))
+        source = _journaled(folder, held.get("source"), (_STAGE_NAME, REPLACED_FOLDER))
+        directory = bool(held.get("directory"))
+        if target is not None:
+            if _empty_entry(target, directory):
+                try:
+                    os.rmdir(target) if directory else os.unlink(target)
+                except OSError:
+                    kept.append(target)
+            elif os.path.lexists(target) and (source is None or os.path.lexists(source)):
+                kept.append(target)   # the name was claimed, then someone else wrote into it
 
-    aside = stage / _ASIDE
-    replacing = journal.get("replacing")
-    if _is_regular(aside):
-        if isinstance(replacing, dict) and _plain_name(replacing.get("name")):
-            target = folder / replacing["name"]
-            old = replacing.get("seen") or replacing.get("prior")
-            if replacing.get("new") and old:
-                restored = _retire(live, aside, target, old, replacing["new"])
-            else:
-                restored = _restore(live, aside, target)   # never verified: back where it was
-            if restored is not None and (restored != target or _file_sha256(restored) != old):
-                kept.append(restored)
-        else:
-            kept.append(aside)
-
+    files = journal.get("files")
+    for relative, digest in (files.items() if isinstance(files, dict) else ()):
+        path = _journaled(stage, relative, (_SET_DIR,))
+        if path is not None and isinstance(digest, str) and _file_sha256(path) == digest:
+            os.unlink(path)
     built = stage / _SET_DIR
-    if os.path.lexists(built):
-        names = journal.get("set")
-        if not (isinstance(names, list) and _remove_listed(built, {n for n in names if _plain_name(n)})):
-            kept.append(built)
-
-    try:
-        names = os.listdir(stage)
-    except OSError:
-        return kept
-    ours = {".lock", _JOURNAL, _JOURNAL + ".new", _ASIDE, _SET_DIR}
-    for name in names:
-        if (name.startswith(".new-") or name in (_JOURNAL, _JOURNAL + ".new")) and _is_regular(stage / name):
-            os.unlink(stage / name)
-    try:
-        left = os.listdir(stage)
-    except OSError:
-        return kept
-    if all(name == ".lock" or _companion(name, ours) for name in left) and all(
-            _is_regular(stage / name) for name in left):
-        for name in sorted(left, key=lambda n: n == ".lock"):   # .lock last
+    if os.path.lexists(built) and _only_metadata(built, ()):
+        try:
+            built.rmdir()
+        except OSError:
+            pass
+    if _only_metadata(stage, (".lock", _JOURNAL)):
+        for name in sorted(os.listdir(stage), key=lambda n: (n == ".lock", n == _JOURNAL)):   # .lock last
             (stage / name).unlink(missing_ok=True)
         try:
             stage.rmdir()
         except OSError:
             pass
+        return kept
+    if not journal.get("kept"):
+        kept.append(stage)
+        try:
+            _write_journal(stage, dict(journal, kept=True, placeholder=None))
+        except OSError:
+            pass
     return kept
 
 
-def _empty_entry(path, directory):
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        return False
-    if directory:
-        try:
-            return stat.S_ISDIR(info.st_mode) and not os.listdir(path)
-        except OSError:
-            return False
-    return stat.S_ISREG(info.st_mode) and info.st_size == 0
-
-
-def _remove_listed(folder, names):
-    """Remove ``folder`` if it holds only regular files named in ``names`` (or their ``._``
-    companions). Otherwise touch nothing and return False."""
+def _only_metadata(folder, ours):
+    """True if ``folder`` holds nothing but regular files named in ``ours`` and macOS ``._`` files."""
     try:
         if not stat.S_ISDIR(os.lstat(folder).st_mode):
             return False
-        entries = os.listdir(folder)
+        names = os.listdir(folder)
     except OSError:
         return False
-    if not all((name in names or _companion(name, names)) and _is_regular(folder / name) for name in entries):
+    if not all(name in ours or _is_appledouble(folder / name) for name in names):
         return False
-    for name in entries:
-        (folder / name).unlink(missing_ok=True)
-    try:
-        folder.rmdir()
-    except OSError:
+    if not all(_is_regular(folder / name) for name in names):
         return False
+    for name in names:   # the metadata files go first, so the folder can be removed
+        if name not in ours:
+            (folder / name).unlink(missing_ok=True)
     return True
+
+
+def recover(folder):
+    """Clean what killed publishes left beside outputs in ``folder``. Returns paths kept for review."""
+    try:
+        if not any(name.startswith(_STAGE_PREFIX) for name in os.listdir(folder)):
+            return []
+    except OSError:
+        return []
+    with destination_lock(folder):
+        return _sweep_stages(folder, None)
 
 
 def _sweep_stages(folder, live):
@@ -824,7 +868,7 @@ def _sweep_stages(folder, live):
         return kept
     for name in names:
         stage = Path(folder) / name
-        if stage == live.path:
+        if live is not None and stage == live.path:
             continue
         found = _stage_owner(stage)
         if found is None:
@@ -832,7 +876,7 @@ def _sweep_stages(folder, live):
             continue   # otherwise not doc2md's: never touched
         if not _lock_is_stale(found):
             continue   # a live publish
-        kept.extend(_clean_stage(stage, live))
+        kept.extend(_finish_stage(stage))
     return kept
 
 
@@ -1076,17 +1120,20 @@ def publish_volumes(source, target, body, split_pages, output_format="markdown",
     names = volume_names(target.stem, len(volumes), target.suffix)
     index_name = f"{target.stem}.index{target.suffix}"
     planned = volume_folder(target)
-    recovered = []
+    for name in (planned.name, index_name, names[-1]):
+        check_name(target.parent, name)
+    recovered = recover(target.parent)
     stage = _Stage.create(target.parent)
     try:
         built = stage / _SET_DIR
-        stage.note(set=[index_name, *names])
         os.mkdir(built)
         digests = {}
         for name, volume in zip(names, volumes):
             digests[name] = _write_stage(built / name, VolumeContent(body, volume, len(volumes)))
+            stage.keep(built / name, digests[name])
         index_text = _sealed(body.index_markdown(volumes, names, split_pages), dict(digests))
         digests[index_name] = _write_stage(built / index_name, index_text)
+        stage.keep(built / index_name, digests[index_name])
         # Every file is checked again in the stage, after it reached the disk.
         for name, digest in digests.items():
             if _file_sha256(built / name) != digest:
@@ -1115,12 +1162,16 @@ def publish_volumes(source, target, body, split_pages, output_format="markdown",
         _report(kept)
 
 
-def _write_stage(path, content):
-    """Write Markdown ``content`` to the private ``path``, synced; return its SHA-256."""
-    _write_output(path, content, "markdown")
+def _write_stage(path, content, output_format="markdown"):
+    """Write ``content`` to the private stage file ``path``, synced; return its SHA-256."""
+    try:
+        _write_output(path, content, output_format)
+    except BaseException:
+        Path(path).unlink(missing_ok=True)   # this process's own half-written file
+        raise
     digest = _file_sha256(path)
     if digest is None:
-        raise OSError(errno.EIO, "A staged volume could not be read back", str(path))
+        raise OSError(errno.EIO, "A staged file could not be read back", str(path))
     return digest
 
 

@@ -214,13 +214,18 @@ def _finish_convert(args, result, target, expected, record):
             else:
                 written = publish_output(args.file, target, result.body, args.format,
                                          overwrite=args.overwrite, expected=expected, record=record)
+                if record.backup:
+                    print(f"Moved the previous {target.name} to {record.backup}; doc2md never deletes it.",
+                          file=sys.stderr)
                 try:
                     record_exports(target.parent, {target.name: record.digest})
                 except OSError:
                     print(f"Warning: could not update {MANIFEST}", file=sys.stderr)
         except FileExistsError:
             if args.overwrite:
-                return _error(f"{target} changed during conversion or is not an unmodified doc2md export; kept it.")
+                kept = f" The previous export is in {record.backup}." if record.backup else ""
+                return _error(f"{target} changed during conversion or is not an unmodified doc2md export; "
+                              f"kept it.{kept}")
             return _error(f"{target} exists. Use --overwrite only for unmodified doc2md exports.")
         except (OSError, ValueError) as error:
             return _error(str(error))
@@ -231,6 +236,8 @@ def _finish_convert(args, result, target, expected, record):
         data["output"] = str(written) if written else None
         if volumes:
             data["volumes"] = [str(path) for path in volumes["volumes"]]
+        replaced = volumes["replaced"] if volumes else (record.backup if record is not None else None)
+        data["backup"] = str(replaced) if replaced else None
         print(json.dumps(data, ensure_ascii=False))
     elif written is None:
         if args.format != "markdown":

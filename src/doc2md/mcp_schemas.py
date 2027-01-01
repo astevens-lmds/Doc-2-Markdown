@@ -138,6 +138,7 @@ class Warning(Model):
     page: int | None = None
     bbox: list[float] | None = None
     text: str | None = None
+    path: str | None = None   # RECOVERED_FILE: a kept file, or where a replaced export was moved
 
 
 class Findings(Model):

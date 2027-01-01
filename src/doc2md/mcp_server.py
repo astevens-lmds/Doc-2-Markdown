@@ -117,6 +117,9 @@ class Service:
                     entry["output_path"] = _display_path(entry["output_path"])
                 if entry.get("volumes"):
                     entry["volumes"] = [_display_path(v) for v in entry["volumes"]]
+                if entry.get("warnings"):
+                    entry["warnings"] = [dict(w, path=_display_path(w["path"])) if w.get("path") else w
+                                         for w in entry["warnings"]]
                 source_id = items[i].get("source_id") or opaque(items[i]["source"])
                 data["files"].append(dict(file_index=i, source_id=source_id, **entry))
             if offset + limit < len(items):
