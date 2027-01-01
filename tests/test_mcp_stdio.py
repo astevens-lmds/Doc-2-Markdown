@@ -285,8 +285,12 @@ def test_document_overwrite_requires_export_digest(tmp_path, name, fmt):
         client.call("convert_document", path=source.name, output=output)
         before = target.read_bytes()
         source.write_text("synthetic replacement")
-        client.call("convert_document", path=source.name, output=output)
+        replaced = client.call("convert_document", path=source.name, output=output)
         assert target.read_bytes() != before
+        # The previous export is moved into .doc2md-replaced/, never deleted, and the result says where.
+        [backup] = (root / ".doc2md-replaced").iterdir()
+        assert backup.read_bytes() == before
+        assert {"code": "RECOVERED_FILE", "path": str(backup)} in replaced["files"][0]["warnings"]
         target.write_bytes(b"edited by hand")
         client.call("convert_document", path=source.name, output=output, error="OUTPUT_EXISTS")
         assert target.read_bytes() == b"edited by hand"
@@ -469,7 +473,7 @@ def test_resume_after_sigkill_reuses_page_checkpoints(tmp_path):
     _record(root / "record.pdf", 300)
     pages = tmp_path / "data/.doc2md-mcp/pages"
     with session(tmp_path, DOC2MD_MAX_PAGE_WORKERS="1") as client:
-        data = client.call("convert_document", path="record.pdf", 
+        data = client.call("convert_document", path="record.pdf",
                            output={"path": "resumed.md"}, wait_seconds=0)
         deadline = time.monotonic() + 60
         while len(list(pages.glob("*/*/w*.json"))) < 2 and time.monotonic() < deadline:
@@ -483,7 +487,7 @@ def test_resume_after_sigkill_reuses_page_checkpoints(tmp_path):
         done = client.wait(data["job_id"])
         assert done["status"] == "done", done
         assert not list(pages.glob("*/*/w*.json"))  # cleaned on success
-        fresh = client.wait(client.call("convert_document", path="record.pdf", 
+        fresh = client.wait(client.call("convert_document", path="record.pdf",
                                         output={"path": "fresh.md"}, wait_seconds=0)["job_id"])
         assert fresh["status"] == "done"
         assert done["files"][0]["page_counts"] == {"ok": 300, "blank": 0, "failed": 0, "skipped": 0}
@@ -495,9 +499,9 @@ def test_split_volumes_and_segmented_reads(tmp_path):
     root.mkdir()
     _record(root / "record.pdf", 230)
     with session(tmp_path) as client:
-        client.call("convert_document", path="record.pdf", 
+        client.call("convert_document", path="record.pdf",
                     output={"path": "record.md", "split_pages": 100, "format": "docx"}, error="INVALID_OPTIONS")
-        data = client.call("convert_document", path="record.pdf", 
+        data = client.call("convert_document", path="record.pdf",
                            output={"dir": "vols", "split_pages": 100}, wait_seconds=0)
         done = client.wait(data["job_id"])
         assert done["status"] == "done"

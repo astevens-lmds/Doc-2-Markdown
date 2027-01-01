@@ -728,13 +728,13 @@ def test_resume_retries_forced_ocr_that_failed_behind_usable_text(tmp_path, monk
     first.body.keep()   # not published: the checkpoints stay for a resume
     (key,) = store.keys()
     saved = json.loads((tmp_path / "pages" / key / "w000001-000002.json").read_text())
-    assert all(page.get("r") is True for page in saved["pages"])
 
     # Tesseract restored: the resume must redo those pages and equal a fresh run.
     monkeypatch.undo()
     resumed = doc2md.convert(path, options, execution=execution)
-    assert resumed.markdown == fresh.markdown
+    assert resumed.markdown == fresh.markdown   # b09eb9a: the text-layer fallback, reused
     assert not [w for w in resumed.warnings if "local OCR failed" in w]
+    assert all(page.get("r") is True for page in saved["pages"])   # the persisted retry flag
     resumed.release()
     fresh.release()
 

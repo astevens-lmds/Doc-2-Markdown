@@ -306,26 +306,36 @@ def test_overwrite_still_replaces_the_checked_file(tmp_path, capsys):
     target = tmp_path / "out" / "note.md"
     target.parent.mkdir()
     assert run(capsys, "convert", source, "-o", target)[0] == 0
-    code, _, _ = run(capsys, "convert", source, "-o", target, "--overwrite")
+    first = target.read_text()
+    code, _, err = run(capsys, "convert", source, "-o", target, "--overwrite")
     assert code == 0 and "Telephone note" in target.read_text()
-    assert sorted(p.name for p in target.parent.iterdir()) == [".doc2md-exports.json", "note.md"]
+    assert sorted(p.name for p in target.parent.iterdir()) == [".doc2md-exports.json", ".doc2md-replaced", "note.md"]
+    [backup] = (target.parent / ".doc2md-replaced").iterdir()   # the previous export, never deleted
+    assert backup.read_text() == first and backup.name.startswith("note.replaced-20")
+    assert f"Moved the previous note.md to {backup}" in err
 
 
 def test_edit_during_publication_keeps_same_inode(tmp_path, capsys, monkeypatch):
+    """An edit saved after the export was verified, just before it is moved aside, moves with
+    the file (the same inode) into .doc2md-replaced/."""
     from doc2md import export
     source = build("note_txt", tmp_path / "in")
     target = tmp_path / "note.md"
     assert run(capsys, "convert", source, "-o", target)[0] == 0
-    rename = os.rename
+    inode = target.stat().st_ino
+    install = export._install
 
-    def edit(src, dst, *args, **kwargs):
+    def edit(stage, src, dst, *args, **kwargs):
         if Path(src) == target:
-            target.write_text("late edit")
-        return rename(src, dst, *args, **kwargs)
+            with open(target, "a") as stream:
+                stream.write("late edit")
+        return install(stage, src, dst, *args, **kwargs)
 
-    monkeypatch.setattr(export.os, "rename", edit)
-    assert run(capsys, "convert", source, "-o", target, "--overwrite")[0] == 1
-    assert target.read_text() == "late edit"
+    monkeypatch.setattr(export, "_install", edit)
+    assert run(capsys, "convert", source, "-o", target, "--overwrite")[0] == 0
+    [backup] = (tmp_path / ".doc2md-replaced").iterdir()
+    assert backup.stat().st_ino == inode and backup.read_text().endswith("late edit")
+    assert "late edit" not in target.read_text()
 
 
 # --- PR #12 review, blocker 3: every page failed is a failure, never a partial -------

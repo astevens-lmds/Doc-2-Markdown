@@ -170,11 +170,8 @@ def test_killed_split_overwrite_never_shows_a_mixed_or_partial_set(tmp_path, fal
         assert not stages(out), (kill_after, os.listdir(out))   # swept: only doc2md's own files were in it
         found = {}
         for folder in sets(out):
-            if folder.is_dir() and not [n for n in os.listdir(folder) if not n.startswith("._")]:
-                # A placeholder whose identity was never recorded (killed right after mkdir).
-                assert str(folder.name) in reported, (kill_after, folder)
-                folder.rmdir()
-                continue
+            # A placeholder (killed right after mkdir) is journaled first, so the sweep removed it.
+            assert [n for n in os.listdir(folder) if not n.startswith("._")], (kill_after, folder, reported)
             found.setdefault(complete_generation(folder), []).append(folder.name)
         assert len(found.get("Original", [])) == 1, (kill_after, found)   # the previous set is never lost
         assert len(found.get("Revised", [])) <= 1, (kill_after, found)
@@ -205,49 +202,64 @@ def test_killed_split_overwrite_never_shows_a_mixed_or_partial_set(tmp_path, fal
     assert "ok 7, blank 0, failed 0" in published["index"].read_text()
 
 
+def backups(out):
+    folder = out / export.REPLACED_FOLDER
+    return sorted(p for p in folder.iterdir() if not p.name.startswith("._")) if folder.exists() else []
+
+
+def everything(out):
+    """Every regular file under ``out`` that a person would see (not ._ metadata), with its text."""
+    return {str(p.relative_to(out)): p.read_text() for p in out.rglob("*")
+            if p.is_file() and not p.name.startswith("._") and ".doc2md-" not in p.name}
+
+
 @FORK
 @pytest.mark.parametrize("fallback", [False, True], ids=["native", "exfat-fallback"])
 def test_killed_single_file_overwrite_never_exposes_a_truncated_file(tmp_path, fallback, caplog, monkeypatch):
-    """Review 3, blocker 2: replace a 260,000-byte export with 250,000 bytes, kill at every
-    step, then an unrelated publish. note.md is the old bytes, the new bytes or (killed right
-    after claiming the name) an empty placeholder that is reported; the old bytes are never
-    lost unless the complete new file is in place."""
+    """Review 3, blocker 2, and review 4, blockers 1 and 2: replace a 260,000-byte export with
+    250,000 bytes, kill at every step, then an unrelated publish and a retry. note.md is the old
+    bytes, the new bytes or absent, never a zero-byte placeholder; the old bytes are always at
+    note.md or in .doc2md-replaced/; and the retry always publishes the new bytes at note.md.
+    Nothing is reset by hand between rounds: the next round overwrites with doc2md itself."""
     monkeypatch.setattr(export, "ABANDONED_AGE", 0.0, raising=False)
     out = tmp_path / "out"
     out.mkdir()
     source = tmp_path / "note.txt"
     source.write_text("x")
     old, new = ("A" * 259_999) + "\n", ("B" * 249_999) + "\n"
-    record = export.ExportRecord()
-    publish_output(source, out / "note.md", old, record=record)
+    current = export.ExportRecord()
+    publish_output(source, out / "note.md", old, record=current)
     kill_after, finished = 1, False
     while not finished:
         expected = export.file_identity(out / "note.md")
-        proof = export.ExportRecord(record.digest)
+        proof = export.ExportRecord(current.digest)
         code = run_killed(lambda: publish_output(source, out / "note.md", new, overwrite=True,
                                                  expected=expected, record=proof), kill_after, fallback)
         assert code in (0, 9), code
         finished = code == 0
-        with caplog.at_level("WARNING", logger="doc2md.export"):
-            caplog.clear()
-            unrelated_publish(out, tmp_path)
-        assert not stages(out), kill_after
-        contents = {p.name: p.read_text() for p in out.glob("note*.md")}   # glob skips ._ names
-        assert all(text in (old, new, "") for text in contents.values()), (kill_after, {
-            k: len(v) for k, v in contents.items()})
-        if contents.get("note.md") != new:
-            assert old in contents.values(), (kill_after, list(contents))
-        for name, text in contents.items():
-            if text == "":
-                assert name in caplog.text, (kill_after, caplog.text)
-        # Reset: the old export back at note.md.
-        for p in out.glob("note*.md"):
-            p.unlink()
+        unrelated_publish(out, tmp_path)
+        assert not stages(out), (kill_after, os.listdir(out))
+        files = everything(out)
+        assert all(text in (old, new, "unrelated synthetic note\n") for text in files.values()), (kill_after, {
+            k: len(v) for k, v in files.items()})
+        assert files.get("note.md") in (old, new, None), kill_after
+        assert old in files.values(), (kill_after, list(files))   # never lost
+        # The retry, as the CLI runs it: the record of whatever doc2md export is at note.md now.
+        there = files.get("note.md")
+        retry = export.ExportRecord(export._file_sha256(out / "note.md") if there else None)
+        assert publish_output(source, out / "note.md", new, overwrite=True,
+                              expected=export.file_identity(out / "note.md"), record=retry) == out / "note.md"
+        assert (out / "note.md").read_text() == new, kill_after
+        # Next round: doc2md itself puts the old export back (the new one goes to the backups).
+        restore = export.ExportRecord(retry.digest)
+        publish_output(source, out / "note.md", old, overwrite=True,
+                       expected=export.file_identity(out / "note.md"), record=restore)
+        current = restore
         for p in out.glob("other*.md"):
             p.unlink()
-        publish_output(source, out / "note.md", old)
         kill_after += 1
     assert kill_after > 3
+    assert not [p for p in out.rglob("*") if p.is_file() and p.stat().st_size == 0]   # no placeholder left
     print(f"single-file overwrite ({'fallback' if fallback else 'native'}): killed at {kill_after - 2} points")
 
 
@@ -351,43 +363,28 @@ def test_retry_after_a_kill_during_volume_staging_on_exfat_publishes_a_fresh_fol
     result.release()
     assert published["folder"] == out / "record.volumes"
     assert complete_generation(published["folder"]) == "Original"
-    assert not stages(out)                     # the dead stage held only doc2md's files: swept
+    # Review 4, blocker 3: the short volume was never journaled with a digest, so it is not
+    # provably doc2md's finished file. It stays in the stage, which is reported once and kept.
+    [stage] = stages(out)
+    assert stage in published["recovered"]
+    assert (stage / "set" / "record.vol01.md").read_bytes().startswith(b"[[PAGE_START: 1]]\nxxxx")
+    again = publish_volumes(source, out / "record.md", converted(source).body, 2)
+    assert stage not in again["recovered"] and stages(out) == [stage]   # reported once, not retried
 
 
 # -- recovery and rollback never destroy intervening edits (review 3, blocker 3) ----------
 
-def test_put_back_never_replaces_a_file_created_at_the_numbered_name(tmp_path, monkeypatch):
-    """(a) exFAT: recovery put a moved-aside edit back with an existence check, then rename;
-    a second process created ``name (2)`` in between and lost its file."""
+def test_a_refused_install_leaves_the_previous_export_in_the_backup_folder(tmp_path, monkeypatch):
+    """Review 4, blocker 1b: nothing is ever put back over a name. If the output name is taken
+    between the move aside and the install, the new file is refused and the previous export
+    stays, reported, in .doc2md-replaced/; the other writer's file is untouched."""
     out = tmp_path / "out"
     out.mkdir()
     source = tmp_path / "a.txt"
     source.write_text("x")
     record = export.ExportRecord()
-    publish_output(source, out / "record.vol01.md", "my hand-edited synthetic volume\n" * 100, record=record)
-    monkeypatch.setattr(export, "_rename_noreplace", lambda s, t: False)
-
-    def no_link(*a, **k):
-        raise OSError(errno.EPERM, "Operation not permitted")
-    monkeypatch.setattr(os, "link", no_link)
-    canaries = []
-    real_rename = os.rename
-
-    def second_process(src, dst, *args, **kwargs):
-        # Just before a file is put back at a numbered name, another program creates that
-        # name exclusively. It must either fail to create it or keep its file.
-        if Path(dst).name == "record.vol01 (2).md" and ".doc2md-stage-" in str(src):
-            try:
-                with open(dst, "x") as stream:
-                    stream.write("second process canary\n")
-                canaries.append("created")
-            except FileExistsError:
-                canaries.append("refused")
-        return real_rename(src, dst, *args, **kwargs)
-    monkeypatch.setattr(os, "rename", second_process)
-
-    # The replacement is refused at the last moment (someone occupies the name meanwhile),
-    # so the moved-aside original has to be put back beside it, at a numbered name.
+    publish_output(source, out / "record.vol01.md", "my synthetic export\n" * 100, record=record)
+    monkeypatch.setattr(export, "_rename_noreplace", lambda s, t: False)   # exFAT
     real_install = export._install
 
     def occupied(stage, src, target, directory=False):
@@ -395,46 +392,60 @@ def test_put_back_never_replaces_a_file_created_at_the_numbered_name(tmp_path, m
             Path(target).write_text("someone else's file\n")
         return real_install(stage, src, target, directory)
     monkeypatch.setattr(export, "_install", occupied)
-    with pytest.raises(FileExistsError):
+    proof = export.ExportRecord(record.digest)
+    with pytest.raises(FileExistsError) as error:
         publish_output(source, out / "record.vol01.md", "new synthetic volume\n", overwrite=True,
-                       expected=export.file_identity(out / "record.vol01.md"),
-                       record=export.ExportRecord(record.digest))
-    texts = sorted(p.read_text() for p in out.glob("record.vol01*.md"))
-    assert "someone else's file\n" in texts
-    assert "my hand-edited synthetic volume\n" * 100 in texts
-    assert canaries == ["refused"] or "second process canary\n" in texts
+                       expected=export.file_identity(out / "record.vol01.md"), record=proof)
+    assert (out / "record.vol01.md").read_text() == "someone else's file\n"
+    assert sorted(p.name for p in out.glob("record.vol01*")) == ["record.vol01.md"]   # nothing put back
+    assert proof.backup.read_text() == "my synthetic export\n" * 100 and str(proof.backup) in str(error.value)
 
 
-def test_edit_through_an_open_descriptor_before_install_is_kept(tmp_path, monkeypatch, caplog):
-    """(b) An editor held the file open and saved an edit after it was verified but before the
-    replacement was installed. The fresh mismatch wins: the edit is kept and reported."""
-    out = tmp_path / "out"
-    out.mkdir()
+def test_edit_through_an_open_descriptor_after_any_check_is_kept(tmp_path, monkeypatch):
+    """Review 4, blocker 2: an editor holding the export open appended right after doc2md's last
+    hash of it; the predecessor was then unlinked and the edit lost. Here the edit lands right
+    after the k-th hash of the original, for every k the publish reaches. It must always survive:
+    at note.md (the overwrite was refused) or in the reported backup (the same inode, moved)."""
     source = tmp_path / "a.txt"
     source.write_text("x")
-    record = export.ExportRecord()
-    publish_output(source, out / "note.md", "synthetic original\n", record=record)
-    editor = open(out / "note.md", "a")
-    real_link, real_noreplace = os.link, export._rename_noreplace
+    real_digest, moved = export.hashlib.file_digest, []
+    for k in range(1, 8):
+        out = tmp_path / f"out{k}"
+        out.mkdir()
+        record = export.ExportRecord()
+        publish_output(source, out / "note.md", "synthetic original\n", record=record)
+        inode = os.stat(out / "note.md").st_ino
+        editor, seen = open(out / "note.md", "a"), [0]
 
-    def edit_first(src, dst):
-        # Just before the replacement is installed (the predecessor was verified a moment ago).
-        if Path(dst).name == "note.md" and Path(src).name.startswith(".new-"):
-            editor.write("MY EDIT\n")
-            editor.flush()
-            os.fsync(editor.fileno())
-
-    monkeypatch.setattr(export, "_rename_noreplace", lambda s, t: (edit_first(s, t), real_noreplace(s, t))[1])
-    monkeypatch.setattr(os, "link", lambda s, d, **k: (edit_first(s, d), real_link(s, d, **k))[1])
-    with caplog.at_level("WARNING", logger="doc2md.export"):
-        publish_output(source, out / "note.md", "synthetic replacement\n", overwrite=True,
-                       expected=export.file_identity(out / "note.md"), record=export.ExportRecord(record.digest))
-    editor.close()
-    texts = {p.name: p.read_text() for p in out.glob("note*.md")}
-    assert texts["note.md"] == "synthetic replacement\n"
-    assert "synthetic original\nMY EDIT\n" in texts.values(), texts     # the edit survives
-    kept = [n for n, t in texts.items() if "MY EDIT" in t]
-    assert kept and kept[0] in caplog.text
+        def then_edit(stream, *args, **kwargs):
+            digest = real_digest(stream, *args, **kwargs)
+            if os.fstat(stream.fileno()).st_ino == inode:
+                seen[0] += 1
+                if seen[0] == k:
+                    editor.write("MY EDIT\n")
+                    editor.flush()
+                    os.fsync(editor.fileno())
+            return digest
+        monkeypatch.setattr(export.hashlib, "file_digest", then_edit)
+        proof = export.ExportRecord(record.digest)
+        try:
+            publish_output(source, out / "note.md", "synthetic replacement\n", overwrite=True,
+                           expected=export.file_identity(out / "note.md"), record=proof)
+            replaced = True
+        except FileExistsError:
+            replaced = False
+        monkeypatch.setattr(export.hashlib, "file_digest", real_digest)
+        editor.close()
+        if seen[0] < k:
+            break   # the publish never hashed the original this many times
+        texts = everything(out)
+        assert "synthetic original\nMY EDIT\n" in texts.values(), (k, texts)   # never lost
+        if replaced:
+            moved.append((out, proof, inode))
+    assert k > 2 and moved   # the check under the lock was reached, and an overwrite went through
+    for out, proof, inode in moved:
+        assert (out / "note.md").read_text() == "synthetic replacement\n"
+        assert proof.backup.stat().st_ino == inode and "MY EDIT" in proof.backup.read_text()
 
 
 def test_edit_saved_before_the_old_set_is_moved_aside_is_kept(tmp_path):
@@ -642,7 +653,8 @@ def test_dead_stage_with_unknown_files_is_kept(tmp_path):
     published = publish_volumes(source, out / "record.md", result.body, 2)
     result.release()
     assert (stage / "set" / "not-ours.md").exists()          # not only doc2md's files: kept
-    assert stage / "set" in published["recovered"]
+    assert not (stage / "set" / "record.vol01.md").exists()  # journaled with its digest: removed
+    assert stage in published["recovered"]
     assert complete_generation(published["folder"]) == "Original"
 
 
@@ -915,3 +927,148 @@ def test_a_regular_file_is_published_with_one_link_and_its_staged_digest(tmp_pat
     info = os.lstat(out / "a.md")
     assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1
     assert export._file_sha256(out / "a.md") == record.digest
+
+
+# -- PR #12 review 4 -----------------------------------------------------------------------
+
+def _killed_after_placeholder(action, name):
+    """Run ``action`` in a forked child on the exFAT fallback; SIGKILL-like exit right after the
+    exclusive create of the placeholder at ``name`` (before anything else is recorded)."""
+    pid = os.fork()
+    if pid == 0:   # pragma: no cover (child)
+        try:
+            export._rename_noreplace = lambda s, t: False
+            real_open, real_mkdir = os.open, os.mkdir
+
+            def opened(path, flags, *args, **kwargs):
+                fd = real_open(path, flags, *args, **kwargs)
+                if flags & os.O_EXCL and Path(path).name == name:
+                    os._exit(9)
+                return fd
+
+            def made(path, *args, **kwargs):
+                real_mkdir(path, *args, **kwargs)
+                if Path(path).name == name:
+                    os._exit(9)
+            os.open, os.mkdir = opened, made
+            action()
+        except BaseException:
+            traceback.print_exc()
+            os._exit(1)
+        os._exit(0)
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+
+
+@FORK
+@pytest.mark.parametrize("overwrite", [False, True], ids=["new", "overwrite"])
+def test_retry_after_a_kill_right_after_the_placeholder_create_publishes_at_the_name(tmp_path, overwrite,
+                                                                                    monkeypatch):
+    """Review 4, blocker 1 (kill after create): the zero-byte placeholder at note.md was kept,
+    and the retry refused the ordinary name. The intent is journaled before the create now, so
+    the retry's own recovery removes the still-empty placeholder and publishes at note.md."""
+    monkeypatch.setattr(export, "ABANDONED_AGE", 0.0, raising=False)
+    out = tmp_path / "out"
+    out.mkdir()
+    source = tmp_path / "note.txt"
+    source.write_text("x")
+    record = export.ExportRecord()
+    if overwrite:
+        publish_output(source, out / "note.md", "synthetic original\n", record=record)
+    expected = export.file_identity(out / "note.md")
+    code = _killed_after_placeholder(lambda: publish_output(
+        source, out / "note.md", "synthetic new\n", overwrite=overwrite, expected=expected,
+        record=export.ExportRecord(record.digest)), "note.md")
+    assert code == 9
+    assert (out / "note.md").stat().st_size == 0   # the placeholder the kill left
+    # The retry as the CLI runs it: identity and manifest record taken before the conversion.
+    expected = export.file_identity(out / "note.md")
+    retry = export.ExportRecord(record.digest)
+    assert publish_output(source, out / "note.md", "synthetic new\n", overwrite=overwrite,
+                          expected=expected, record=retry) == out / "note.md"
+    assert (out / "note.md").read_text() == "synthetic new\n"
+    assert not stages(out)
+    if overwrite:
+        assert [p.read_text() for p in backups(out)] == ["synthetic original\n"]
+
+
+@FORK
+def test_a_placeholder_someone_wrote_into_is_left_and_reported(tmp_path, monkeypatch):
+    monkeypatch.setattr(export, "ABANDONED_AGE", 0.0, raising=False)
+    out = tmp_path / "out"
+    out.mkdir()
+    source = note_pdf(tmp_path / "record.pdf", 4, "Original")
+    result = converted(source)
+    assert _killed_after_placeholder(lambda: publish_volumes(source, out / "record.md", result.body, 2),
+                                     "record.volumes") == 9
+    (out / "record.volumes" / "mine.md").write_text("a file someone put in the claimed folder\n")
+    published = publish_volumes(source, out / "record.md", result.body, 2)
+    result.release()
+    assert (out / "record.volumes" / "mine.md").exists()
+    assert out / "record.volumes" in published["recovered"]   # reported (the CLI and MCP show it)
+    assert published["folder"] == out / "record.volumes (2)"
+
+
+@FORK
+def test_sweep_deletes_only_journaled_files_that_still_have_their_bytes(tmp_path, monkeypatch, caplog):
+    """Review 4, blocker 3: a sweep deleted an edited volume, an index the producer never wrote,
+    and an unrelated .new-* file from an abandoned stage. Only files whose digest the journal
+    recorded, with those bytes, are deleted; the stage stays, reported once."""
+    monkeypatch.setattr(export, "ABANDONED_AGE", 0.0, raising=False)
+    out = tmp_path / "out"
+    out.mkdir()
+    source = note_pdf(tmp_path / "record.pdf", 6, "Original")
+    result = converted(source)
+    real_write = export._write_stage
+    pid = os.fork()
+    if pid == 0:   # pragma: no cover (child)
+        def stop(path, content):
+            if Path(path).name == "record.index.md":
+                os._exit(9)   # killed with vol01..vol03 written and journaled, no index
+            return real_write(path, content)
+        export._write_stage = stop
+        publish_volumes(source, out / "record.md", result.body, 2)
+        os._exit(0)
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 9
+    [stage] = stages(out)
+    with open(stage / "set" / "record.vol01.md", "a") as stream:
+        stream.write("MY EDIT\n")
+    (stage / "set" / "record.index.md").write_text("an index a person wrote\n")
+    (stage / ".new-my-notes.md").write_text("my notes\n")
+    (stage / "notes.md").write_text("plain notes\n")
+    with caplog.at_level("WARNING", logger="doc2md.export"):
+        unrelated_publish(out, tmp_path)
+    assert (stage / "set" / "record.vol01.md").read_text().endswith("MY EDIT\n")
+    assert (stage / "set" / "record.index.md").read_text() == "an index a person wrote\n"
+    assert (stage / ".new-my-notes.md").read_text() == "my notes\n"
+    assert (stage / "notes.md").read_text() == "plain notes\n"
+    assert not (stage / "set" / "record.vol02.md").exists()   # unchanged and journaled: removed
+    assert str(stage) in caplog.text
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="doc2md.export"):
+        published = publish_volumes(source, out / "record.md", result.body, 2)
+    result.release()
+    assert str(stage) not in caplog.text and stage not in published["recovered"]   # reported once
+    assert complete_generation(published["folder"]) == "Original"
+
+
+def test_names_without_room_for_backups_fail_clearly(tmp_path):
+    """Review 4 follow-up: a long stem published but its dated backup exceeded NAME_MAX."""
+    out = tmp_path / "out"
+    out.mkdir()
+    source = tmp_path / "a.txt"
+    source.write_text("x")
+    longest = out / ("n" * (255 - 40 - 3) + ".md")
+    with pytest.raises(ValueError, match="too long"):
+        publish_output(source, out / ("n" * (255 - 40 - 2) + ".md"), "synthetic\n")
+    record = export.ExportRecord()
+    publish_output(source, longest, "synthetic\n", record=record)
+    proof = export.ExportRecord(record.digest)
+    publish_output(source, longest, "synthetic 2\n", overwrite=True, expected=export.file_identity(longest),
+                   record=proof)
+    assert proof.backup.read_text() == "synthetic\n"
+    result = converted(note_pdf(tmp_path / "r.pdf", 2, "Original"))
+    with pytest.raises(ValueError, match="too long"):
+        publish_volumes(source, out / ("v" * 210 + ".md"), result.body, 1)
+    result.release()
+    assert sorted(p.name for p in out.iterdir() if not p.name.startswith("._")) == [
+        ".doc2md-replaced", longest.name]
