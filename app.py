@@ -1177,6 +1177,67 @@ def get_logs():
     return ("".join(tail), 200, {"Content-Type": "text/plain; charset=utf-8"})
 
 
+# Downloads are served from a private snapshot, never from the job's file itself:
+# the artifact is copied into <data>/download-snapshots and hashed while it is copied, and the
+# snapshot is served (with its length) only if that digest is the one the job
+# record lists (review downloads, which have no digest, are snapshotted too). A job file truncated or rewritten during the download can then
+# never reach the browser as a short or mixed "200". The snapshot is unlinked as
+# soon as it is open (the open file keeps its bytes until the response closes);
+# anything a killed server left is removed at startup.
+def _downloads_dir():
+    return TEMP_DIR.parent / "download-snapshots"
+
+
+def _sweep_download_snapshots():
+    folder = _downloads_dir()
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return
+    for name in names:
+        if re.fullmatch(r"snapshot-[0-9a-f]{32}", name):
+            try:
+                if stat.S_ISREG(os.lstat(folder / name).st_mode):
+                    os.unlink(folder / name)
+            except OSError:
+                pass
+
+
+def _snapshot(stream, expected=None):
+    """Copy the open artifact ``stream`` into a private snapshot, hashing as it goes.
+
+    Returns ``(open snapshot, size)`` (already unlinked; it is gone once
+    closed), or None if ``expected`` is given and the copied bytes do not have
+    that digest.
+    """
+    path = ensure_data_dir(_downloads_dir()) / f"snapshot-{secrets.token_hex(16)}"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.unlink(path)
+        snapshot = os.fdopen(fd, "w+b")
+    except BaseException:
+        os.close(fd)
+        raise
+    digest, size = hashlib.sha256(), 0
+    with stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+            snapshot.write(block)
+            size += len(block)
+    if expected is not None and digest.hexdigest() != expected:
+        snapshot.close()
+        return None
+    snapshot.flush()
+    snapshot.seek(0)
+    return snapshot, size
+
+
+def _send_snapshot(snapshot, size, name, mimetype):
+    response = send_file(snapshot, download_name=name, as_attachment=True, mimetype=mimetype)
+    response.content_length = size
+    return response
+
+
 @app.route('/api/download', methods=['GET'])
 def download():
     job_id = request.args.get("job_id")
@@ -1186,8 +1247,7 @@ def download():
         stream = _open_artifact(TEMP_DIR / job_id, "output.md")
         if stream is None:
             return jsonify(error="Unknown output"), 404
-        return send_file(stream, download_name=Path(state["filename"]).stem + ".partial.md",
-                         as_attachment=True, mimetype="text/markdown")
+        return _send_snapshot(*_snapshot(stream), Path(state["filename"]).stem + ".partial.md", "text/markdown")
     if not state or state["status"] not in {"done", "partial"}:
         return jsonify(error="Unknown output"), 404
     directory = TEMP_DIR / job_id
@@ -1203,20 +1263,19 @@ def download():
     stream = _open_artifact(directory, artifact)
     if stream is None:
         return jsonify(error="Unknown output"), 404
-    if _hash_stream(stream) != expected:
-        stream.close()
+    copied = _snapshot(stream, expected)
+    if copied is None:
         return jsonify(error="The saved output changed. Convert the file again."), 409
-    stream.seek(0)
     stem = Path(state["filename"]).stem + (".partial" if state["status"] == "partial" else "")
     name = (state.get("volumes_name") or stem + ".volumes.zip") if volumes else (
         state.get("download_name") or stem + ".md")
-    return send_file(stream, download_name=name, as_attachment=True, mimetype=(
-        "application/zip" if volumes else "text/markdown"))
+    return _send_snapshot(*copied, name, "application/zip" if volumes else "text/markdown")
 
 
 # Restore last: restore_jobs needs every helper above (for example _job_input),
 # so it must never run halfway through the module.
 if _SERVER:
+    _sweep_download_snapshots()
     restore_jobs()
 
 

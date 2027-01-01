@@ -370,3 +370,41 @@ def test_an_archive_the_record_does_not_list_is_withheld(web, tmp_path):
     with app._JOBS_LOCK:
         app._JOBS[job]["artifacts"] = {}
     assert web.get("/api/download?job_id=" + job).status_code == 404
+
+
+# -- PR #12 review 4, blocker 4: downloads are served from a verified private snapshot ---------
+
+@pytest.mark.parametrize("part", ["markdown", "volumes", "review"])
+def test_truncating_the_artifact_mid_download_never_gives_a_short_200(web, tmp_path, part):
+    allow(web, tmp_path)
+    pdf = record_pdf(tmp_path / "record.pdf", 240)
+    job = by_path(web, pdf, **({"split_pages": "20"} if part == "volumes" else {})).json["job_id"]
+    assert settled(web, job)["status"] == "done"
+    artifact = app.TEMP_DIR / job / ("volumes.zip" if part == "volumes" else "output.md")
+    if part == "review":
+        app._JOBS[job]["unverified"] = True
+    original = artifact.read_bytes()
+    assert len(original) > 8192   # more than one chunk
+    query = {"markdown": "", "volumes": "&part=volumes", "review": "&review=1"}[part]
+    response = web.get(f"/api/download?job_id={job}{query}", buffered=False)
+    assert response.status_code == 200
+    chunks = iter(response.response)
+    received = next(chunks)
+    assert 0 < len(received) < len(original)
+    os.truncate(artifact, 4000)   # the same inode, shortened while the download runs
+    received += b"".join(chunks)
+    response.close()
+    assert received == original   # b09eb9a: 4,000 bytes and a 200
+    assert response.content_length == len(original)
+    assert not os.listdir(app.TEMP_DIR.parent / "download-snapshots")   # nothing left behind
+    if part != "review":   # the job file no longer has its recorded digest
+        assert web.get(f"/api/download?job_id={job}{query}").status_code == 409
+
+
+def test_a_snapshot_left_by_a_killed_server_is_swept_at_startup(web):
+    folder = app.TEMP_DIR.parent / "download-snapshots"
+    folder.mkdir()
+    (folder / ("snapshot-" + "a" * 32)).write_bytes(b"left by a killed server")
+    (folder / "notes.txt").write_text("not ours")
+    app._sweep_download_snapshots()
+    assert os.listdir(folder) == ["notes.txt"]
