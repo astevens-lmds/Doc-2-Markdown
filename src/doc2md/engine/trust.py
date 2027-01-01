@@ -10,6 +10,10 @@ from dataclasses import dataclass
 
 
 LOSS_THRESHOLD = 0.02
+# Intact pages lose 0 characters on every fixture, so a small absolute floor is affordable:
+# it catches a dropped short line (a dose, an allergy) that stays under the ratio.
+MIN_LOST_CHARS = 15
+MIN_LOST_CHARS_WITH_DIGIT = 8
 # Base-14 PDF fonts can map a bullet to a middle dot. Keep decimal middle dots.
 _BULLET = re.compile(r"(?m)^[ \t]*(?:[•●○◦▪▫■□‣⁃∙]|·(?=\s))")
 _NUMERIC_PAIR = re.compile(r"(?=(\d[$/.%]|[$/.%]\d))")
@@ -130,8 +134,12 @@ def audit_page(p, source, lines, ctx):
 def finish_audit(audit):
     ratio = audit["lost_chars"] / max(1, audit["source_chars"])
     audit["lost_ratio"] = ratio
+    lost = audit["lost_chars"]
     if ratio >= LOSS_THRESHOLD:
         audit["reasons"].append(f"About {ratio:.0%} of this page's text did not make it into the Markdown")
+    elif lost >= MIN_LOST_CHARS or (audit["lost_digits"] >= 1 and lost >= MIN_LOST_CHARS_WITH_DIGIT):
+        # A short dropped line (a dose, an allergy) on a dense page stays under the ratio.
+        audit["reasons"].append(f"{lost} characters of this page's text did not make it into the Markdown")
     numeric_loss = audit.pop("_numeric_loss", False)
     if audit["lost_digits"] >= 2 or numeric_loss:
         audit["reasons"].append("Digits missing from the Markdown. Check numbers against the original.")

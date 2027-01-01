@@ -57,17 +57,34 @@ _BATES = re.compile(r"(?<![A-Za-z0-9])((?:[A-Z]|[A-Z][A-Z0-9]{0,10}[A-Z])(?:[_-]
                     r"[ _-]?(\d{5,10})(?![0-9])")
 _NOT_BATES = {"MRN", "DOB", "PAGE", "PG", "ZIP", "FAX", "TEL", "PHONE", "ACCT", "ACCOUNT", "ID", "NPI", "DEA",
               "SSN", "CLAIM", "CASE", "INV", "INVOICE", "PO", "REF", "ICD", "CPT", "NDC", "RX", "LOT", "NO",
-              "DATE", "TIME", "ORDER", "VISIT", "ENC", "FIN", "CSN", "HAR", "EXT", "ACCESSION"}
-_RECORD_PREFIX = re.compile(r"\b(?:accession(?:\s+(?:no\.?|number))?|mrn|dob|npi|acct)[\s:#-]*$", re.I)
+              "DATE", "TIME", "ORDER", "VISIT", "ENC", "FIN", "CSN", "HAR", "EXT", "ACCESSION", "SPECIMEN", "SPEC", "ACCN", "ACC", "SAMPLE"}
+_RECORD_PREFIX = re.compile(r"\b(?:accession(?:\s+(?:no\.?|number))?|specimen(?:\s+id)?|sample(?:\s+id)?|accn|mrn|dob|npi|acct)[\s:#-]*$", re.I)
 _RANGE_JOIN = re.compile(r"\s*(?:through|to|[-–—])\s*", re.I)
+# Text that may share a line with a real stamp: page numbers and production legends.
+_STAMP_COMPANION = re.compile(
+    r"page\s+\d+(?:\s+of\s+\d+)?|bates(?:\s+no\.?)?|highly\s+confidential|confidential(?:ity)?"
+    r"|attorneys?['’]?\s+eyes\s+only|subject\s+to\s+(?:a\s+)?protective\s+order|protective\s+order"
+    r"|produced\s+by|production|[-–—|:#]", re.I)
+_STAMP_MAX_WORDS = 3   # words left on the line once the label and companions are removed
+
+
+def _stamp_like(line: str, match) -> bool:
+    """A Bates stamp stands on its own line (maybe beside a page number or a legend), never
+    inside a sentence or a citation such as ``(Ex. C, LMDS-000654).``"""
+    before, after = line[:match.start()].rstrip(), line[match.end():].lstrip()
+    if before.endswith(("(", "[", ",")) or after[:1] in (")", "]", ".", ",", ";"):
+        return False
+    rest = _STAMP_COMPANION.sub(" ", before + " " + after)
+    return len(re.findall(r"[A-Za-z0-9]+", rest)) <= _STAMP_MAX_WORDS
 
 
 def find_bates(text: str):
     """The Bates label on a page (``ABC0001234``, ``SMITH-MED 000123``), or None.
 
     A heuristic: only the last six and first four non-empty lines are
-    searched (Bates stamps sit in a footer or header), common record labels
-    such as MRN or DOB are ignored, and the last match wins.
+    searched (Bates stamps sit in a footer or header), only stamp-like lines
+    count (not a citation inside a sentence), common record labels such as
+    MRN or DOB are ignored, and the last match wins.
     """
     lines = [line for line in text.splitlines() if line.strip()]
     for region in (lines[-6:], lines[:4]):
@@ -79,7 +96,7 @@ def find_bates(text: str):
             if any(_RANGE_JOIN.fullmatch(line[a.end():b.start()]) for a, b in zip(matches, matches[1:])):
                 continue
             for match in matches:
-                if _RECORD_PREFIX.search(line[:match.start()]):
+                if _RECORD_PREFIX.search(line[:match.start()]) or not _stamp_like(line, match):
                     continue
                 parts = re.split(r"[_-]", match.group(1).upper())
                 if not any(part in _NOT_BATES for part in parts):

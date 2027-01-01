@@ -366,3 +366,21 @@ def test_real_docling_and_fast_headings_share_ranking(tmp_path, monkeypatch):
     assert [p.engine for p in result.pages] == ["docling", "pymupdf4llm"]
     assert "# Billing Summary" in result.markdown.splitlines()
     assert "## **Treatment Plan**" in result.markdown
+
+
+@pytest.mark.parametrize("dropped", ["Metoprolol 5 mg PO BID", "Dose: 1 tab", "Allergy: penicillin (rash)",
+                                     "Hold Metoprolol if HR below fifty"])
+def test_short_dropped_line_on_dense_page_is_flagged(dropped):
+    body = "Patient remains stable and continues the prescribed physical therapy regimen.\n" * 43
+    page = PageResult(1, "ok", "docling", text=body)
+    trust.audit_page(page, body + dropped, [], WindowContext(""))
+    audit = trust.finish_audit(page.audit)
+    assert audit["lost_ratio"] < .02 and audit["needs_review"]
+
+
+def test_intact_dense_page_is_not_flagged():
+    body = "Patient remains stable and continues the prescribed physical therapy regimen.\n" * 44
+    page = PageResult(1, "ok", "docling", text=body)
+    trust.audit_page(page, body, [], WindowContext(""))
+    audit = trust.finish_audit(page.audit)
+    assert audit["lost_chars"] == 0 and not audit["needs_review"]
