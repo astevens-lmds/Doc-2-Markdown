@@ -329,3 +329,34 @@ test('review header matches queue status and zoom has a single Fit control', asy
     assert.equal(get('review-status-pill').textContent, 'Partial · .partial.md');
     assert.match(get('review-accounting').textContent, /failed 1/);
 });
+
+test('forced click on hidden Re-run sends no request when the feature is off', async () => {
+    const jobId = 'c'.repeat(32);
+    let rerunCalled = 0;
+    const { get } = makeMockEnv(async (url) => {
+        if (url === '/api/status') return { ok: true, json: async () => ({ status: 'online', supported_extensions: ['.pdf'], features: { rerun_page: false, reveal_in_finder: true, ocr_models: false } }) };
+        if (url === '/api/config') return { ok: true, json: async () => ({ local_base_url: 'http://127.0.0.1:11434/v1', local_model: '', local_acknowledged: false, retention_days: 7, input_roots: [] }) };
+        if (url === '/api/about') return { ok: true, json: async () => ({ version: '3.2.0a1', licences: [] }) };
+        if (url === '/api/jobs') return { ok: true, json: async () => [{ job_id: jobId, status: 'done', input_name: 'a.pdf', filename: 'a.md', needs_review_count: 0, accounting: '1 pages: ok 1, blank 0, failed 0, skipped 0' }] };
+        if (url === `/api/jobs/${jobId}/pages`) return { ok: true, json: async () => ({ job_id: jobId, filename: 'a.pdf', status: 'done', total_pages: 1, has_source_preview: true, accounting: '1 pages: ok 1', page_details: [{ number: 1, status: 'ok' }] }) };
+        if (url.startsWith(`/api/jobs/${jobId}/pages?page=1`)) return { ok: true, json: async () => ({ markdown: '[[PAGE_START: 1]]\n\nSynthetic text', detail: { number: 1, status: 'ok' } }) };
+        if (url.startsWith(`/api/jobs/${jobId}/page/1/image`)) return { ok: true, blob: async () => ({}) };
+        if (url.includes('/rerun')) { rerunCalled++; return { ok: false, json: async () => ({}) }; }
+        return { ok: true, json: async () => [] };
+    });
+    frontend.initDoc2MdApp();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    const findBtn = (node, label) => {
+        if (node.tagName === 'BUTTON' && node.textContent && node.textContent.startsWith(label)) return node;
+        for (const c of node.children || []) { const f = findBtn(c, label); if (f) return f; }
+        return null;
+    };
+    await findBtn(get('history-list').children[0], 'Review').click();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    assert.ok(get('btn-rerun-page').classList.contains('hidden'));
+    await get('btn-rerun-page').click();
+    await new Promise(setImmediate);
+    assert.equal(rerunCalled, 0);
+});

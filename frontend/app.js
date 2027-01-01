@@ -1561,6 +1561,7 @@ function initDoc2MdApp() {
     });
 
     $('btn-rerun-page').addEventListener('click', async () => {
+        if (!state.features.rerun_page) return;
         const jobId = state.review.jobId;
         const pageNum = state.review.pageNum;
         if (!jobId || state.review.rerunningJobs.has(jobId)) return;
