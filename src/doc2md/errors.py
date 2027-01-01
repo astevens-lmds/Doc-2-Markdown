@@ -63,6 +63,12 @@ class AllPagesFailed(ConversionFailed):
         self.details = details or {}
 
 
+class OcrFailed(ConversionFailed):
+    """Local Tesseract could not read one page image. Reported for that page only."""
+
+    code = "OCR_FAILED"
+
+
 class ProviderError(Doc2MdError, RuntimeError):
     """Safe for display. Never include request URLs, bodies, or credentials."""
 

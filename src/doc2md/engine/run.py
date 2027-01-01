@@ -136,9 +136,11 @@ def _init_worker(cancel_event, progress_queue, quiet, slot_folder, slot_count, s
     if scratch:
         # OCR images and other temporaries go to the conversion's private, locked
         # scratch folder, never the shared system temp folder: if the conversion
-        # is killed, the next one removes them.
+        # is killed, the next one removes them. The path is canonical: Leptonica
+        # rewrites a path starting with /tmp/ to the per-user Darwin temp folder,
+        # where Tesseract then cannot find the page image.
         import tempfile
-        os.environ["TMPDIR"] = tempfile.tempdir = scratch
+        os.environ["TMPDIR"] = tempfile.tempdir = os.path.realpath(scratch)
     _single_thread_onnx()
     _worker_state.update(cancel=cancel_event, queue=progress_queue,
                          slots=SlotPool(slot_folder, slot_count) if slot_folder else None)
@@ -551,8 +553,10 @@ def _run_route(run, runner, route, ctx, selected, window, page_kinds, preflight,
     todo = []
     for first, last in plan:
         loaded = run.load_window(run.window_name(first, last)) if saved.get((first, last)) == route else None
-        if loaded is not None and any(page.status == "failed" for page in loaded[3]):
-            loaded = None   # retried: a missing OCR engine, say, may have been installed since
+        if loaded is not None and any(page.status == "failed" or page.retry for page in loaded[3]):
+            # Retried: a missing OCR engine, say, may have been installed since. That includes
+            # a page whose forced OCR failed but whose text layer stood in for it.
+            loaded = None
         if loaded is not None and absorb(first, last, loaded[3], loaded[4]):
             done[0] += last - first + 1
             continue

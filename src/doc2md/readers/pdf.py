@@ -19,11 +19,27 @@ from .._deps import (
     get_pymupdf4llm, get_pytesseract, get_tabula, get_tika_parser,
 )
 from ..config import require_cloud
-from ..errors import ProviderError
+from ..errors import OcrFailed, ProviderError
 from ..export import new_images_directory, publish_output
 from ..providers import DatalabClient, LocalClient, OpenRouterClient, validated_text
 
 logger = logging.getLogger(__name__)
+
+
+def _canonical_tempdir():
+    """Make pytesseract's page images use a canonical temp path.
+
+    Leptonica (inside Tesseract) rewrites any path that begins with ``/tmp/``
+    to the per-user Darwin temp folder, so an image saved under ``/tmp/...``
+    (a ``/tmp`` data folder, or ``TMPDIR=/tmp/...``) is not found. The real
+    path, ``/private/tmp/...``, is left alone.
+    """
+    import os
+    import tempfile
+    current = tempfile.gettempdir()
+    real = os.path.realpath(current)
+    if real != current:
+        tempfile.tempdir = real
 
 
 class _LogStream:
@@ -320,8 +336,15 @@ class PdfReader:
         if not engine:
             raise RuntimeError("Tesseract OCR is unavailable")
         pix = page.get_pixmap(dpi=dpi, colorspace=self.fitz.csRGB, alpha=False)
+        _canonical_tempdir()
         with get_pil_image().frombytes("RGB", (pix.width, pix.height), pix.samples) as image:
-            return engine.image_to_string(image, timeout=60)
+            try:
+                return engine.image_to_string(image, timeout=60)
+            except UnicodeDecodeError:
+                # pytesseract decodes Tesseract's stderr as text; when Tesseract
+                # cannot open the image it can echo binary bytes there instead.
+                raise OcrFailed("Tesseract failed on this page and its error output "
+                                "was not readable text") from None
 
     def page_to_base64(self, page, dpi=150):
         """Convert page to base64 encoded image."""
