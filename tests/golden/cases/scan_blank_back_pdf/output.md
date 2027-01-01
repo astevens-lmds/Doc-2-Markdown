@@ -5,8 +5,7 @@ source: duplex.pdf
 
 [[PAGE_START: 1]]
 
-SCANNED RECORD
-Exhibit page one
+## SCANNED RECORD Exhibit page one
 
 ---
 

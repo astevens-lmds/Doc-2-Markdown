@@ -31,7 +31,8 @@ if False:  # pragma: no cover - typing only
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_EXTENSIONS = (".pdf", ".docx", ".txt", ".msg", ".eml", ".epub", ".mobi")
+IMAGE_EXTENSIONS = (".tif", ".tiff", ".jpg", ".jpeg", ".png")
+SUPPORTED_EXTENSIONS = (".pdf", ".docx", ".txt", ".msg", ".eml", ".epub", ".mobi") + IMAGE_EXTENSIONS
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _METHODS = {".docx": "python-docx", ".txt": "text", ".msg": "extract-msg", ".eml": "email",
             ".epub": "ebooklib", ".mobi": "mobi"}
@@ -233,6 +234,24 @@ def _run_engine(path: Path, copy: Path, options: ConvertOptions, execution, prog
     return pageset
 
 
+def _run_image_engine(path: Path, copy: Path, options: ConvertOptions, execution, progress, cancel, sha256):
+    """Convert the private ``copy`` of an image (TIFF/JPG/PNG) through Tier 1 preprocessing + Docling."""
+    from .engine import Execution
+    from .engine.image_engine import convert_image_pages
+    from .readers.pdf import _library_output_to_log
+    logger.debug("convert start: format=%s engine=image", path.suffix.lower())
+    try:
+        with _library_output_to_log():
+            pageset = convert_image_pages(copy, path.name, options, execution or Execution(),
+                                          progress, cancel, sha256)
+    except Exception as error:
+        raise _map_error(error, cancel, copy, path) from error
+    if cancel is not None and cancel.cancelled:
+        pageset.release()
+        raise Cancelled("Conversion cancelled")
+    return pageset
+
+
 def convert(path, options: Optional[ConvertOptions] = None, *,
             progress: Optional[Callable[[ProgressEvent], None]] = None,
             cancel: Optional[CancelToken] = None, execution: "Optional[Execution]" = None) -> ConversionResult:
@@ -260,16 +279,24 @@ def convert(path, options: Optional[ConvertOptions] = None, *,
     if options.ai and (ext not in (".pdf", ".epub") or (options.ai.vision and ext != ".pdf")):
         raise InvalidOptions("AI requires PDF or EPUB. Vision requires PDF.")
     from .engine import eligible
-    paged = ext == ".pdf" and eligible(options)
+    is_image = ext in IMAGE_EXTENSIONS
+    paged = (ext == ".pdf" and eligible(options)) or is_image
     if options.page_range and not paged:
-        raise InvalidOptions("A page range needs a PDF without AI or Tika.")
+        raise InvalidOptions("A page range needs a PDF or multi-page image without AI or Tika.")
     if cancel is not None:
         cancel.raise_if_cancelled()
     # The source is read once: hashed and copied (cloned on APFS) into a
     # private folder in the same pass. The readers convert that copy, so the
     # hash describes exactly the bytes converted even if the original changes.
     with _private_copy(path) as (copy, fingerprint):
-        if paged:
+        if is_image:
+            pageset = _run_image_engine(path, copy, options, execution, progress, cancel, fingerprint.sha256)
+            try:
+                fingerprint.check_unchanged(copy, path)
+            except Exception:
+                pageset.release()
+                raise
+        elif paged:
             pageset = _run_engine(path, copy, options, execution, progress, cancel, fingerprint.sha256)
             try:
                 fingerprint.check_unchanged(copy, path)
@@ -282,7 +309,16 @@ def convert(path, options: Optional[ConvertOptions] = None, *,
 
     if paged:
         page_count = pageset.page_count
-        pages = tuple(PageReport(n, pageset.statuses[n]) for n in range(1, page_count + 1))
+        pages = tuple(
+            PageReport(
+                n,
+                pageset.statuses[n],
+                triage=pageset.triages.get(n) or None,
+                engine=pageset.engines.get(n) or None,
+                fallback=bool(pageset.fallbacks.get(n)),
+            )
+            for n in range(1, page_count + 1)
+        )
         usage = Usage(output_tokens=(pageset.chars + 3) // 4, estimated=True)
         result = ConversionResult(
             source=_source_info(path, fingerprint, page_count), pages=pages, warnings=tuple(pageset.warnings),
@@ -326,6 +362,12 @@ def inspect(path) -> InspectReport:
         raise DocumentNotFound(f"File not found: {path}")
     ext = path.suffix.lower()
     supported = ext in SUPPORTED_EXTENSIONS
+    if ext in IMAGE_EXTENSIONS:
+        with _private_copy(path) as (copy, fingerprint):
+            from .engine.image_engine import inspect_image
+            report = inspect_image(copy, _source_info(path, fingerprint))
+            fingerprint.check_unchanged(copy, path)
+            return report
     if ext != ".pdf":
         return InspectReport(source=_source_info(path, _Fingerprint(path)), supported=supported)
     # Like convert(): read once into a private copy and inspect those bytes.
@@ -340,6 +382,8 @@ def _inspect_pdf(path: Path, copy: Path, fingerprint: _Fingerprint) -> InspectRe
 
 
 def _inspect_open_pdf(path: Path, copy: Path, fingerprint: _Fingerprint) -> InspectReport:
+    from .engine.assemble import collapse_ranges
+    from .engine.triage import detect_mixed_orientations, triage_pdf_page
     from .readers import DocumentConverter
     converter = DocumentConverter()
     try:
@@ -354,9 +398,20 @@ def _inspect_open_pdf(path: Path, copy: Path, fingerprint: _Fingerprint) -> Insp
                 fingerprint.check_unchanged(copy, path)
                 return InspectReport(source=_source_info(path, fingerprint), supported=True, encrypted=True,
                                      warnings=("PDF is password-protected.",))
-            pages = tuple(PageInfo(number=page.number + 1, chars=len(page.get_text().strip()),
-                                   images=len(page.get_images()), kind=converter._page_kind(page))
-                          for page in doc)
+            page_infos = []
+            dims = {}
+            for page in doc:
+                tr = triage_pdf_page(page, converter.fitz)
+                num = page.number + 1
+                dims[num] = (float(page.rect.width), float(page.rect.height))
+                page_infos.append(PageInfo(
+                    number=num,
+                    chars=len(page.get_text().strip()),
+                    images=len(page.get_images()),
+                    kind=tr.kind,
+                    triage=tr.triage,
+                ))
+            pages = tuple(page_infos)
             metadata = {k: v for k, v in (doc.metadata or {}).items() if v}
     except Doc2MdError:
         raise
@@ -366,5 +421,8 @@ def _inspect_open_pdf(path: Path, copy: Path, fingerprint: _Fingerprint) -> Insp
     warnings = []
     if not pages:
         warnings.append("PDF has no pages.")
+    mixed = detect_mixed_orientations(dims)
+    if mixed:
+        warnings.append(f"Mixed page orientation detected on page(s) {collapse_ranges(mixed)}.")
     return InspectReport(source=_source_info(path, fingerprint, len(pages)), supported=True, pages=pages,
                          metadata=metadata, warnings=tuple(warnings))

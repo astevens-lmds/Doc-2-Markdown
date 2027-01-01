@@ -8,12 +8,16 @@
 """
 from __future__ import annotations
 
+import contextlib
 import re
 import threading
 
+from .docling_engine import DoclingEngine
 from .model import PageResult, WindowContext, WindowOutput, ocr_failed
+from .triage import BLANK, DIGITAL_CLEAN, triage_pdf_page
 
 _converter = None
+_local_converter = threading.local()
 _SENTINEL = 10_000             # a heading of size s is rendered as '#' * (_SENTINEL + s)
 _SENTINEL_RUN = re.compile("#{%d,} " % _SENTINEL)
 _capture = threading.local()
@@ -21,8 +25,22 @@ _install_lock = threading.Lock()
 _rag_headers = {}              # path -> IdentifyHeaders (pre-layout pymupdf4llm only)
 
 
+@contextlib.contextmanager
+def use_converter(instance):
+    """Temporarily bind a caller's DocumentConverter (preserves instance monkeypatches)."""
+    prev = getattr(_local_converter, "instance", None)
+    _local_converter.instance = instance
+    try:
+        yield
+    finally:
+        _local_converter.instance = prev
+
+
 def converter():
     """One DocumentConverter per process (class attributes stay patchable)."""
+    override = getattr(_local_converter, "instance", None)
+    if override is not None:
+        return override
     global _converter
     from ..readers import DocumentConverter
     if _converter is None or type(_converter) is not DocumentConverter:
@@ -106,7 +124,7 @@ def consistent_bates(labels: dict, pages: int) -> dict:
 # --- triage -------------------------------------------------------------------------------
 
 def classify(path: str, pages: list, check_cancel=lambda: None, page_done=lambda n: None) -> dict:
-    """Triage each page: ``{number: text|scan|faint|blank}`` (the v3.0 rule)."""
+    """Legacy triage helper: ``{number: text|scan|faint|blank}``."""
     from ..readers.pdf import _library_output_to_log
     reader = converter()
     kinds = {}
@@ -116,6 +134,21 @@ def classify(path: str, pages: list, check_cancel=lambda: None, page_done=lambda
             kinds[number] = reader._page_kind(doc[number - 1])
             page_done(number)
     return kinds
+
+
+def classify_triage(path: str, pages: list, check_cancel=lambda: None, page_done=lambda n: None) -> dict:
+    """Phase 3b per-page triage: ``{number: (legacy_kind, triage_class, (w, h))}``."""
+    from ..readers.pdf import _library_output_to_log
+    reader = converter()
+    out = {}
+    with _library_output_to_log(), reader.fitz.open(path) as doc:
+        for number in pages:
+            check_cancel()
+            page = doc[number - 1]
+            tr = triage_pdf_page(page, reader.fitz)
+            out[number] = (tr.kind, tr.triage, (float(page.rect.width), float(page.rect.height)))
+            page_done(number)
+    return out
 
 
 def preflight_ocr(path: str, pages: list, check_cancel=lambda: None) -> dict:
@@ -156,6 +189,9 @@ def _install_header_capture():
             if not getattr(_capture, "on", False):
                 return original(pages, header_fontsizes)
             counts = _capture.counts
+            sizes = getattr(_capture, "sizes", None)
+            if sizes is not None:
+                sizes.update(int(s) for s in header_fontsizes)
             for page in pages:
                 for box in page.boxes:
                     if box.boxclass in ("title", "section-header"):
@@ -203,6 +239,37 @@ def header_levels(sizes):
     return level
 
 
+def collect_header_sizes(path: str, pages: list, check_cancel=lambda: None) -> list[int]:
+    """Collect pymupdf4llm heading font sizes from text-layer pages routed away from Tier 0.
+
+    Keeps the document-wide heading-level ranking identical to main even when some
+    digital pages (such as tables) route to Docling instead of Tier 0.
+    """
+    if not pages:
+        return []
+    from .._deps import get_pymupdf4llm
+    from ..readers.pdf import _library_output_to_log
+    check_cancel()
+    library = get_pymupdf4llm()
+    if library is None or not getattr(library, "_use_layout", False):
+        return []
+    options = dict(page_chunks=True, use_ocr=False, write_images=False, embed_images=False,
+                   dpi=150, image_format="png")
+    try:
+        with _library_output_to_log():
+            _install_header_capture()
+            _capture.on, _capture.counts, _capture.sizes = True, {}, set()
+            try:
+                library.to_markdown(path, pages=[n - 1 for n in pages], **options)
+            finally:
+                sizes = sorted(getattr(_capture, "sizes", ()))
+                _capture.on = False
+                _capture.sizes = None
+        return sizes
+    except Exception:
+        return []
+
+
 class FastPathEngine:
     name = "pymupdf4llm"
 
@@ -248,9 +315,10 @@ class FastPathEngine:
             # The v3.0 validity rule looks at the rendered text, headings included.
             nonempty = bool(apply_headers(text, headers, lambda size: 1).strip())
             kind = ctx.kinds.get(number, "text")
+            triage = ctx.triages.get(number, BLANK if kind == "blank" else DIGITAL_CLEAN)
             results.append(PageResult(number=number, status="blank" if kind == "blank" else "ok",
                                       engine=self.name, text=text, headers=headers, nonempty=nonempty,
-                                      kind=kind, bates=find_bates(text)))
+                                      kind=kind, triage=triage, tier="tier0", bates=find_bates(text)))
             page_done(number)
         return WindowOutput(pages=results)
 
@@ -260,7 +328,59 @@ class FastPathEngine:
 class PerPageEngine:
     name = "pymupdf"
 
+    def _run_image_window(self, ctx: WindowContext, pages: list, check_cancel, page_done) -> WindowOutput:
+        from PIL import Image
+        from .docling_engine import _load_image_frame, _ocr_pil_tesseract
+        from .preprocess import preprocess_image
+        from .triage import SCAN_STANDARD
+
+        results = []
+        with Image.open(ctx.path) as img:
+            for number in pages:
+                check_cancel()
+                kind = ctx.kinds.get(number, "scan")
+                triage = ctx.triages.get(number, SCAN_STANDARD)
+                if kind == "blank" or triage == BLANK:
+                    results.append(PageResult(
+                        number=number, status="blank", engine=self.name, text="",
+                        kind="blank", triage=BLANK, tier="legacy",
+                    ))
+                    page_done(number)
+                    continue
+                frame = _load_image_frame(img, number)
+                try:
+                    prep = preprocess_image(
+                        frame, triage=triage, mixed_orientation=(number in ctx.mixed_orientations),
+                    )
+                finally:
+                    frame.close()
+                warnings = list(prep.warnings)
+                text, err = _ocr_pil_tesseract(prep.image)
+                prep.image.close()
+                if err:
+                    warnings.append(f"Page {number}: local OCR failed ({err}).")
+                    status = "failed"
+                    text = f"[Page {number} extraction failed. Review the original.]\n"
+                elif not text:
+                    if kind == "faint":
+                        status = "blank"
+                    else:
+                        status = "ok"
+                        warnings.append(f"Page {number}: no OCR text. Check visible content.")
+                else:
+                    status = "ok"
+                results.append(PageResult(
+                    number=number, status=status, engine=self.name, text=text,
+                    warnings=warnings, kind="blank" if status == "blank" else kind,
+                    triage=BLANK if status == "blank" else triage, tier="legacy",
+                    bates=find_bates(text), retry=ocr_failed(warnings),
+                ))
+                page_done(number)
+        return WindowOutput(pages=results)
+
     def run_window(self, ctx: WindowContext, pages: list, check_cancel, page_done) -> WindowOutput:
+        if ctx.source_kind == "image":
+            return self._run_image_window(ctx, pages, check_cancel, page_done)
         from .._deps import HAS_PDFPLUMBER, HAS_TABULA
         from ..readers.pdf import _library_output_to_log
         reader = converter()
@@ -294,14 +414,19 @@ class PerPageEngine:
                             preflight=tuple(preflight) if preflight is not None else None,
                             warnings=warnings)
                     text = reader._with_tables(text, tables.get(number - 1))
+                    triage = ctx.triages.get(number, BLANK if status == "blank" else kind)
                     results.append(PageResult(number=number, status=status, engine=self.name, text=text,
-                                              warnings=warnings, kind=kind, bates=find_bates(text),
-                                              retry=ocr_failed(warnings)))
+                                              warnings=warnings, kind=kind, triage=triage, tier="legacy",
+                                              bates=find_bates(text), retry=ocr_failed(warnings)))
                     page_done(number)
         return WindowOutput(pages=results, warnings=window_warnings)
 
 
-ENGINES = {FastPathEngine.name: FastPathEngine, PerPageEngine.name: PerPageEngine}
+ENGINES = {
+    FastPathEngine.name: FastPathEngine,
+    DoclingEngine.name: DoclingEngine,
+    PerPageEngine.name: PerPageEngine,
+}
 
 
 def run_window(engine: str, ctx: WindowContext, pages: list, check_cancel, page_done) -> WindowOutput:

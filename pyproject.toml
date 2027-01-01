@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "lmds-doc2md"  # distribution name; the import name is `doc2md`
 dynamic = ["version"]
-description = "Local-first conversion of legal and medical documents (PDF, DOCX, MSG, EML, EPUB, MOBI, TXT) to Markdown"
+description = "Local-first conversion of legal and medical documents (PDF, DOCX, TIFF, JPG, PNG, MSG, EML, EPUB, MOBI, TXT) to Markdown"
 readme = "README.md"
 license = { file = "LICENSE" }
 # 3.11 is the oldest CPython the code and dependencies are tested on. The
@@ -31,9 +31,15 @@ dependencies = [
   "markdown>=3.5.0",
   "requests>=2.31.0",
   "mcp>=2.4,<3", "pydantic>=2.11", "psutil>=5.9",
+  # Tier 1 local layout, table structure, and OCR (MIT; models downloaded via `doc2md models download`).
+  # Uses docling-slim with only the PDF + local model extras (avoids unused Office/email/chunking/RapidOCR backends).
+  "docling-slim[convert-core,format-pdf,models-local]>=2.100.0",
+  "opencv-python-headless>=4.8.0",
+  "ocrmac>=1.0.0; sys_platform == 'darwin'",
 ]
 
 [project.optional-dependencies]
+mcp = ["mcp>=2.4,<3"]
 # Retrieval (chromadb pulls onnxruntime). Never in the default install.
 rag = ["chromadb>=0.4.0", "rank-bm25>=0.2.2", "numpy", "openai>=1.0.0", "tiktoken>=0.5.0", "PyYAML>=6.0"]
 # Local embeddings for the RAG tab (pulls torch). The model loads with

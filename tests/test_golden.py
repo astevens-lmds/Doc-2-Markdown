@@ -18,13 +18,34 @@ from doc2md.lab import synthetic
 
 CASES = Path(__file__).parent / "golden" / "cases"
 UPDATE = os.environ.get("DOC2MD_UPDATE_GOLDEN") == "1"
+# Scanned and complex fixtures that route through Tier 1 Docling when models are installed.
+DOCLING_GOLDENS = frozenset({
+    "table_pdf", "scan_pdf", "mixed_pdf", "scan_blank_back_pdf",
+    "scan_bates_pdf", "table_bates_pdf", "tiff_bates",
+})
+
+
+def _configure_docling_golden(name, monkeypatch):
+    from doc2md import models
+    if name in DOCLING_GOLDENS:
+        host_dir = models.platform_models_dir()
+        if not models.models_ready(host_dir):
+            pytest.skip("Docling models not installed; run 'doc2md models download'")
+        monkeypatch.setenv("DOC2MD_MODELS_DIR", str(host_dir))
+    elif name == "failed_ocr_pdf":
+        # Simulate missing Docling models so FakeOcr's TimeoutError exercises the fallback failure path.
+        monkeypatch.setenv("DOC2MD_MODELS_DIR", "")
 
 
 def page_statuses(source, metrics):
-    if source.suffix.lower() != ".pdf":
+    ext = source.suffix.lower()
+    if ext == ".pdf":
+        with pymupdf.open(source) as doc:
+            count = len(doc)
+    elif ext in (".tif", ".tiff", ".jpg", ".jpeg", ".png"):
+        count = int(metrics.get("page_count") or 1)
+    else:
         return []
-    with pymupdf.open(source) as doc:
-        count = len(doc)
     failed, blank = set(metrics.get("failed_pages") or ()), set(metrics.get("blank_pages") or ())
     return ["failed" if n in failed else "blank" if n in blank else "ok" for n in range(1, count + 1)]
 
@@ -63,6 +84,7 @@ def check_expectation(expect, markdown, statuses, metrics, reference, method=Non
 
 @pytest.mark.parametrize("name", [f.name for f in synthetic.FIXTURES])
 def test_golden_legacy_api(name, tmp_path, monkeypatch):
+    _configure_docling_golden(name, monkeypatch)
     fixture = synthetic.BY_NAME[name]
     case = CASES / name
     expect_file, golden = case / "expect.json", case / "output.md"
@@ -94,6 +116,7 @@ def test_golden_core_api(name, tmp_path, monkeypatch):
     """doc2md.convert() returns the same bytes, statuses and warnings, and writes nothing."""
     import doc2md
 
+    _configure_docling_golden(name, monkeypatch)
     fixture = synthetic.BY_NAME[name]
     expect = json.loads((CASES / name / "expect.json").read_text())
     monkeypatch.setattr(core.DocumentConverter, "ocr_page", synthetic.FakeOcr())

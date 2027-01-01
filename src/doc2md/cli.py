@@ -15,6 +15,10 @@ _os.environ["ORT_DISABLE_TELEMETRY"] = "1"
 # requests even with local_files_only=True. Models must already be on disk.
 _os.environ["HF_HUB_OFFLINE"] = "1"
 _os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+_os.environ["HF_HUB_DISABLE_UPDATE_CHECK"] = "1"
+_os.environ["TRANSFORMERS_OFFLINE"] = "1"
+_os.environ["DO_NOT_TRACK"] = "1"
+_os.environ["OTEL_SDK_DISABLED"] = "true"
 
 import argparse
 import json
@@ -30,7 +34,9 @@ EXIT_OK, EXIT_FAILED, EXIT_PARTIAL = 0, 1, 3
 
 def _add_conversion_options(parser):
     group = parser.add_argument_group("conversion options (defaults match the v2 app)")
-    group.add_argument("--force-ocr", action="store_true", help="OCR every PDF page with local Tesseract")
+    group.add_argument("--force-ocr", action="store_true", help="OCR every PDF page (Docling or Tesseract)")
+    group.add_argument("--ocr-engine", choices=["auto", "docling", "tesseract"], default="auto",
+                       help="OCR/layout backend for scanned & complex pages (default: auto -> Docling)")
     group.add_argument("--tables", choices=["auto", "pdfplumber", "tabula", "off"], default="auto",
                        help="PDF table detection on the per-page path (tabula needs Java)")
     group.add_argument("--no-fast-path", action="store_true",
@@ -43,7 +49,9 @@ def _add_conversion_options(parser):
 
 def _options(args):
     from .options import ConvertOptions
-    return ConvertOptions(force_ocr=args.force_ocr, tables=args.tables, fast_path=not args.no_fast_path,
+    return ConvertOptions(force_ocr=args.force_ocr, tables=args.tables,
+                          ocr_engine=getattr(args, "ocr_engine", "auto"),
+                          fast_path=not args.no_fast_path,
                           use_tika=args.tika, detect_headers=not args.no_headers,
                           include_metadata=not args.no_metadata, wrap_xml=args.wrap_xml)
 
@@ -57,7 +65,7 @@ def _ranges(numbers):
 def _add_execution_options(parser):
     group = parser.add_argument_group("large PDFs (never change the output)")
     group.add_argument("--workers", type=int, metavar="N",
-                       help="Page-worker processes (default: CPU cores minus 2; 1 = no workers)")
+                       help="Page-worker processes (default: RAM/CPU budget; Docling workers are capped by RAM at ~4 GB each; 1 = no workers)")
     group.add_argument("--window-pages", type=int, default=32, metavar="N",
                        help="Pages per window and checkpoint (default 32)")
     group.add_argument("--resume", dest="resume", action="store_true", default=True,
@@ -77,16 +85,24 @@ def page_store():
 
 
 def _execution(args):
+    from .api import IMAGE_EXTENSIONS
     from .engine import Execution
     if args.window_pages < 1 or (args.workers is not None and args.workers < 1):
         raise ValueError("--workers and --window-pages must be at least 1")
     store = None
-    if not args.no_checkpoint and Path(args.file).suffix.lower() == ".pdf":
+    ext = Path(args.file).suffix.lower()
+    if not args.no_checkpoint and (ext == ".pdf" or ext in IMAGE_EXTENSIONS):
         store = page_store()
-    from .engine.slots import shared_slots
-    # One machine-wide worker budget with MCP and the web app (--workers raises it for this run).
+    from .engine.slots import _docling_memory_workers, shared_slots
+    # One machine-wide worker budget with MCP and the web app.
+    # Docling workers never exceed the RAM-safe memory cap (~4 GB each).
+    if args.workers:
+        docling_budget = min(args.workers, _docling_memory_workers())
+        slots = shared_slots(args.workers, docling_count=docling_budget)
+    else:
+        slots = shared_slots()
     return Execution(workers=args.workers, window_pages=args.window_pages, page_store=store,
-                     resume=args.resume, slots=shared_slots(args.workers))
+                     resume=args.resume, slots=slots)
 
 
 def _error(message, code=None):
@@ -284,12 +300,14 @@ def cmd_inspect(args):
         print("Encrypted: yes (password required)")
     if report.pages:
         print(f"Pages: {len(report.pages)}")
-        kinds = {}
+        triages = {}
         for page in report.pages:
-            kinds.setdefault(page.kind, []).append(page.number)
-        for kind in ("text", "scan", "faint", "blank"):
-            if kind in kinds:
-                print(f"  {kind:<6} {_ranges(kinds[kind])}")
+            cls = page.triage or page.kind
+            triages.setdefault(cls, []).append(page.number)
+        for cls in ("digital_clean", "digital_complex", "scan_standard", "scan_hard", "blank",
+                    "text", "scan", "faint"):
+            if cls in triages:
+                print(f"  {cls:<16} {_ranges(triages[cls])}")
         print(f"Text characters: {sum(p.chars for p in report.pages):,}")
         print(f"Estimate: {report.estimate()['summary']}")
     for key in ("title", "author", "creationDate"):
@@ -297,6 +315,51 @@ def cmd_inspect(args):
             print(f"{key}: {report.metadata[key]}")
     for warning in report.warnings:
         print(f"Warning: {warning}", file=sys.stderr)
+    return EXIT_OK
+
+
+def cmd_models_status(args):
+    from . import models
+    status = models.models_status(args.dir, verify=args.verify)
+    if args.json:
+        print(json.dumps(status, ensure_ascii=False))
+        return EXIT_OK if status["ready"] else EXIT_FAILED
+    state = "ready" if status["ready"] else "missing"
+    print(f"Docling models: {state} ({status['bytes'] / 1e6:.1f} / {status['expected_bytes'] / 1e6:.1f} MB)")
+    print(f"Folder: {status['models_dir']}")
+    print(f"Revision: {status['revision']}")
+    for name, info in status["models"].items():
+        mark = "ok" if info["ready"] else "missing"
+        print(f"  {name:<12} {mark:<8} {info['repo_id']}@{info['revision'][:12]} ({info['license']})")
+        for item in info["missing_files"]:
+            print(f"    missing: {item}")
+        for item in info["corrupt_files"]:
+            print(f"    invalid: {item}")
+    if not status["ready"]:
+        print(f"Run '{models.DOWNLOAD_COMMAND}' (or '{models.OFFLINE_INSTALL_HINT}' offline).",
+              file=sys.stderr)
+        return EXIT_FAILED
+    return EXIT_OK
+
+
+def cmd_models_download(args):
+    from . import models
+
+    def progress(msg):
+        print(msg, file=sys.stderr)
+
+    try:
+        result = models.download_models(args.dir, from_folder=args.from_folder, force=args.force,
+                                        progress=progress)
+    except Exception as error:
+        if args.json:
+            print(json.dumps({"error": str(error)}))
+        return _error(str(error))
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(f"Models ready in {result['models_dir']} (revision {result['revision']}; "
+              f"{len(result['installed'])} installed, {len(result['unchanged'])} verified).")
     return EXIT_OK
 
 
@@ -308,6 +371,16 @@ def cmd_checkpoints(args):
         return EXIT_OK
     removed = store.purge()
     print(f"Deleted {removed} of {len(keys)} checkpoints (any in use were kept).", file=sys.stderr)
+    return EXIT_OK
+
+
+def cmd_lab_compare(args):
+    from .lab import compare
+    rows = compare.compare_tiers()
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+    else:
+        print(compare.format_comparison(rows))
     return EXIT_OK
 
 
@@ -448,6 +521,21 @@ def build_parser():
     p.add_argument("action", choices=["list", "purge"])
     p.set_defaults(func=cmd_checkpoints)
 
+    m = sub.add_parser("models", help="Download or inspect local Docling layout and table models")
+    msub = m.add_subparsers(dest="models_command", required=True, metavar="MODELS_COMMAND")
+    p = msub.add_parser("status", help="Show whether pinned Docling models are installed locally")
+    p.add_argument("--verify", action="store_true", help="Verify SHA-256 checksums of every installed file")
+    p.add_argument("--dir", help="Models directory (default: doc2md-owned user models folder)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_models_status)
+    p = msub.add_parser("download", help="Download pinned Docling models (the only command that uses the network)")
+    p.add_argument("--from", dest="from_folder", metavar="FOLDER",
+                   help="Install strictly offline from a local folder of model files (zero network)")
+    p.add_argument("--force", action="store_true", help="Re-download/re-install even if files already verify")
+    p.add_argument("--dir", help="Target models directory (default: doc2md-owned user models folder)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_models_download)
+
     p = sub.add_parser("inspect", help="Describe a document: pages, text layer, scanned pages")
     p.add_argument("file")
     p.add_argument("--json", action="store_true")
@@ -488,6 +576,9 @@ def build_parser():
                    help="Print sample file names and asserted text (local screen only)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_lab_score)
+    p = labsub.add_parser("compare", help="Compare Tier 1 (Docling) vs legacy (Tesseract + pdfplumber) on synthetic fixtures")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_lab_compare)
     return parser
 
 

@@ -3,7 +3,7 @@
 [![Python 3.11–3.13](https://img.shields.io/badge/python-3.11%E2%80%933.13-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**Version 3.2.0a1 · Internal firm use only.** Convert PDF, DOCX, TXT, MSG, EML, EPUB and MOBI documents to Markdown on this Mac. Nothing ever leaves your computer.
+**Version 3.2.0a2 · Internal firm use only.** Convert PDF, DOCX, TIFF (multi-page), JPG, PNG, TXT, MSG, EML, EPUB and MOBI documents to Markdown on this Mac. Nothing ever leaves your computer.
 
 ## Getting started (for attorneys, paralegals & staff)
 
@@ -55,11 +55,42 @@ Install the `doc2md` command with [uv](https://docs.astral.sh/uv/). uv downloads
 
 ```bash
 uv tool install --python 3.12 .          # from a checkout of this repository
-brew install tesseract                   # local OCR for scanned pages
+doc2md models download                   # one-time fetch of pinned Docling layout & table models (~384 MB)
+brew install tesseract                   # local fallback OCR + OSD orientation detection
 doc2md --version
 ```
 
-The default install contains the converters, local OCR and stdio MCP server. It does not include chromadb, torch, Tika or Flask. Add extras as needed, for example `uv tool install --python 3.12 ".[rag]"`:
+The default install contains the converters, Tier 1 Docling (Heron layout + TableFormer + Apple Vision `ocrmac` on macOS), local Tesseract fallback, and stdio MCP server. It does not include chromadb, Tika or Flask. Add extras as needed, for example `uv tool install --python 3.12 ".[rag]"`:
+
+### Local Docling models (required for Tier 1 OCR & tables)
+
+Conversion **never** downloads models or touches the network. Every entry point and worker forces `HF_HUB_OFFLINE=1`, `HF_HUB_DISABLE_TELEMETRY=1`, `HF_HUB_DISABLE_UPDATE_CHECK=1`, `TRANSFORMERS_OFFLINE=1`, `ORT_DISABLE_TELEMETRY=1`, and `DO_NOT_TRACK=1`. EasyOCR and all auto-download paths are disabled.
+
+Run `doc2md models download` once to install the pinned layout (`docling-project/docling-layout-heron`) and table (`docling-project/docling-models` v2.3.0) weights (~384 MB total) into the doc2md-owned local models folder (`~/Library/Application Support/Doc-2-Markdown/models/docling` on macOS; `DOC2MD_MODELS_DIR` overrides). The models location is intentionally **independent of `DOC2MD_DATA_DIR`**, so isolating jobs, checkpoints, or settings for the CLI, web app, or MCP never hides installed models. Symlinked model folders and symlinks inside `--from` bundles are refused consistently across `models download`, `models status`, and conversion. Every file is pinned to an exact 40-character commit SHA and verified by SHA-256 before installation.
+
+```bash
+doc2md models download                   # only command that uses the network (public model files only)
+doc2md models status --verify            # verify installed model files and SHA-256 checksums
+```
+
+**Air-gapped / offline Mac install:** copy the downloaded `docling` models folder (containing `docling-project--docling-layout-heron/` and `docling-project--docling-models/`) onto removable media and run:
+
+```bash
+doc2md models download --from /Volumes/Transfer/docling-models
+```
+
+This copies strictly offline with zero network calls and verifies every SHA-256 checksum. If Docling models are not installed during conversion, scanned and complex pages fall back cleanly to local Tesseract OCR with a warning naming the command above, and checkpoints mark fallen-back pages for automatic retry once models are installed.
+
+### Memory & worker budgets
+
+All entry points — CLI `convert`, `doc2md batch`, Python `doc2md.convert()`, MCP, and the web app — share one machine-wide slot budget per data directory (`DOC2MD_DATA_DIR`), backed by one validated RAM detector (`DOC2MD_MEMORY_GB`, finite 0.5–4096 GiB, or detected physical RAM):
+
+- **Clean digital pages (`digital_clean`, Tier 0 PyMuPDF4LLM):** never load Docling models (~450 MB per worker) and use the generic CPU slot pool (`page-slots`): `max(1, min(cores - 2, total_ram_gb // 4))` (**4 workers on a 16 GB Mac**, 6 on 24 GB, 8 on 32+ GB; 8 digital workers peaked at ~3.6 GB on a 3,000-page text record and 4 workers at ~1.8 GB).
+- **Scanned & complex pages (`digital_complex`, `scan_standard`, `scan_hard`) and images (TIFF/JPG/PNG):** when Docling models are installed, Docling runs on **CPU** (`AcceleratorDevice.CPU`), loads models once per worker process (~3.5–4 GB physical footprint per worker), and draws from a dedicated machine-wide **Docling slot pool** (`docling-slots`) in addition to the generic CPU pool:
+
+  `max(1, min(4, max(1, cores - 2), max(1, (total_ram_gb - 4) // 6)))`
+
+  That gives **1 Docling worker on 8 GB Macs, 2 on 16 GB, 3 on 24 GB, and 4 on 32+ GB** (keeping peak memory under 10 GB on 16 GB Macs). Because each Docling worker needs ~4 GB, `--workers N` and `DOC2MD_PAGE_WORKERS` are automatically clipped to the RAM-safe Docling cap (`(total_ram_gb - 4) // 6`) with a warning whenever Docling runs — 8 Docling workers is **not** safe on a 16 GB or 24 GB Mac. MCP and the web app pass their `max_page_workers` setting as an upper cap (`max_workers`) and isolate Docling into short-lived child workers so long-lived servers do not retain ~2 GB after a job; turning on **Use less memory** in the web app runs Docling in a single child worker. Multi-page TIFFs run through the same page-window engine (lazy per-window frame seeking, Docling slots, checkpoints, and resume) and respect `DOC2MD_MAX_PAGES`.
 
 | Extra | Adds |
 |-------|------|
@@ -198,7 +229,7 @@ PDFs converted without AI (the default) go through a page-window engine built fo
 
 - **Windows of pages.** The document is converted in windows of 32 pages (`--window-pages`). The output is byte-for-byte the same as converting the whole document at once (the golden fixtures pass with one-page windows): heading levels are ranked over the whole document, and blank, scanned and fast-path decisions stay document-wide.
 - **Real progress and fast cancel.** Progress counts pages; Ctrl-C, `cancel_job` or the web Cancel button stops between pages.
-- **Parallel pages.** Windows run in worker processes (`--workers`, default CPU cores minus two and at most one per 4 GB of memory, so four on a 16 GB Mac; `DOC2MD_PAGE_WORKERS` sets the default) and are assembled in page order. The CLI, MCP and the web app share one worker budget per data directory (`DOC2MD_DATA_DIR`; processes using different data directories have separate budgets, and when jobs started with different worker counts run at once the largest count applies): a conversion reserves free slots before it starts workers, so two large jobs at once never run more workers than the budget, and a conversion that could reserve only one slot keeps working in that one worker rather than waiting for another. OCR in each worker is single-threaded (`OMP_THREAD_LIMIT=1`). Small documents (fewer than three windows) stay in one process. Each worker holds the layout model and one window, about 450 MB, so memory grows with workers, not pages: 8 workers peaked at 3.6 GB in total for a 3,000-page record and 4 workers at 1.8 GB. Lower `--workers` on a busy or smaller machine.
+- **Parallel pages.** Windows run in spawned worker processes and are assembled in page order, drawing from the machine-wide generic (`page-slots`) and Docling (`docling-slots`) slot pools per `DOC2MD_DATA_DIR` (see [Memory & worker budgets](#memory--worker-budgets) above). A conversion reserves free slots before spawning workers so concurrent CLI, `batch`, MCP, and web jobs never exceed the RAM-safe budget; OCR inside each worker is single-threaded (`OMP_THREAD_LIMIT=1`). Small CLI jobs (fewer than three windows) stay in one process; web and MCP isolate Docling into short-lived child workers so servers release Docling RAM when each job finishes. `--workers N` and `DOC2MD_PAGE_WORKERS` scale clean digital workers freely (about 450 MB per Tier 0 worker; 4 workers peaked at 1.8 GB and 8 digital workers at 3.6 GB on a 3,000-page text record), while Docling workers (~4 GB each) are always clipped to the machine's RAM budget. Lower `--workers` on a busy or smaller machine.
 - **Resume.** Each finished window is saved as a private checkpoint (folders 0700, files 0600, written atomically) keyed by the source SHA-256, the conversion options and the engine version. Run the same command again to continue: `doc2md convert record.pdf -o out/` prints `Resumed: N pages from checkpoints`. `--no-resume` starts over; `--no-checkpoint` writes none. Checkpoints contain extracted text. They are deleted when the output is published, expire after the Settings retention period, and `doc2md checkpoints list|purge` shows or removes them.
 - **Split output.** `--split-pages 500` writes one folder, `record.volumes/`, beside where `record.md` would go. It holds `record.vol01.md`, `record.vol02.md`, … and `record.index.md` (volume → page range, page count and the Bates range detected in page headers and footers). Volumes keep the original page numbers in `[[PAGE_START: n]]`. The index ends with a sealed list of every volume's SHA-256, which MCP `read_markdown` and the web app check before they call a set complete. The whole folder is written and verified in a private stage beside the output (`.doc2md-stage-…`), then published with a single rename while doc2md holds the folder's publish lock (`.doc2md-publish.lock`, an exclusively created file that works on APFS, exFAT and SMB, where `flock` can be unreliable). A reader therefore sees no folder or a complete one, never a half-written set. Files in an existing set are never replaced, edited or deleted. Without `--overwrite`, a new set takes the next free name (`record.volumes (2)/`, …). With `--overwrite`, an existing `record.volumes/` that is doc2md's own unmodified set (intact index, every listed volume with its digest, nothing else inside) is renamed aside to `record.volumes.replaced-YYYY-MM-DDTHHMM/` and the new set is renamed in; doc2md never deletes the old folder, it reports the path and you delete it when you no longer need it. A set that does not verify (edited, or holding your own files) is kept and the new set takes the next free name. A partial result goes to `record.partial.volumes/` and never replaces anything. If doc2md is killed mid-publish, only the private stage folder is left. The next publish into that folder cleans it if its owner is gone: it deletes a file only if the stage's journal recorded that file's SHA-256 and the file still has those bytes, and nothing by name alone. A stage holding anything else (a half-written file, or a file someone edited or added) stays where it is and its path is reported once; delete it after checking what is in it. A retry simply publishes a fresh folder. A lock left by a process that no longer exists on this Mac is cleared automatically, one from another computer is not; anything at the lock path that is not a regular file (a FIFO, link or folder) is never read or removed, and publishing stops with an error naming it.
 - **Accounting.** Every page is `ok`, `blank`, `failed` or `skipped` (outside a requested range: `ConvertOptions.page_range` or MCP `pages`). For 100 pages or more, and whenever pages failed, `convert` prints one line such as `3000 pages: ok 2990, blank 7, failed 3, skipped 0 (failed: 1201–1203)`.
@@ -271,7 +302,8 @@ Drag files into the desktop app or browse to select them. Configure the local en
 
 | Format | Extension | Notes |
 |--------|-----------|-------|
-| PDF | `.pdf` | Native text + OCR for scanned |
+| PDF | `.pdf` | Per-page triage: Tier 0 PyMuPDF4LLM (clean digital, including multi-column) + Tier 1 Docling & preprocessing (tables, broken fonts, scans) |
+| Images | `.tif`, `.tiff`, `.jpg`, `.jpeg`, `.png` | Single & multi-page TIFF, JPG, PNG through the page-window engine (lazy frame seeking, workers, slots, checkpoints/resume, preprocessing + Tier 1 Docling) |
 | Word | `.docx` | Preserves paragraphs, headings and tables |
 | Plain Text | `.txt` | Direct conversion |
 | Email | `.msg`, `.eml` | Extracts headers and message body |

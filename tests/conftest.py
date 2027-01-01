@@ -36,6 +36,9 @@ def guarded(method):
 
 def pytest_configure():
     _guard.setenv("DOC2MD_DATA_DIR", _data.name)
+    # Isolate tests from host Docling models by default so legacy FakeOcr unit tests
+    # stay deterministic; Docling goldens and Phase 3b tests opt into host models explicitly.
+    _guard.setenv("DOC2MD_MODELS_DIR", "")
     _guard.delenv("DOC2MD_ALLOW_CLOUD", raising=False)
     lookup = socket.getaddrinfo
 

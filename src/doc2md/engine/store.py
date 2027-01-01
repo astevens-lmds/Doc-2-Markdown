@@ -46,6 +46,16 @@ def checkpoint_key(source_sha256: str, fingerprint: dict) -> str:
     return hashlib.sha256(identity.encode()).hexdigest()
 
 
+def window_checkpoint_key(tier: str, route: str, engine: str, model_revision: str = "") -> str:
+    """Key of one window: tier, planned route, actual engine, and Docling model revision.
+
+    If a model revision or route changes, the key changes and the window is
+    reconverted instead of mixing results across models or routes.
+    """
+    identity = json.dumps([ENGINE_VERSION, tier, route, engine, model_revision], sort_keys=True)
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
 def _open_private_dir(path, *, dir_fd=None, create=True):
     """Open (creating 0700 if asked) a real, private folder; return its descriptor."""
     if create:
@@ -86,6 +96,34 @@ def _remove_tree(fd_parent, name):
         return False
 
 
+def _remove_scratch_tree(fd_parent, name):
+    """Delete a private worker scratch folder recursively, never following symlinks.
+
+    Workers can create subdirectories inside scratch (for example PyTorch's
+    ``torchinductor`` cache); every child directory is opened with ``O_NOFOLLOW``
+    before recursing so planted symlinks are unlinked rather than traversed.
+    """
+    try:
+        fd = os.open(name, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=fd_parent)
+    except OSError:
+        return False
+    try:
+        for entry in os.listdir(fd):
+            try:
+                info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    _remove_scratch_tree(fd, entry)
+                elif stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                    os.unlink(entry, dir_fd=fd)
+            except FileNotFoundError:
+                continue
+    finally:
+        os.close(fd)
+    try:
+        os.rmdir(name, dir_fd=fd_parent)
+        return True
+    except OSError:
+        return False
 class StaleCheckpoint(OSError):
     """The checkpoint folder was removed while it was being opened: open the key again."""
 
@@ -172,9 +210,15 @@ class RunFolder:
     def window_name(first: int, last: int) -> str:
         return f"w{first:06d}-{last:06d}.json"
 
-    def save_window(self, first, last, pages, warnings, engine):
+    def save_window(self, first, last, pages, warnings, engine, *, tier: str = "",
+                    route: str = "", model_revision: str = ""):
+        route = route or engine
+        wkey = window_checkpoint_key(tier, route, engine, model_revision)
         self.write_json(self.window_name(first, last), {
-            "key": self.key, "first": first, "last": last, "engine": engine, "warnings": list(warnings),
+            "key": self.key, "first": first, "last": last,
+            "engine": engine, "tier": tier, "route": route,
+            "model_revision": model_revision, "window_key": wkey,
+            "warnings": list(warnings),
             "pages": [page.to_json() for page in pages]})
 
     def load_window(self, name):
@@ -196,14 +240,15 @@ class RunFolder:
         return first, last, data["engine"], pages, warnings
 
     def windows(self):
-        """Valid saved windows: ``{(first, last): engine}``."""
+        """Valid saved windows: ``{(first, last): window_key}`` (or legacy engine string)."""
         found = {}
         for name in self.names():
             match = _WINDOW.fullmatch(name)
             if match:
                 data = self.read_json(name)
                 if isinstance(data, dict) and data.get("key") == self.key and isinstance(data.get("engine"), str):
-                    found[(int(match[1]), int(match[2]))] = data["engine"]
+                    wkey = data.get("window_key") or data["engine"]
+                    found[(int(match[1]), int(match[2]))] = wkey
         return found
 
     def remove_windows(self):
@@ -305,7 +350,7 @@ class PageCheckpointStore:
 
     def remove_scratch(self, path, lock):
         try:
-            _remove_tree(self._pin(), Path(path).name)
+            _remove_scratch_tree(self._pin(), Path(path).name)
         finally:
             os.close(lock)
 
@@ -329,7 +374,7 @@ class PageCheckpointStore:
             try:
                 if lock is not None:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                removed += _remove_tree(self._pin(), name)
+                removed += _remove_scratch_tree(self._pin(), name)
             except OSError:
                 pass  # a live conversion's scratch
             finally:

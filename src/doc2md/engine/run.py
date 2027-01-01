@@ -1,8 +1,16 @@
-"""The page-window orchestrator: triage, routing, windows, checkpoints, resume.
+"""The page-window orchestrator: per-page triage, routing, windows, checkpoints, resume.
 
-``convert_pdf_pages`` reproduces the v3.0 PDF path (fast path when every page
-has a text layer, otherwise the per-page path with OCR and tables) window by
-window, so its assembled output is byte-identical to the whole-document call.
+Phase 3b routes each page individually:
+
+* Tier 0 (``pymupdf4llm``): ``digital_clean`` pages (byte-identical to main).
+* Tier 1 (``docling``): ``digital_complex``, ``scan_standard``, and ``scan_hard``
+  (with a clean Phase 3c hook for Granite Docling on ``scan_hard``).
+* Fallback (``pymupdf``): if Docling or its models are missing or fail on a page,
+  that page falls back to local Tesseract with a typed warning and ``retry=True``.
+
+Consecutive pages sharing a ``(tier, engine)`` are grouped into windows. Every
+window checkpoint includes ``(tier, route, engine, model_revision)`` in its
+window checkpoint key, so a route or model revision change always reconverts.
 """
 from __future__ import annotations
 
@@ -12,21 +20,40 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
+from .. import models
 from ..progress import ProgressEvent
-from .assemble import PageSet
+from .assemble import PageSet, collapse_ranges
 from .model import WindowContext
-from .route import Router
-from .slots import SlotPool, default_workers
-from .store import PageCheckpointStore, StaleCheckpoint, TemporaryPageStore, checkpoint_key
+from .route import DOCLING, FAST, PER_PAGE, Router, plan_windows
+from .slots import SlotPool, clip_docling_workers, default_workers, shared_slots
+from .store import (
+    PageCheckpointStore,
+    StaleCheckpoint,
+    TemporaryPageStore,
+    checkpoint_key,
+    window_checkpoint_key,
+)
+from .triage import (
+    BLANK,
+    DIGITAL_CLEAN,
+    DIGITAL_COMPLEX,
+    SCAN_HARD,
+    SCAN_STANDARD,
+    detect_mixed_orientations,
+)
 
-# Seconds per page per worker, measured on an M-series Mac (see the lab bench).
-# Seconds per page in one process, measured with `doc2md lab bench` on a
-# 10-core Apple silicon Mac (3,000 text pages; 300 scanned pages at 200 dpi
-# with Tesseract). Workers scale sublinearly (shared memory bandwidth, the
-# parent's assembly): 4 workers ran 2.4x and 8 workers 3.7x faster, which
-# ``workers ** SCALING`` fits. Spawning and loading the layout model in
-# each worker adds a few seconds.
-RATES = {"text": 0.077, "scan": 0.73, "faint": 0.73, "blank": 0.005}
+# Seconds per page in one process on a 10-core Apple Silicon Mac.
+RATES = {
+    "text": 0.077,
+    DIGITAL_CLEAN: 0.077,
+    DIGITAL_COMPLEX: 0.90,
+    "scan": 0.85,
+    SCAN_STANDARD: 0.85,
+    "faint": 1.10,
+    SCAN_HARD: 1.10,
+    "blank": 0.005,
+    BLANK: 0.005,
+}
 SCALING = 0.62
 STARTUP_S = 3.0
 
@@ -35,8 +62,10 @@ STARTUP_S = 3.0
 class Execution:
     """How to run a conversion. Never changes the output.
 
-    ``workers``       page-worker processes (None: cores minus ``reserve``;
-                      1: everything in this process).
+    ``workers``       explicit page-worker processes (None: default for active
+                      engines; 1: everything in this process).
+    ``max_workers``   upper cap on workers (MCP and web pass this so the Docling
+                      memory budget still applies).
     ``window_pages``  pages per window (checkpoint granularity).
     ``page_store``    caller-owned :class:`PageCheckpointStore`; without one,
                       pages spool to a private temporary folder that is
@@ -47,6 +76,7 @@ class Execution:
     """
 
     workers: Optional[int] = None
+    max_workers: Optional[int] = None
     window_pages: int = 32
     page_store: Optional[PageCheckpointStore] = None
     resume: bool = True
@@ -55,10 +85,17 @@ class Execution:
     reserve: int = 2
     min_parallel_windows: int = 3
 
-    def worker_count(self, tasks: int) -> int:
+    def worker_count(self, tasks: int, *, docling: bool = False) -> int:
         if tasks < self.min_parallel_windows:
             return 1   # spawning workers costs more than it saves on short documents
-        count = self.workers if self.workers else default_workers(self.reserve)
+        if self.workers:
+            count = clip_docling_workers(self.workers, source="--workers") if docling else int(self.workers)
+        else:
+            count = default_workers(self.reserve, docling=docling)
+        if self.max_workers is not None:
+            count = min(int(count), max(1, int(self.max_workers)))
+        if docling and self.slots is not None and self.slots.docling_folder is not None:
+            count = min(int(count), self.slots.docling_count)
         return max(1, min(int(count), tasks))
 
 
@@ -69,7 +106,9 @@ def eligible(options) -> bool:
 
 def fingerprint(options) -> dict:
     """Options that change page results (assembly-only options are excluded)."""
-    return {"force_ocr": options.force_ocr, "tables": options.tables, "fast_path": options.fast_path,
+    return {"force_ocr": options.force_ocr, "tables": options.tables,
+            "ocr_engine": getattr(options, "ocr_engine", "auto"),
+            "fast_path": options.fast_path,
             "detect_headers": options.detect_headers,
             "page_range": list(options.page_range) if options.page_range else None}
 
@@ -84,11 +123,19 @@ def describe_estimate(kinds, workers: int) -> str:
     counts = {}
     for kind in kinds:
         counts[kind] = counts.get(kind, 0) + 1
-    scanned = counts.get("scan", 0) + counts.get("faint", 0)
+    text = counts.get("text", 0) + counts.get(DIGITAL_CLEAN, 0)
+    complex_digital = counts.get(DIGITAL_COMPLEX, 0)
+    scanned = (counts.get("scan", 0) + counts.get("faint", 0)
+               + counts.get(SCAN_STANDARD, 0) + counts.get(SCAN_HARD, 0))
+    blank = counts.get("blank", 0) + counts.get(BLANK, 0)
     seconds = estimate_seconds(kinds, workers)
     when = f"{seconds / 60:.0f} min" if seconds >= 90 else f"{max(1, round(seconds))} s"
-    return (f"{len(kinds):,} pages: {counts.get('text', 0):,} text, {scanned:,} scanned, "
-            f"{counts.get('blank', 0):,} blank; about {when} with {workers} worker"
+    parts = [f"{text:,} text"]
+    if complex_digital:
+        parts.append(f"{complex_digital:,} complex")
+    parts.append(f"{scanned:,} scanned")
+    parts.append(f"{blank:,} blank")
+    return (f"{len(kinds):,} pages: {', '.join(parts)}; about {when} with {workers} worker"
             f"{'s' if workers != 1 else ''}")
 
 
@@ -102,12 +149,7 @@ class _Stop(Exception):
 
 
 def _single_thread_onnx():
-    """One ONNX Runtime thread per page worker.
-
-    pymupdf-layout creates its sessions with default options, so every worker
-    would start an intra-op pool as wide as the machine: eight workers ran
-    eight such pools on ten cores. Parallelism comes from the workers.
-    """
+    """One ONNX Runtime thread per page worker."""
     try:
         import onnxruntime as ort
     except ImportError:
@@ -134,13 +176,10 @@ def _init_worker(cancel_event, progress_queue, quiet, slot_folder, slot_count, s
     from .._hardening import harden_worker
     harden_worker(quiet=quiet)
     if scratch:
-        # OCR images and other temporaries go to the conversion's private, locked
-        # scratch folder, never the shared system temp folder: if the conversion
-        # is killed, the next one removes them. The path is canonical: Leptonica
-        # rewrites a path starting with /tmp/ to the per-user Darwin temp folder,
-        # where Tesseract then cannot find the page image.
         import tempfile
-        os.environ["TMPDIR"] = tempfile.tempdir = os.path.realpath(scratch)
+        real_scratch = os.path.realpath(scratch)
+        os.environ["TMPDIR"] = tempfile.tempdir = real_scratch
+        os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(real_scratch, "torchinductor")
     _single_thread_onnx()
     _worker_state.update(cancel=cancel_event, queue=progress_queue,
                          slots=SlotPool(slot_folder, slot_count) if slot_folder else None)
@@ -162,11 +201,14 @@ def _task(kind, engine, ctx, pages):
         def page_done(number):
             queue.put(number)
         if kind == "classify":
-            from .pdf_engines import classify
-            return classify(ctx.path, pages, check_cancel, page_done)
+            from .pdf_engines import classify_triage
+            return classify_triage(ctx.path, pages, check_cancel, page_done)
         if kind == "preflight":
             from .pdf_engines import preflight_ocr
             return preflight_ocr(ctx.path, pages, check_cancel)
+        if kind == "header_sizes":
+            from .pdf_engines import collect_header_sizes
+            return collect_header_sizes(ctx.path, pages, check_cancel)
         from .pdf_engines import run_window
         return run_window(engine, ctx, pages, check_cancel, page_done)
     finally:
@@ -178,9 +220,10 @@ def _task(kind, engine, ctx, pages):
 class _Runner:
     """Runs tasks in this process or in a pool of hardened spawned workers."""
 
-    def __init__(self, execution: Execution, cancel, tasks: int, store=None):
+    def __init__(self, execution: Execution, cancel, tasks: int, store=None, *, docling: bool = False):
         self.execution, self.cancel, self.store = execution, cancel, store
-        self.workers = execution.worker_count(tasks)
+        self.docling = bool(docling)
+        self.workers = execution.worker_count(tasks, docling=self.docling)
         self.pool = None
         self.scratch = None
         self.held = []   # slots this runner's pool holds
@@ -193,15 +236,20 @@ class _Runner:
             from ..errors import Cancelled
             raise Cancelled("Conversion cancelled")
 
+    def _effective_slots(self):
+        """Always enforce the machine-wide Docling slot pool whenever Docling runs."""
+        if self.execution.slots is not None:
+            return self.execution.slots
+        return shared_slots() if self.docling else None
+
     def _start_pool(self):
         import multiprocessing
         from concurrent.futures import ProcessPoolExecutor
         context = multiprocessing.get_context("spawn")
         self.cancel_event, self.queue = context.Event(), context.Queue()
-        slots = self.execution.slots
+        slots = self._effective_slots()
         if slots is not None and not self.held:
-            # Reserve the budget before spawning: never more workers than free slots.
-            self.held = slots.reserve(self.workers, self.cancelled)
+            self.held = slots.reserve(self.workers, self.cancelled, docling=self.docling)
             if not self.held:
                 self._raise_if_cancelled()
             self.workers = len(self.held)
@@ -213,32 +261,34 @@ class _Runner:
                       str(self.scratch[0]) if self.scratch else None))
 
     def run(self, kind, jobs, on_result, on_page):
-        """``jobs``: [(engine, ctx, pages)]. Calls ``on_result(job, output)`` in
-        submission order and ``on_page(number)`` as pages finish.
-
-        Once a pool exists it runs everything, even if the slots it could
-        reserve left it one worker: this runner then never holds slots while
-        waiting for another (two conversions doing that would wait forever).
-        """
-        if self.pool is None and (self.workers <= 1 or len(jobs) <= 1):
+        isolate_docling = (
+            self.docling
+            and kind == "window"
+            and self.execution.min_parallel_windows <= 1
+            and any(engine == DOCLING for engine, _, _ in jobs)
+        )
+        if self.pool is None and not isolate_docling and (self.workers <= 1 or len(jobs) <= 1):
             return self._run_here(kind, jobs, on_result, on_page)
         return self._run_pool(kind, jobs, on_result, on_page)
 
     def _run_here(self, kind, jobs, on_result, on_page):
-        from .pdf_engines import classify, preflight_ocr, run_window
-        # Slots this runner already holds cover in-process work; never wait for more while holding them.
-        slots = self.execution.slots if not self.held else None
+        from .pdf_engines import classify_triage, preflight_ocr, run_window
+        slots = self._effective_slots() if not self.held else None
         for job in jobs:
             self._raise_if_cancelled()
             engine, ctx, pages = job
-            slot = slots.acquire(self.cancelled) if slots else None
+            use_docling_slot = bool(self.docling and kind == "window" and engine == DOCLING)
+            slot = slots.acquire(self.cancelled, docling=use_docling_slot) if slots else None
             if slots and slot is None:
                 self._raise_if_cancelled()
             try:
                 if kind == "classify":
-                    output = classify(ctx.path, pages, self._raise_if_cancelled, on_page)
+                    output = classify_triage(ctx.path, pages, self._raise_if_cancelled, on_page)
                 elif kind == "preflight":
                     output = preflight_ocr(ctx.path, pages, self._raise_if_cancelled)
+                elif kind == "header_sizes":
+                    from .pdf_engines import collect_header_sizes
+                    output = collect_header_sizes(ctx.path, pages, self._raise_if_cancelled)
                 else:
                     output = run_window(engine, ctx, pages, self._raise_if_cancelled, on_page)
             finally:
@@ -263,10 +313,9 @@ class _Runner:
         if self.pool is None:
             self._start_pool()
         pending, inflight, ready, order = deque(enumerate(jobs)), {}, {}, 0
-        limit = self.workers * 2  # bounded results in flight
+        limit = self.workers * 2
         try:
             while pending or inflight:
-                # Finished windows waiting for an earlier one count too: memory stays bounded.
                 while pending and len(inflight) + len(ready) < limit:
                     index, (engine, ctx, pages) = pending.popleft()
                     inflight[self.pool.submit(_task, kind, engine, ctx, pages)] = index
@@ -284,7 +333,6 @@ class _Runner:
                     except _Stop:
                         self._raise_if_cancelled()
                         raise ConversionFailed("Page worker stopped")
-                # Results are handed over in page order.
                 while order in ready:
                     if on_result(jobs[order], ready.pop(order)) is False:
                         for future in inflight:
@@ -298,7 +346,6 @@ class _Runner:
             raise
 
     def _stop(self):
-        """Stop workers fast: signal, cancel queued work, then terminate stragglers."""
         if self.pool is None:
             return
         self.cancel_event.set()
@@ -364,20 +411,34 @@ def _sha256_file(path) -> str:
 
 def convert_pdf_pages(path, source_name: str, options, execution: Optional[Execution] = None,
                       progress=None, cancel=None, source_sha256: str = "") -> PageSet:
-    """Convert the PDF at ``path`` (a private copy) into a :class:`PageSet`.
+    """Convert the PDF at ``path`` (a private copy) into a :class:`PageSet`."""
+    return _convert_document_pages(
+        path, source_name, options, execution, progress, cancel, source_sha256, source_kind="pdf",
+    )
 
-    Checkpoints are keyed by the SHA-256 of the bytes at ``path``. It is
-    computed here; a ``source_sha256`` the caller passes must equal it, or
-    :class:`InvalidOptions` is raised before any checkpoint is read. A
-    checkpoint folder recorded for another source is never resumed.
-    """
-    from ..errors import ConversionFailed, InvalidOptions
+
+def convert_image_pages_windowed(path, source_name: str, options, execution: Optional[Execution] = None,
+                                 progress=None, cancel=None, source_sha256: str = "") -> PageSet:
+    """Convert a TIFF/JPG/PNG at ``path`` through the page-window engine (workers, slots, checkpoints, resume)."""
+    return _convert_document_pages(
+        path, source_name, options, execution, progress, cancel, source_sha256, source_kind="image",
+    )
+
+
+def _convert_document_pages(path, source_name: str, options, execution: Optional[Execution],
+                            progress, cancel, source_sha256: str, *, source_kind: str) -> PageSet:
+    from ..errors import InvalidOptions
     execution = execution or Execution()
     path = str(path)
     digest = _sha256_file(path)
     if source_sha256 and source_sha256 != digest:
         raise InvalidOptions("The source digest does not match the document")
-    page_count, metadata = _open_document(path, source_name)
+    if source_kind == "image":
+        from .image_engine import image_frame_count
+        page_count = image_frame_count(path)
+        metadata = {"title": "", "author": "", "creation_date": "", "page_count": page_count}
+    else:
+        page_count, metadata = _open_document(path, source_name)
     if options.page_range:
         start, end = options.page_range
         if not 1 <= start <= end <= page_count:
@@ -399,10 +460,9 @@ def convert_pdf_pages(path, source_name: str, options, execution: Optional[Execu
             run.lock(wait=False)
             break
         except StaleCheckpoint:
-            run.close()   # removed by a finishing cleanup just now: open it again
+            run.close()
             run = None
         except OSError:
-            # Another live conversion owns these checkpoints: work privately instead.
             run.close()
             run = None
             break
@@ -412,7 +472,7 @@ def convert_pdf_pages(path, source_name: str, options, execution: Optional[Execu
         run.lock(wait=False)
     try:
         return _convert(run, path, source_name, options, execution, progress, cancel,
-                        page_count, metadata, selected, window, digest)
+                        page_count, metadata, selected, window, digest, source_kind=source_kind)
     except BaseException:
         if temporary:
             run.discard()
@@ -427,84 +487,176 @@ def _emit(progress, current, total, message, phase):
         progress(ProgressEvent(int(current), int(total), message, phase))
 
 
+def _preflight_kind(result) -> str:
+    """A faint page whose OCR found nothing (and did not fail) is blank; otherwise a scan."""
+    return "blank" if tuple(result) == ("", None) else "scan"
+
+
+def _doc_method(engines: dict, statuses: dict) -> str:
+    """Document-level method summary derived from the actual non-blank page engines."""
+    used = []
+    for n in sorted(engines):
+        if statuses.get(n) == "blank":
+            continue
+        eng = engines[n]
+        if eng and eng not in used:
+            used.append(eng)
+    if not used:
+        # All blank or empty: preserve pymupdf4llm when fast path handled it
+        all_engs = list(dict.fromkeys(engines.values()))
+        return all_engs[0] if all_engs else "pymupdf"
+    return "+".join(used)
+
+
 def _convert(run, path, source_name, options, execution, progress, cancel, page_count, metadata,
-             selected, window, digest):
+             selected, window, digest, *, source_kind: str = "pdf"):
     from .._deps import HAS_PYMUPDF4LLM
     from ..errors import ConversionFailed
+    from .pdf_engines import classify_triage, consistent_bates
 
     total = len(selected)
     recorded = (run.read_json("manifest.json") or {}).get("source_sha256")
     if not execution.resume or recorded != digest:
-        # A fresh start, or checkpoints recorded for another source: never reuse them.
         run.remove_windows()
         run.write_json("manifest.json", {"source_sha256": digest})
     manifest = run.read_json("manifest.json") or {}
-    planned_windows = len(range(0, total, window))
-    runner = _Runner(execution, cancel, planned_windows, run.store)
+
+    def check_cancel():
+        if cancel is not None and cancel.cancelled:
+            from ..errors import Cancelled
+            raise Cancelled("Conversion cancelled")
+
+    # 1. Per-page triage (saved in manifest so resume never repeats it).
+    #    Clean digital triage does zero rendering (~0.2 ms/page), and image triage
+    #    seeks one frame at a time without decoding the whole TIFF into memory.
+    kinds = manifest.get("kinds") if manifest.get("page_count") == page_count else None
+    triages = manifest.get("triages") if manifest.get("page_count") == page_count else None
+    mixed_list = manifest.get("mixed_orientations") if manifest.get("page_count") == page_count else None
+    if not (isinstance(kinds, dict) and isinstance(triages, dict)
+            and set(map(str, selected)) <= set(kinds)
+            and set(map(str, selected)) <= set(triages)):
+        done = [0]
+        _emit(progress, 0, total, "Checking pages...", "classify")
+
+        def classified(number):
+            done[0] += 1
+            if done[0] == total or done[0] % 25 == 0:
+                _emit(progress, done[0], total, "Checking pages...", "classify")
+
+        if source_kind == "image":
+            from .image_engine import classify_image_triage
+            found = classify_image_triage(path, selected, check_cancel, classified)
+        else:
+            found = classify_triage(path, selected, check_cancel, classified)
+        kinds = {str(n): item[0] for n, item in found.items()}
+        triages = {str(n): item[1] for n, item in found.items()}
+        dims = {n: item[2] for n, item in found.items()}
+        mixed_set = detect_mixed_orientations(dims)
+        mixed_list = sorted(mixed_set)
+        manifest = {
+            "source_sha256": digest,
+            "page_count": page_count,
+            "kinds": kinds,
+            "triages": triages,
+            "mixed_orientations": mixed_list,
+        }
+        run.write_json("manifest.json", manifest)
+
+    page_kinds = {n: kinds[str(n)] for n in selected}
+    page_triages = {n: triages[str(n)] for n in selected}
+    mixed_orientations = set(mixed_list or ())
+
+    # 2. Blank-back preflight OCR for faint pages (PDF only, when automatic routing active).
+    router = Router(options, HAS_PYMUPDF4LLM if source_kind == "pdf" else False)
+    preflight = {int(k): tuple(v) for k, v in (manifest.get("preflight") or {}).items()}
+    planned_windows_est = max(1, len(range(0, total, window)))
+
+    # Decide if Docling will actually run (models ready + any page routed to Docling).
+    prelim_routes = router.route_pages(page_triages)
+    resolved_models_dir = str(models.models_dir())
+    docling_models_ready = models.models_ready(resolved_models_dir)
+    uses_docling = any(eng == DOCLING for _, eng in prelim_routes.values()) and docling_models_ready
+
+    runner = _Runner(execution, cancel, planned_windows_est, run.store, docling=uses_docling)
     try:
-        # 1. Triage (saved in the manifest, so a resume never repeats it).
-        kinds = manifest.get("kinds") if manifest.get("page_count") == page_count else None
-        if not (isinstance(kinds, dict) and set(map(str, selected)) <= set(kinds)):
-            found, done = {}, [0]
-            _emit(progress, 0, total, "Checking pages...", "classify")
-
-            def classified(number):
-                done[0] += 1
-                if done[0] == total or done[0] % 25 == 0:
-                    _emit(progress, done[0], total, "Checking pages...", "classify")
-            batch = max(window, 64)
-            jobs = [(None, WindowContext(path=path), selected[i:i + batch]) for i in range(0, total, batch)]
-            runner.run("classify", jobs, lambda job, out: found.update(out), classified)
-            kinds = {str(n): kind for n, kind in found.items()}
-            manifest = {"source_sha256": digest, "page_count": page_count, "kinds": kinds}
-            run.write_json("manifest.json", manifest)
-        page_kinds = {n: kinds[str(n)] for n in selected}
-
-        # 2. Blank-back preflight OCR (v3.0: only on the fast path, only if no page is a scan).
-        #    A saved result that failed (Tesseract missing, say) is retried on resume, like a
-        #    failed window; if that reclassifies a page, the route is chosen again and every
-        #    window converted with another route or with the failed result is converted again.
-        router = Router(options, HAS_PYMUPDF4LLM)
-        preflight = {int(k): tuple(v) for k, v in (manifest.get("preflight") or {}).items()}
-        if router.wants_preflight(page_kinds.values()):
+        if source_kind == "pdf" and router.wants_preflight(page_kinds.values()):
             redo = [n for n, kind in page_kinds.items() if kind == "faint"
                     and (not manifest.get("preflight_done") or n not in preflight or preflight[n][1])]
             if redo:
-                found = {}
-                jobs = [(None, WindowContext(path=path), redo[i:i + window]) for i in range(0, len(redo), window)]
-                runner.run("preflight", jobs, lambda job, out: found.update(out), lambda number: None)
-                if any(_preflight_kind(found[n]) != _preflight_kind(preflight[n]) for n in redo if n in preflight):
-                    manifest.pop("route", None)
-                preflight.update({n: tuple(found[n]) for n in redo})
+                found_pf = {}
+                pf_jobs = [(None, WindowContext(path=path), redo[i:i + window])
+                           for i in range(0, len(redo), window)]
+                runner.run("preflight", pf_jobs, lambda job, out: found_pf.update(out), lambda number: None)
+                preflight.update({n: tuple(found_pf[n]) for n in redo})
                 manifest.update(preflight={str(k): list(v) for k, v in preflight.items()}, preflight_done=True)
                 run.write_json("manifest.json", manifest)
         for number, result in preflight.items():
             if page_kinds.get(number) == "faint":
-                page_kinds[number] = _preflight_kind(result)
+                pk = _preflight_kind(result)
+                page_kinds[number] = pk
+                if pk == "blank":
+                    page_triages[number] = BLANK
+                else:
+                    page_triages[number] = SCAN_HARD
+
+        # 3. Per-page routing & window planning (consecutive pages with same tier+engine).
+        page_routes = router.route_pages(page_triages)
+        plan = plan_windows(selected, page_routes, window)
+
+        # Adjust worker count and slot mode to exact window count if pool hasn't started yet.
+        if runner.pool is None:
+            uses_docling = any(eng == DOCLING for _, _, _, eng in plan) and docling_models_ready
+            runner.docling = uses_docling
+            runner.workers = execution.worker_count(len(plan), docling=uses_docling)
 
         workers = runner.workers
-        _emit(progress, 0, total, describe_estimate(list(page_kinds.values()), workers), "estimate")
+        _emit(progress, 0, total, describe_estimate(list(page_triages.values()), workers), "estimate")
 
-        # 3. Route, then convert window by window.
-        route = manifest.get("route") or router.document_route(page_kinds.values())
-        ctx = WindowContext(path=path, force_ocr=options.force_ocr, tables=options.tables,
-                            detect_headers=options.detect_headers)
-        while True:
-            outcome = _run_route(run, runner, route, ctx, selected, window, page_kinds, preflight,
-                                 progress, total)
-            if outcome is not None:
-                break
-            route = router.fallback_route(route)  # the fast path could not handle the document
-            manifest["route"] = route
-            run.write_json("manifest.json", manifest)
-        statuses, bates, header_sizes, page_warnings, window_warnings, windows = outcome
-        if manifest.get("route") != route:
-            manifest["route"] = route
-            run.write_json("manifest.json", manifest)
+        # 3b. Collect heading font sizes from text-layer pages routed away from Tier 0
+        #     (e.g. digital_complex table pages routed to Docling) so clean digital pages
+        #     keep the exact same document-wide heading ranking as main.
+        has_fast = source_kind == "pdf" and any(eng == FAST for _, _, _, eng in plan)
+        extra_header_pages = (
+            [n for n in selected if page_kinds.get(n) == "text" and page_routes[n][1] != FAST]
+            if has_fast else []
+        )
+        extra_header_sizes: set[int] = set()
+        if extra_header_pages:
+            if (manifest.get("extra_header_pages") == extra_header_pages
+                    and isinstance(manifest.get("extra_header_sizes"), list)):
+                extra_header_sizes = {int(s) for s in manifest["extra_header_sizes"]}
+            else:
+                hs_found: set[int] = set()
+                hs_jobs = [(None, WindowContext(path=path), extra_header_pages[i:i + window])
+                           for i in range(0, len(extra_header_pages), window)]
+                runner.run("header_sizes", hs_jobs, lambda job, out: hs_found.update(out), lambda number: None)
+                extra_header_sizes = hs_found
+                manifest.update(
+                    extra_header_pages=extra_header_pages,
+                    extra_header_sizes=sorted(extra_header_sizes),
+                )
+                run.write_json("manifest.json", manifest)
+
+        # 4. Run windows with per-window checkpoint keys (tier, route, engine, model_revision).
+        active_rev = models.active_model_revision(resolved_models_dir)
+        ctx = WindowContext(
+            path=path,
+            source_kind=source_kind,
+            force_ocr=options.force_ocr,
+            tables=options.tables,
+            detect_headers=options.detect_headers,
+            ocr_engine=getattr(options, "ocr_engine", "auto"),
+            models_dir=resolved_models_dir,
+            mixed_orientations=mixed_orientations,
+        )
+        statuses, actual_triages, actual_engines, fallbacks, bates, header_sizes, page_warnings, window_warnings, final_windows = (
+            _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, active_rev,
+                      progress, total, docling_models_ready, extra_header_sizes=extra_header_sizes)
+        )
     finally:
         runner.close()
 
-    # 4. Zero silent drops: every page of the document has exactly one status.
+    # 5. Zero silent drops: every page of the document has exactly one status.
     for number in range(1, page_count + 1):
         if number not in statuses:
             if number in page_kinds:
@@ -513,56 +665,74 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
     warnings = list(dict.fromkeys(window_warnings))
     for number in selected:
         warnings.extend(page_warnings.get(number, ()))
-    method = "pymupdf4llm" if route == "pymupdf4llm" else "pymupdf"
-    from .pdf_engines import consistent_bates
+    method = _doc_method(actual_engines, statuses)
     bates = consistent_bates(bates, len(selected))
-    return PageSet(run=run, page_count=page_count, windows=windows, statuses=statuses, bates=bates,
-                   header_sizes=header_sizes, method=method, source_name=source_name,
-                   metadata=metadata if options.include_metadata else None, wrap_xml=options.wrap_xml,
-                   warnings=warnings)
+    return PageSet(
+        run=run,
+        page_count=page_count,
+        windows=final_windows,
+        statuses=statuses,
+        bates=bates,
+        header_sizes=header_sizes,
+        method=method,
+        source_name=source_name,
+        metadata=metadata if options.include_metadata else None,
+        wrap_xml=options.wrap_xml,
+        warnings=warnings,
+        triages=actual_triages,
+        engines=actual_engines,
+        fallbacks=fallbacks,
+    )
 
 
-def _preflight_kind(result) -> str:
-    """v3.0: a faint page whose OCR found nothing (and did not fail) is blank; otherwise a scan."""
-    return "blank" if tuple(result) == ("", None) else "scan"
-
-
-def _run_route(run, runner, route, ctx, selected, window, page_kinds, preflight, progress, total):
-    """Convert every window with ``route``. Returns the collected results, or
-    None if the fast path proved unusable (the caller re-routes)."""
-    plan = [(selected[i], selected[min(i + window, len(selected)) - 1]) for i in range(0, len(selected), window)]
+def _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, active_rev,
+              progress, total, docling_models_ready, *, extra_header_sizes=()):
+    """Execute a mixed-route window plan with per-window checkpoint validation and fallback."""
     saved = run.windows()
-    statuses, bates, header_sizes, page_warnings, window_warnings = {}, {}, set(), {}, []
-    usable = [True]
+    statuses, actual_triages, actual_engines, fallbacks = {}, {}, {}, {}
+    bates, header_sizes, page_warnings, window_warnings = {}, set(extra_header_sizes), {}, []
+    missing_model_pages = []
     done = [0]
 
-    def absorb(first, last, pages, warnings):
-        if route == "pymupdf4llm" and not all(p.kind == "blank" or p.nonempty for p in pages):
-            usable[0] = False   # v3.0: an empty non-blank page sends the whole document per page
-            return False
-        for page in pages:
+    def absorb(pages_out, warnings_out, fallback_reason=""):
+        for page in pages_out:
             statuses[page.number] = page.status
+            actual_triages[page.number] = page.triage or page_triages.get(page.number, "")
+            actual_engines[page.number] = page.engine
+            if page.fallback:
+                fallbacks[page.number] = True
             if page.bates:
                 bates[page.number] = page.bates
             header_sizes.update(size for _, size in page.headers)
             if page.warnings:
                 page_warnings[page.number] = list(page.warnings)
-        window_warnings.extend(warnings)
-        return True
+            elif page.number in page_warnings:
+                del page_warnings[page.number]
+        window_warnings.extend(warnings_out)
+        if fallback_reason == "models_missing":
+            for page in pages_out:
+                if page.fallback:
+                    missing_model_pages.append(page.number)
 
     todo = []
-    for first, last in plan:
-        loaded = run.load_window(run.window_name(first, last)) if saved.get((first, last)) == route else None
-        if loaded is not None and any(page.status == "failed" or page.retry for page in loaded[3]):
-            # Retried: a missing OCR engine, say, may have been installed since. That includes
-            # a page whose forced OCR failed but whose text layer stood in for it.
+    for first, last, tier, route_engine in plan:
+        expected_rev = active_rev if route_engine == DOCLING else ""
+        expected_wkey = window_checkpoint_key(tier, route_engine, route_engine, expected_rev)
+        loaded = run.load_window(run.window_name(first, last)) if saved.get((first, last)) == expected_wkey else None
+        if loaded is not None and any(
+            page.status == "failed" or page.retry or page.fallback for page in loaded[3]
+        ):
+            # Retry failed, OCR-errored, or Docling-fallen-back windows (e.g. after `doc2md models download`).
             loaded = None
-        if loaded is not None and absorb(first, last, loaded[3], loaded[4]):
+        if loaded is not None:
+            if route_engine == FAST and not all(p.kind == "blank" or p.nonempty for p in loaded[3]):
+                loaded = None
+        if loaded is not None:
+            absorb(loaded[3], loaded[4])
             done[0] += last - first + 1
             continue
-        if not usable[0]:
-            return None
-        todo.append((first, last))
+        todo.append((first, last, tier, route_engine))
+
     if done[0]:
         _emit(progress, done[0], total, f"Resumed: {done[0]:,} pages from checkpoints", "extract")
 
@@ -570,32 +740,85 @@ def _run_route(run, runner, route, ctx, selected, window, page_kinds, preflight,
         done[0] += 1
         _emit(progress, done[0], total, "Converting pages...", "extract")
 
+    # Separate fallback retries for any FAST window that fails fast_path_ok or leaves non-blank empty.
+    retry_windows = []
+
     def finished(job, output):
         engine, ctx_window, pages = job
-        if route == "pymupdf4llm" and not output.fast_path_ok:
-            usable[0] = False
-            return False
-        if not absorb(pages[0], pages[-1], output.pages, output.warnings):
-            return False
-        run.save_window(pages[0], pages[-1], output.pages, output.warnings, route)
+        first, last = pages[0], pages[-1]
+        tier, route_engine = job_meta[(first, last)]
+        if engine == FAST and (
+            not output.fast_path_ok
+            or not all(p.kind == "blank" or p.nonempty for p in output.pages)
+        ):
+            # Re-run this window via fallback engine (Docling if ready, else PerPage).
+            retry_windows.append((first, last, tier, route_engine))
+            return True
+        actual_engine = engine
+        actual_tier = tier
+        actual_rev = active_rev if engine == DOCLING else ""
+        if output.fallback_pages:
+            actual_tier = "tier1_fallback"
+            actual_engine = "pymupdf" if all(p.engine == "pymupdf" for p in output.pages if p.status != "blank") else engine
+            if output.fallback_reason == "models_missing":
+                actual_rev = ""
+        absorb(output.pages, output.warnings, output.fallback_reason)
+        run.save_window(first, last, output.pages, output.warnings, actual_engine,
+                        tier=actual_tier, route=route_engine, model_revision=actual_rev)
         return True
 
-    jobs = []
-    for first, last in todo:
-        pages = list(range(first, last + 1))
-        window_ctx = WindowContext(
-            path=ctx.path, force_ocr=ctx.force_ocr, tables=ctx.tables, detect_headers=ctx.detect_headers,
-            kinds={n: page_kinds[n] for n in pages},
-            preflight={n: preflight[n] for n in pages if n in preflight})
-        jobs.append((route, window_ctx, pages))
-    if jobs and runner.run("window", jobs, finished, page_finished) is False or not usable[0]:
-        return None
-    # Drop windows of an earlier, different window size so the folder holds one layout.
-    keep = {run.window_name(first, last) for first, last in plan}
+    def make_jobs(window_specs):
+        jobs = []
+        meta = {}
+        for first, last, tier, route_engine in window_specs:
+            pages = list(range(first, last + 1))
+            window_ctx = WindowContext(
+                path=ctx.path,
+                source_kind=ctx.source_kind,
+                force_ocr=ctx.force_ocr,
+                tables=ctx.tables,
+                detect_headers=ctx.detect_headers,
+                ocr_engine=ctx.ocr_engine,
+                models_dir=ctx.models_dir,
+                kinds={n: page_kinds[n] for n in pages},
+                triages={n: page_triages[n] for n in pages},
+                mixed_orientations=ctx.mixed_orientations,
+                preflight={n: preflight[n] for n in pages if n in preflight},
+            )
+            jobs.append((route_engine, window_ctx, pages))
+            meta[(first, last)] = (tier, route_engine)
+        return jobs, meta
+
+    jobs, job_meta = make_jobs(todo)
+    if jobs:
+        runner.run("window", jobs, finished, page_finished)
+
+    # Handle any Tier 0 fast-path windows that couldn't handle their pages:
+    # digital pages fall back to the per-page text layer (pymupdf), never full OCR.
+    if retry_windows:
+        fb_specs = [(first, last, "legacy", PER_PAGE) for first, last, _, _ in retry_windows]
+        retry_windows.clear()
+        jobs, job_meta = make_jobs(fb_specs)
+        runner.run("window", jobs, finished, page_finished)
+
+    if missing_model_pages:
+        label = (f"page {missing_model_pages[0]}" if len(missing_model_pages) == 1
+                 else f"pages {collapse_ranges(missing_model_pages)}")
+        window_warnings.insert(
+            0,
+            f"Docling models are not installed; {label} fell back to local OCR. "
+            f"Run '{models.DOWNLOAD_COMMAND}' (or '{models.OFFLINE_INSTALL_HINT}' offline).",
+        )
+
+    final_windows = [(first, last) for first, last, _, _ in plan]
+    keep = {run.window_name(first, last) for first, last in final_windows}
     for name in list(run.names()):
         if name.startswith("w") and name.endswith(".json") and name not in keep:
             try:
                 os.unlink(name, dir_fd=run.fd)
             except OSError:
                 pass
-    return statuses, bates, header_sizes, page_warnings, window_warnings, plan
+    return (
+        statuses, actual_triages, actual_engines, fallbacks,
+        bates, header_sizes, page_warnings, window_warnings, final_windows,
+    )

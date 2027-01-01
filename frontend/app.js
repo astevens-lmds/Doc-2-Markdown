@@ -244,7 +244,10 @@ function initDoc2MdApp() {
     // ---- State ----
     const state = {
         preset: 'fast',
-        supportedExtensions: ['.pdf', '.docx', '.txt', '.msg', '.eml', '.epub', '.mobi'],
+        supportedExtensions: [
+            '.pdf', '.docx', '.txt', '.msg', '.eml', '.epub', '.mobi',
+            '.tif', '.tiff', '.jpg', '.jpeg', '.png',
+        ],
         features: { reveal_in_finder: true, ocr_models: false, rerun_page: false },
         systemMemoryGb: null,
         lowMemoryMachine: false,
@@ -495,9 +498,9 @@ function initDoc2MdApp() {
             ? '1 file ready'
             : `${supported.length} files queued (will convert one at a time)`;
 
-        const firstPdf = supported.find(f => f.name.toLowerCase().endsWith('.pdf')) || supported[0];
+        const firstPaged = supported.find(f => isPagedFilename(f.name)) || supported[0];
         const fd = new FormData();
-        fd.append('file', firstPdf);
+        fd.append('file', firstPaged);
         try {
             const info = await (await api('/api/inspect', { method: 'POST', body: fd })).json();
             renderPreflightInfo(info, supported.length);
@@ -547,6 +550,13 @@ function initDoc2MdApp() {
         }
         startStagedConversion();
     });
+
+    const PAGED_EXTENSIONS = new Set(['.pdf', '.tif', '.tiff', '.jpg', '.jpeg', '.png']);
+    function isPagedFilename(name) {
+        const lower = String(name || '').toLowerCase();
+        const dot = lower.lastIndexOf('.');
+        return dot >= 0 && PAGED_EXTENSIONS.has(lower.slice(dot));
+    }
 
     function showPreflightLoading(title, subtitle) {
         $('preflight-card').classList.remove('hidden');
@@ -662,10 +672,10 @@ function initDoc2MdApp() {
         fd.append('output_format', outputFormatSelect.value || 'markdown');
         if (optLowMemory.checked) fd.append('low_memory', 'true');
         const splitVal = Number(splitPagesInput.value || 0);
-        if (splitVal > 0 && file.name.toLowerCase().endsWith('.pdf') && !optLocalAi.checked) {
+        if (splitVal > 0 && isPagedFilename(file.name) && !optLocalAi.checked) {
             fd.append('split_pages', String(Math.floor(splitVal)));
         }
-        if (pageStartInput.value.trim() && pageEndInput.value.trim() && file.name.toLowerCase().endsWith('.pdf') && !optLocalAi.checked) {
+        if (pageStartInput.value.trim() && pageEndInput.value.trim() && isPagedFilename(file.name) && !optLocalAi.checked) {
             fd.append('page_start', pageStartInput.value.trim());
             fd.append('page_end', pageEndInput.value.trim());
         }

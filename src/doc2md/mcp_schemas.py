@@ -60,7 +60,7 @@ class Folder(Model):
     output_dir: Name | None = None
     mode: Mode = "local_ocr"
     recursive: bool = False
-    extensions: list[Name] = Field(default_factory=list, max_length=7)
+    extensions: list[Name] = Field(default_factory=list, max_length=16)
     skip_existing: bool = True
     overwrite: bool = False
     max_files: int = Field(default=500, ge=1, le=500)
@@ -108,6 +108,11 @@ class Capabilities(Model):
     limits: dict[str, int]
 
 
+class PageClass(Model):
+    page: int
+    triage: str
+
+
 class Inspection(Model):
     source_id: str
     format: str
@@ -119,6 +124,8 @@ class Inspection(Model):
     low_text_pages: list[int]
     est_tokens: int | None = None
     recommended_mode: Mode
+    triage_counts: dict[str, int] | None = None
+    page_classes: list[PageClass] | None = None
     estimate: "Estimate | None" = None
 
 

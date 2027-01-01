@@ -4,7 +4,7 @@
   "options": {},
   "error": null,
   "status": "ok",
-  "method": "pymupdf",
+  "method": "pymupdf4llm+docling",
   "pages": [
     "ok",
     "ok",
@@ -12,7 +12,7 @@
   ],
   "warnings": [],
   "structure": {
-    "headings": 3,
+    "headings": 1,
     "list_items": 0,
     "table_rows": 0,
     "page_markers": 3
@@ -29,9 +29,8 @@
     "SCANNED EXHIBIT"
   ],
   "absent": [
-    "extraction failed"
+    "extraction failed",
+    "# Cover letter"
   ],
-  "known_issues": [
-    "One scanned page sends the whole document to the legacy extractor, so text lines become # headings (PR #8 finding 3; Phase 3)."
-  ]
+  "reason": "Phase 3b: per-page triage keeps digital_clean pages 1 and 3 on Tier 0 pymupdf4llm (fixing PR #8 bogus # headings) and routes scan_standard page 2 to Tier 1 Docling."
 }

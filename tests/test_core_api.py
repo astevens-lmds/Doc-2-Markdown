@@ -38,7 +38,7 @@ def test_every_format_returns_a_typed_result_and_writes_nothing(tmp_path, monkey
         assert result.markdown.strip() and result.method
         assert result.source.name == source.name
         json.dumps(result.to_dict())
-        if source.suffix == ".pdf":
+        if source.suffix.lower() in (".pdf", *doc2md.IMAGE_EXTENSIONS):
             assert [p.number for p in result.pages] == list(range(1, result.source.page_count + 1))
             assert {p.status for p in result.pages} <= {"ok", "blank", "failed"}
         else:
@@ -52,7 +52,8 @@ def test_page_statuses_and_partial(tmp_path, fake_ocr):
     assert blank.blank_pages == [2]
     failed = doc2md.convert(build("failed_ocr_pdf", tmp_path / "b"))
     assert failed.status == "partial" and failed.failed_pages == [1]
-    assert failed.warnings == ("Page 1: local OCR failed (TimeoutError).",)
+    assert "Page 1: local OCR failed (TimeoutError)." in failed.warnings
+    assert any("doc2md models download" in w for w in failed.warnings)
 
 
 @pytest.mark.parametrize("content, error, legacy", [

@@ -8,7 +8,7 @@ from .. import __version__
 
 # Bump the suffix whenever a page engine's output for the same input changes:
 # checkpoints from another engine version are never reused.
-ENGINE_FORMAT = 1
+ENGINE_FORMAT = 2
 ENGINE_VERSION = f"{__version__}/pw{ENGINE_FORMAT}"
 PAGE_STATUSES = ("ok", "blank", "failed", "skipped")
 # The page warning every failed OCR attempt leaves (readers/pdf.py ``_page_text``).
@@ -36,13 +36,19 @@ class PageResult:
     headers: list = field(default_factory=list)
     nonempty: bool = True            # body has visible text (fast-path validity rule)
     warnings: list = field(default_factory=list)
-    kind: str = ""                   # triage: text | scan | faint | blank
+    kind: str = ""                   # legacy coarse kind: text | scan | faint | blank
+    triage: str = ""                 # digital_clean | digital_complex | scan_standard | scan_hard | blank
+    tier: str = ""                   # tier0 | tier1 | tier1_fallback | legacy
     bates: Optional[str] = None
-    retry: bool = False              # OCR was attempted and failed: redo on resume, even if
-                                     # fallback text made the page usable
+    fallback: bool = False           # Tier 1 fell back to local OCR
+    retry: bool = False              # OCR or Docling failed/fell back: redo on resume
 
     def to_json(self) -> dict:
         data = {"n": self.number, "s": self.status, "e": self.engine, "t": self.text, "k": self.kind}
+        if self.triage:
+            data["tc"] = self.triage
+        if self.tier:
+            data["tr"] = self.tier
         if self.headers:
             data["h"] = self.headers
         if not self.nonempty:
@@ -51,6 +57,8 @@ class PageResult:
             data["w"] = self.warnings
         if self.bates:
             data["b"] = self.bates
+        if self.fallback:
+            data["fb"] = True
         if self.retry:
             data["r"] = True
         return data
@@ -73,30 +81,40 @@ class PageResult:
                 raise ValueError("page")
             clean.append(item)
         bates = data.get("b")
+        fallback = data.get("fb") is True
         return cls(number=number, status=status, engine=engine, text=text, headers=clean,
                    nonempty=data.get("ne", True) is not False, warnings=list(warnings),
-                   kind=str(data.get("k", "")), bates=bates if isinstance(bates, str) else None,
+                   kind=str(data.get("k", "")), triage=str(data.get("tc", "")),
+                   tier=str(data.get("tr", "")), bates=bates if isinstance(bates, str) else None,
+                   fallback=fallback,
                    # Checkpoints written before the flag existed still record the OCR error.
-                   retry=data.get("r") is True or ocr_failed(warnings))
+                   retry=data.get("r") is True or fallback or ocr_failed(warnings))
 
 
 @dataclass
 class WindowContext:
     """Everything a page engine needs, picklable for worker processes."""
 
-    path: str                        # the private copy of the PDF
+    path: str                        # the private copy of the PDF or image
+    source_kind: str = "pdf"         # pdf | image
     force_ocr: bool = False
     tables: str = "auto"             # auto | pdfplumber | tabula | off
     detect_headers: bool = True
-    kinds: dict = field(default_factory=dict)      # page number -> triage kind
-    preflight: dict = field(default_factory=dict)  # page number -> (text, error) from blank-back OCR
+    ocr_engine: str = "auto"         # auto | docling | tesseract
+    models_dir: str = ""             # resolved Docling artifacts path (inherited by workers)
+    kinds: dict = field(default_factory=dict)       # page number -> legacy kind
+    triages: dict = field(default_factory=dict)     # page number -> Phase 3b triage class
+    mixed_orientations: set = field(default_factory=set)
+    preflight: dict = field(default_factory=dict)   # page number -> (text, error) from blank-back OCR
 
 
 @dataclass
 class WindowOutput:
     pages: list                      # [PageResult]
-    warnings: list = field(default_factory=list)   # window-level (table pass), shown once
+    warnings: list = field(default_factory=list)    # window-level (table pass), shown once
     fast_path_ok: bool = True        # False: the fast path could not handle this window
+    fallback_pages: list = field(default_factory=list)
+    fallback_reason: str = ""
 
 
 class PageEngine(Protocol):

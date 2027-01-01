@@ -11,6 +11,10 @@ _os.environ["ORT_DISABLE_TELEMETRY"] = "1"
 # requests even with local_files_only=True. Models must already be on disk.
 _os.environ["HF_HUB_OFFLINE"] = "1"
 _os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+_os.environ["HF_HUB_DISABLE_UPDATE_CHECK"] = "1"
+_os.environ["TRANSFORMERS_OFFLINE"] = "1"
+_os.environ["DO_NOT_TRACK"] = "1"
+_os.environ["OTEL_SDK_DISABLED"] = "true"
 
 import sys
 from pathlib import Path

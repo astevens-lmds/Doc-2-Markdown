@@ -126,6 +126,15 @@ def partial_fax(folder):
     return synthetic.build_partial_fax(Path(folder) / "fax.pdf")
 
 
+@pytest.fixture
+def batch_in_process(monkeypatch):
+    """batch runs Docling windows in child processes, where this module's fake OCR
+    does not exist; keep them in this process so the fake can fail page 1."""
+    import doc2md.engine as engine
+    real = engine.Execution
+    monkeypatch.setattr(engine, "Execution", lambda **kw: real(**{**kw, "min_parallel_windows": 3}))
+
+
 def test_convert_partial_never_replaces_existing_output(tmp_path, capsys):
     source = partial_fax(tmp_path / "in")
     target = tmp_path / "out" / "fax.md"
@@ -146,7 +155,7 @@ def test_convert_partial_never_replaces_existing_output(tmp_path, capsys):
     assert sorted(p.name for p in fresh.parent.iterdir()) == ["fax.partial.md"]
 
 
-def test_batch_partial_never_replaces_existing_output(tmp_path, capsys):
+def test_batch_partial_never_replaces_existing_output(tmp_path, capsys, batch_in_process):
     folder = tmp_path / "case"
     partial_fax(folder)
     build("note_txt", folder)
@@ -244,7 +253,7 @@ def test_a_linked_manifest_is_ignored(tmp_path, capsys):
 
 # --- PR #9 re-review, high 7: partials always exclusive; replace only what was seen -
 
-def test_batch_fresh_partial_uses_the_partial_name(tmp_path, capsys):
+def test_batch_fresh_partial_uses_the_partial_name(tmp_path, capsys, batch_in_process):
     folder = tmp_path / "case"
     partial_fax(folder)
     code, out, _ = run(capsys, "batch", folder, "--json")

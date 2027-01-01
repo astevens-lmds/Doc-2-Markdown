@@ -4,13 +4,13 @@
   "options": {},
   "error": null,
   "status": "ok",
-  "method": "pymupdf",
+  "method": "docling",
   "pages": [
     "ok"
   ],
   "warnings": [],
   "structure": {
-    "headings": 0,
+    "headings": 1,
     "list_items": 0,
     "table_rows": 0,
     "page_markers": 1
@@ -22,5 +22,6 @@
   "max": {
     "dup": 0.0,
     "replacement_chars": 0
-  }
+  },
+  "reason": "Phase 3b: scan_standard pages route to Tier 1 Docling (Heron layout + ocrmac/Tesseract) with 1.00 recall, 1.00 order, and 0.00 dup."
 }

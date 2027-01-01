@@ -3,6 +3,9 @@ import os as _os
 _os.environ["ORT_DISABLE_TELEMETRY"] = "1"
 _os.environ["HF_HUB_OFFLINE"] = "1"
 _os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+_os.environ["HF_HUB_DISABLE_UPDATE_CHECK"] = "1"
+_os.environ["TRANSFORMERS_OFFLINE"] = "1"
+_os.environ["DO_NOT_TRACK"] = "1"
 _os.environ["OTEL_SDK_DISABLED"] = "true"
 
 import argparse
@@ -161,10 +164,12 @@ class Service:
     async def dispatch(self, ctx, name, args):
         policy = await self.policy(ctx)
         if name == "get_capabilities":
+            from . import models
+            engines = ["PyMuPDF", "PyMuPDF4LLM", "Docling" if models.models_ready() else "Docling (models missing)",
+                       "pdfplumber", "python-docx", "ebooklib", "mobi", "extract-msg", "email", "text"]
             return dict(egress="LOCAL ONLY. No cloud providers. Use an offline client and model.",
                         formats=list(SUPPORTED_EXTENSIONS), version=__version__,
-                        engines=["PyMuPDF", "PyMuPDF4LLM", "pdfplumber", "python-docx", "ebooklib",
-                                 "mobi", "extract-msg", "email", "text"],
+                        engines=engines,
                         tesseract=bool(shutil.which("tesseract")),
                         local_ai=bool(_os.getenv("DOC2MD_LOCAL_MODEL")),
                         allowed_roots=list(map(_display_path, policy.roots)), write_roots=list(map(_display_path, policy.writes)),

@@ -1,0 +1,26 @@
+{
+  "fixture": "multi_col_pdf",
+  "source": "multicol.pdf",
+  "options": {},
+  "error": null,
+  "status": "ok",
+  "method": "pymupdf4llm",
+  "pages": [
+    "ok"
+  ],
+  "warnings": [],
+  "structure": {
+    "headings": 2,
+    "list_items": 0,
+    "table_rows": 0,
+    "page_markers": 1
+  },
+  "min": {
+    "recall": 1.0,
+    "order": 1.0
+  },
+  "max": {
+    "dup": 0.0,
+    "replacement_chars": 0
+  }
+}
