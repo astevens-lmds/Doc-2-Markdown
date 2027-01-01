@@ -106,9 +106,7 @@ class Router:
 
     @staticmethod
     def fallback_route(route: str) -> str:
-        """Fallback engine if a window's primary engine fails."""
-        if route == FAST:
-            return DOCLING
+        """Fallback engine if a window's primary engine fails (text layer via pymupdf)."""
         return PER_PAGE
 
 

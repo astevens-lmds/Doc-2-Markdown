@@ -702,6 +702,138 @@ def test_b4_multipage_tiff_uses_page_window_engine_checkpoints_and_mcp_page_limi
         res2.release()
 
 
+# --- 8. Follow-up regressions ------------------------------------------------
+
+def test_models_from_refuses_symlinks_and_status_matches_ready_on_symlinked_root(tmp_path, monkeypatch):
+    """Follow-ups 1–3: --from refuses symlinks, status==ready on symlinked root, models_dir ignores DOC2MD_DATA_DIR."""
+    payload = b'{"test": "docling-model-weights"}'
+    digest = hashlib.sha256(payload).hexdigest()
+    fake_spec = (
+        models.ModelSpec(
+            name="tiny",
+            repo_id="docling-project/tiny-test",
+            folder="docling-project--tiny-test",
+            revision="a" * 40,
+            license="MIT",
+            files=(models.ModelFile(path="weights.bin", size=len(payload), sha256=digest),),
+        ),
+    )
+    monkeypatch.setattr(models, "DOCLING_MODELS", fake_spec)
+
+    # 1. --from refuses a symlinked bundle root
+    real_bundle = tmp_path / "real-bundle"
+    (real_bundle / "docling-project--tiny-test").mkdir(parents=True)
+    (real_bundle / "docling-project--tiny-test" / "weights.bin").write_bytes(payload)
+    link_bundle = tmp_path / "link-bundle"
+    link_bundle.symlink_to(real_bundle)
+    with pytest.raises(ValueError, match="symlink"):
+        models.download_models(tmp_path / "dest-1", from_folder=link_bundle)
+
+    # 2. --from refuses a file symlink pointing outside the bundle (even with valid SHA-256)
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(payload)
+    sym_file_bundle = tmp_path / "sym-file-bundle"
+    (sym_file_bundle / "docling-project--tiny-test").mkdir(parents=True)
+    (sym_file_bundle / "docling-project--tiny-test" / "weights.bin").symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink"):
+        models.download_models(tmp_path / "dest-2", from_folder=sym_file_bundle)
+
+    # 3. Symlinked models root: download refuses it, and both models_status and models_ready report False
+    real_models = tmp_path / "real-models"
+    models.download_models(real_models, from_folder=real_bundle)
+    assert models.models_ready(real_models) is True
+    assert models.models_status(real_models)["ready"] is True
+
+    link_models = tmp_path / "link-models"
+    link_models.symlink_to(real_models)
+    assert models.models_ready(link_models) is False
+    st = models.models_status(link_models)
+    assert st["ready"] is False and "symlink" in st.get("error", "")
+    with pytest.raises(ValueError, match="symlink"):
+        models.download_models(link_models, from_folder=real_bundle)
+
+    # 4. models_dir() is independent of DOC2MD_DATA_DIR
+    monkeypatch.delenv("DOC2MD_MODELS_DIR", raising=False)
+    monkeypatch.setenv("DOC2MD_DATA_DIR", str(tmp_path / "custom-data"))
+    assert models.models_dir() == models.platform_models_dir()
+
+
+def test_preprocess_upright_sparse_ruled_form_does_not_rotate_when_osd_abstains(monkeypatch):
+    """Follow-up 5: upright sparse ruled form stays at 0° when OSD abstains/low confidence."""
+    img = Image.new("RGB", (1200, 1600), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    # Four tall vertical form rules that make vertical projection variance > 2x horizontal
+    for x in (120, 420, 740, 1060):
+        draw.line([(x, 80), (x, 1520)], fill=(15, 15, 15), width=4)
+    font = ImageFont.load_default(size=30)
+    draw.text((150, 180), "PATIENT INTAKE FORM", fill=(15, 15, 15), font=font)
+    draw.text((150, 240), "Name: Jordan Placeholder   Date: 2026-01-15", fill=(15, 15, 15), font=font)
+
+    monkeypatch.setattr(preprocess, "_osd_rotation", lambda _img: None)
+    assert preprocess.detect_orientation(img) == 0
+
+    # Meanwhile a genuinely 90°-rotated page still auto-rotates via Vision on macOS
+    if sys.platform == "darwin":
+        rot_img = _render_text_image(lab_compare.ROTATED_LINES, rotate_ccw=90)
+        assert preprocess.detect_orientation(rot_img) == 90
+
+
+def test_failed_fast_path_window_falls_back_to_text_layer_not_full_ocr(tmp_path, monkeypatch):
+    """Follow-up 9: failed Tier 0 fast-path window falls back to pymupdf text layer, not Docling OCR."""
+    from doc2md.engine.docling_engine import DoclingEngine
+    from doc2md.engine.model import WindowOutput
+    from doc2md.engine.pdf_engines import FastPathEngine
+
+    _require_docling_models(monkeypatch)
+    src = synthetic.build(synthetic.BY_NAME["text_pdf"], tmp_path)
+
+    monkeypatch.setattr(FastPathEngine, "run_window", lambda self, *a, **kw: WindowOutput(pages=[], fast_path_ok=False))
+
+    def fail_if_docling(*args, **kwargs):
+        raise AssertionError("Docling must not be called as fallback for a failed Tier 0 digital window")
+
+    monkeypatch.setattr(DoclingEngine, "run_window", fail_if_docling)
+
+    res = doc2md.convert(src, execution=Execution(workers=1))
+    try:
+        assert res.status == "ok"
+        assert res.method == "pymupdf"
+        assert all(p.engine == "pymupdf" for p in res.pages)
+        assert "Jane Placeholder" in res.markdown
+        assert "Treatment Plan" in res.markdown
+    finally:
+        res.release()
+
+
+def test_scratch_and_torchinductor_folders_removed_after_worker_run(tmp_path, monkeypatch):
+    """Follow-up 8: worker scratch folders (including nested torchinductor dirs) are swept after runs."""
+    _require_docling_models(monkeypatch)
+    store_root = tmp_path / "checkpoints"
+    store = PageCheckpointStore(store_root)
+    # Also verify remove_scratch removes nested subdirectories (like torchinductor_<user>/) without following links
+    scratch_path, lock = store.scratch()
+    nested = scratch_path / "torchinductor_test" / "sub"
+    nested.mkdir(parents=True)
+    (nested / "cache.tmp").write_bytes(b"ok")
+    store.remove_scratch(scratch_path, lock)
+    assert not scratch_path.exists()
+
+    # End-to-end multi-worker Docling run leaves zero .scratch-* folders behind
+    tiff_path = tmp_path / "three_windows.tiff"
+    frames = [
+        _render_text_image([f"SCRATCH CLEANUP PAGE {i}", "Synthetic text."], width=900, height=600, font_size=28)
+        for i in range(1, 7)
+    ]
+    frames[0].save(tiff_path, format="TIFF", save_all=True, append_images=frames[1:])
+    res = doc2md.convert(
+        tiff_path,
+        execution=Execution(workers=2, window_pages=2, page_store=store),
+    )
+    res.release()
+    leftovers = list(store_root.glob(".scratch-*"))
+    assert leftovers == [], f"Leftover scratch folders: {leftovers}"
+
+
 # --- 7. Network-denied sandbox-exec Docling conversion (including workers) ---
 
 @pytest.mark.skipif(not NO_NETWORK, reason="needs macOS sandbox-exec")

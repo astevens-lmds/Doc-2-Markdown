@@ -252,9 +252,14 @@ class InspectReport:
         triages = [p.triage or p.kind for p in self.pages]
         uses_docling = any(t in TIER1_CLASSES for t in triages) and models.models_ready()
         windows = -(-len(kinds) // max(1, window_pages))
-        planned_workers = Execution(max_workers=workers, window_pages=window_pages).worker_count(
-            windows, docling=uses_docling,
-        )
+        if uses_docling:
+            planned_workers = Execution(max_workers=workers, window_pages=window_pages).worker_count(
+                windows, docling=True,
+            )
+        else:
+            planned_workers = Execution(workers=workers, window_pages=window_pages).worker_count(
+                windows, docling=False,
+            )
         counts = {kind: kinds.count(kind) for kind in ("text", "scan", "faint", "blank")}
         scanned = counts["scan"] + counts["faint"]
         return {"pages": len(kinds), "text_pages": counts["text"], "scanned_pages": scanned,

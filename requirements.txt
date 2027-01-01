@@ -23,6 +23,7 @@ PyYAML>=6.0
 flask>=3.0.0
 requests>=2.31.0
 
-# Tier 1 Local Layout & OCR (MIT)
-docling>=2.100.0
+# Tier 1 Local Layout & OCR (MIT; minimal PDF + local models variant)
+docling-slim[convert-core,format-pdf,models-local]>=2.100.0
+opencv-python-headless>=4.8.0
 ocrmac>=1.0.0; sys_platform == 'darwin'

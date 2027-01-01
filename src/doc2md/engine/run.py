@@ -172,7 +172,9 @@ def _init_worker(cancel_event, progress_queue, quiet, slot_folder, slot_count, s
     harden_worker(quiet=quiet)
     if scratch:
         import tempfile
-        os.environ["TMPDIR"] = tempfile.tempdir = os.path.realpath(scratch)
+        real_scratch = os.path.realpath(scratch)
+        os.environ["TMPDIR"] = tempfile.tempdir = real_scratch
+        os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(real_scratch, "torchinductor")
     _single_thread_onnx()
     _worker_state.update(cancel=cancel_event, queue=progress_queue,
                          slots=SlotPool(slot_folder, slot_count) if slot_folder else None)
@@ -774,11 +776,10 @@ def _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, activ
     if jobs:
         runner.run("window", jobs, finished, page_finished)
 
-    # Handle any Tier 0 fast-path windows that couldn't handle their pages.
+    # Handle any Tier 0 fast-path windows that couldn't handle their pages:
+    # digital pages fall back to the per-page text layer (pymupdf), never full OCR.
     if retry_windows:
-        fb_engine = DOCLING if docling_models_ready else PER_PAGE
-        fb_tier = "tier1" if fb_engine == DOCLING else "legacy"
-        fb_specs = [(first, last, fb_tier, fb_engine) for first, last, _, _ in retry_windows]
+        fb_specs = [(first, last, "legacy", PER_PAGE) for first, last, _, _ in retry_windows]
         retry_windows.clear()
         jobs, job_meta = make_jobs(fb_specs)
         runner.run("window", jobs, finished, page_finished)

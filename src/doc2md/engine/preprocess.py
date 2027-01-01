@@ -153,14 +153,20 @@ def detect_orientation(image) -> int:
     arr = np.asarray(gray, dtype=np.uint8)
 
     if _projection_is_vertical(arr):
-        # Distinguish 90° vs 270° clockwise using Apple Vision when available.
+        # Projection variance alone can fire on vertical rules in an upright sparse
+        # form. Compare 0°, 90°, and 270° with local OCR (Apple Vision on macOS) and
+        # rotate ONLY when a rotated candidate decisively beats upright (0°).
         if sys.platform == "darwin":
             from PIL import Image
+            s0, c0 = _vision_orientation_score(image)
             s90, c90 = _vision_orientation_score(image.transpose(Image.Transpose.ROTATE_270))
             s270, c270 = _vision_orientation_score(image.transpose(Image.Transpose.ROTATE_90))
-            if max(c90, c270) > 0:
-                return 90 if s90 >= s270 else 270
-        return 90
+            best_deg, best_s, best_c, alt_s = (
+                (90, s90, c90, s270) if s90 >= s270 else (270, s270, c270, s90)
+            )
+            if best_c >= 12 and best_s > max(s0 * 1.25, alt_s * 1.15, 0.0):
+                return best_deg
+        return 0
     return 0
 
 

@@ -32,7 +32,9 @@ dependencies = [
   "requests>=2.31.0",
   "mcp>=2.4,<3", "pydantic>=2.11", "psutil>=5.9",
   # Tier 1 local layout, table structure, and OCR (MIT; models downloaded via `doc2md models download`).
-  "docling>=2.100.0",
+  # Uses docling-slim with only the PDF + local model extras (avoids unused Office/email/chunking/RapidOCR backends).
+  "docling-slim[convert-core,format-pdf,models-local]>=2.100.0",
+  "opencv-python-headless>=4.8.0",
   "ocrmac>=1.0.0; sys_platform == 'darwin'",
 ]
 

@@ -66,7 +66,7 @@ The default install contains the converters, Tier 1 Docling (Heron layout + Tabl
 
 Conversion **never** downloads models or touches the network. Every entry point and worker forces `HF_HUB_OFFLINE=1`, `HF_HUB_DISABLE_TELEMETRY=1`, `HF_HUB_DISABLE_UPDATE_CHECK=1`, `TRANSFORMERS_OFFLINE=1`, `ORT_DISABLE_TELEMETRY=1`, and `DO_NOT_TRACK=1`. EasyOCR and all auto-download paths are disabled.
 
-Run `doc2md models download` once to install the pinned layout (`docling-project/docling-layout-heron`) and table (`docling-project/docling-models` v2.3.0) weights (~384 MB total) into the doc2md-owned local models folder (`~/Library/Application Support/Doc-2-Markdown/models/docling` on macOS; `DOC2MD_MODELS_DIR` overrides). Every file is pinned to an exact 40-character commit SHA and verified by SHA-256 before installation.
+Run `doc2md models download` once to install the pinned layout (`docling-project/docling-layout-heron`) and table (`docling-project/docling-models` v2.3.0) weights (~384 MB total) into the doc2md-owned local models folder (`~/Library/Application Support/Doc-2-Markdown/models/docling` on macOS; `DOC2MD_MODELS_DIR` overrides). The models location is intentionally **independent of `DOC2MD_DATA_DIR`**, so isolating jobs, checkpoints, or settings for the CLI, web app, or MCP never hides installed models. Symlinked model folders and symlinks inside `--from` bundles are refused consistently across `models download`, `models status`, and conversion. Every file is pinned to an exact 40-character commit SHA and verified by SHA-256 before installation.
 
 ```bash
 doc2md models download                   # only command that uses the network (public model files only)
@@ -83,11 +83,13 @@ This copies strictly offline with zero network calls and verifies every SHA-256 
 
 ### Memory notes when Docling is active
 
-Clean digital pages (`digital_clean`) stay on Tier 0 PyMuPDF4LLM and never load Docling models, using the full default worker budget (CPU cores minus 2, up to 1 worker per 4 GB RAM). When a PDF contains complex digital or scanned pages (`digital_complex`, `scan_standard`, `scan_hard`) and Docling models are installed, models are loaded **once per worker process** (~1.5–2 GB RSS per worker) and the default worker count is automatically lowered to:
+Clean digital pages (`digital_clean`, including clean multi-column layouts) stay on Tier 0 PyMuPDF4LLM and never load Docling models, using the full default worker budget (CPU cores minus 2, up to 1 worker per 4 GB RAM). When a PDF or multi-page image (TIFF/JPG/PNG) contains complex digital tables/broken fonts or scanned pages (`digital_complex`, `scan_standard`, `scan_hard`) and Docling models are installed, Docling runs on **CPU** (`AcceleratorDevice.CPU`), loads models once per worker process (at most one converter cached per process, ~3.5–4 GB physical footprint per worker), and draws from a dedicated machine-wide **Docling slot pool** (`docling-slots`, shared across CLI, MCP, and the web app) in addition to the generic CPU slot pool.
 
-`max(1, min(4, (cores - 2) // 2, (total_ram_gb - 4) // 6))`
+The Docling worker budget formula is:
 
-That gives 1 worker on 8 GB Macs, 2 on 16 GB, 3 on 24 GB, and 4 on 32+ GB. Override with `--workers N` or `DOC2MD_PAGE_WORKERS`.
+`max(1, min(4, max(1, cores - 2), max(1, (total_ram_gb - 4) // 6)))`
+
+That gives **1 worker on 8 GB Macs, 2 on 16 GB, 3 on 24 GB, and 4 on 32+ GB**. MCP and the web app pass their `max_page_workers` setting as an upper cap (`max_workers`) rather than a fixed worker count so the Docling budget always applies to them too. Multi-page TIFFs run through the same page-window engine (lazy per-window frame seeking, workers, Docling slots, checkpoints, and resume) and respect `DOC2MD_MAX_PAGES`. Override with `--workers N`, `DOC2MD_PAGE_WORKERS`, or `DOC2MD_MEMORY_GB` (for testing smaller memory budgets).
 
 | Extra | Adds |
 |-------|------|
@@ -299,8 +301,8 @@ Drag files into the desktop app or browse to select them. Configure the local en
 
 | Format | Extension | Notes |
 |--------|-----------|-------|
-| PDF | `.pdf` | Per-page triage: Tier 0 PyMuPDF4LLM (clean digital) + Tier 1 Docling & preprocessing (tables, multi-column, scans) |
-| Images | `.tif`, `.tiff`, `.jpg`, `.jpeg`, `.png` | Single & multi-page TIFF, JPG, PNG through preprocessing + Tier 1 Docling |
+| PDF | `.pdf` | Per-page triage: Tier 0 PyMuPDF4LLM (clean digital, including multi-column) + Tier 1 Docling & preprocessing (tables, broken fonts, scans) |
+| Images | `.tif`, `.tiff`, `.jpg`, `.jpeg`, `.png` | Single & multi-page TIFF, JPG, PNG through the page-window engine (lazy frame seeking, workers, slots, checkpoints/resume, preprocessing + Tier 1 Docling) |
 | Word | `.docx` | Preserves paragraphs, headings and tables |
 | Plain Text | `.txt` | Direct conversion |
 | Email | `.msg`, `.eml` | Extracts headers and message body |

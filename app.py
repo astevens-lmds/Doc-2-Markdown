@@ -956,7 +956,6 @@ def _run_conversion(job_id, input_path, output_path,
         _set_job(job_id, status="error", error=error,
                  resumable=(job_dir / "checkpoint.json").exists())
     finally:
-        clear_converter_cache()
         _CANCELS.pop(job_id, None)
         input_path.unlink(missing_ok=True)
         if not (job_dir / "checkpoint.json").exists():

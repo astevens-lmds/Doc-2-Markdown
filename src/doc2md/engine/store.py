@@ -96,6 +96,34 @@ def _remove_tree(fd_parent, name):
         return False
 
 
+def _remove_scratch_tree(fd_parent, name):
+    """Delete a private worker scratch folder recursively, never following symlinks.
+
+    Workers can create subdirectories inside scratch (for example PyTorch's
+    ``torchinductor`` cache); every child directory is opened with ``O_NOFOLLOW``
+    before recursing so planted symlinks are unlinked rather than traversed.
+    """
+    try:
+        fd = os.open(name, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=fd_parent)
+    except OSError:
+        return False
+    try:
+        for entry in os.listdir(fd):
+            try:
+                info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    _remove_scratch_tree(fd, entry)
+                elif stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                    os.unlink(entry, dir_fd=fd)
+            except FileNotFoundError:
+                continue
+    finally:
+        os.close(fd)
+    try:
+        os.rmdir(name, dir_fd=fd_parent)
+        return True
+    except OSError:
+        return False
 class StaleCheckpoint(OSError):
     """The checkpoint folder was removed while it was being opened: open the key again."""
 
@@ -322,7 +350,7 @@ class PageCheckpointStore:
 
     def remove_scratch(self, path, lock):
         try:
-            _remove_tree(self._pin(), Path(path).name)
+            _remove_scratch_tree(self._pin(), Path(path).name)
         finally:
             os.close(lock)
 
@@ -346,7 +374,7 @@ class PageCheckpointStore:
             try:
                 if lock is not None:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                removed += _remove_tree(self._pin(), name)
+                removed += _remove_scratch_tree(self._pin(), name)
             except OSError:
                 pass  # a live conversion's scratch
             finally:

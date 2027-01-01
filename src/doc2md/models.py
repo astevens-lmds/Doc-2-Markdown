@@ -126,18 +126,53 @@ def platform_models_dir() -> Path:
 def models_dir(override: Optional[Path | str] = None) -> Path:
     """Resolve the active doc2md-owned Docling models folder.
 
-    Priority: explicit ``override`` -> ``DOC2MD_MODELS_DIR`` ->
-    ``DOC2MD_DATA_DIR/models/docling`` -> platform user directory.
+    Priority: explicit ``override`` -> ``DOC2MD_MODELS_DIR`` -> platform user
+    directory. Intentionally independent of ``DOC2MD_DATA_DIR`` so isolating
+    jobs, settings, or checkpoints does not hide installed models.
     """
     if override is not None:
         return Path(override).expanduser()
     env_models = os.environ.get("DOC2MD_MODELS_DIR")
     if env_models is not None:
         return Path(env_models).expanduser() if env_models.strip() else Path("/nonexistent-doc2md-models")
-    env_data = os.environ.get("DOC2MD_DATA_DIR")
-    if env_data:
-        return Path(env_data).expanduser() / "models" / "docling"
     return platform_models_dir()
+
+
+def _check_no_symlink_components(base: Path, rel: Path) -> bool:
+    """Return False if any existing component along ``base / rel`` is a symlink."""
+    cur = base
+    for part in rel.parts:
+        cur = cur / part
+        try:
+            info = os.lstat(cur)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        if stat.S_ISLNK(info.st_mode):
+            return False
+    return True
+
+
+def _validate_models_root(root: Path, *, allow_missing: bool = False) -> tuple[bool, Optional[str]]:
+    """Validate the models root directory identically for status, readiness, and download.
+
+    Refuses a symlinked models directory (and any non-directory) everywhere so
+    ``models status``, ``models download``, and conversion always agree.
+    """
+    try:
+        info = os.lstat(root)
+    except FileNotFoundError:
+        if allow_missing:
+            return True, None
+        return False, "missing"
+    except OSError as exc:
+        return False, f"unreadable ({type(exc).__name__})"
+    if stat.S_ISLNK(info.st_mode):
+        return False, "models folder must not be a symlink"
+    if not stat.S_ISDIR(info.st_mode):
+        return False, "models path is not a directory"
+    return True, None
 
 
 def _sha256_file(path: Path) -> str:
@@ -167,26 +202,42 @@ def _check_file(path: Path, expected: ModelFile, *, verify: bool) -> tuple[bool,
 
 
 def models_status(target_dir: Optional[Path | str] = None, *, verify: bool = False) -> dict:
-    """Inspect whether pinned Docling layout and table models are installed locally."""
+    """Inspect whether pinned Docling layout and table models are installed locally.
+
+    Uses the exact same root and symlink validation as :func:`models_ready` so
+    ``doc2md models status`` reports ``ready=True`` if and only if conversion
+    would actually use the installed models.
+    """
     root = models_dir(target_dir)
+    root_ok, root_reason = _validate_models_root(root, allow_missing=False)
     details = {}
-    all_ready = True
+    all_ready = root_ok
     total_bytes = 0
     installed_bytes = 0
     for spec in DOCLING_MODELS:
         missing, corrupt = [], []
         spec_total = sum(f.size for f in spec.files)
         spec_have = 0
-        for mf in spec.files:
-            dest = root / spec.folder / mf.path
-            ok, reason = _check_file(dest, mf, verify=verify)
-            if ok:
-                spec_have += mf.size
-            elif reason == "missing":
-                missing.append(mf.path)
+        if not root_ok:
+            if root_reason == "missing":
+                missing.extend(mf.path for mf in spec.files)
             else:
-                corrupt.append(f"{mf.path}: {reason}")
-        ready = not missing and not corrupt
+                corrupt.append(root_reason or "invalid models folder")
+        else:
+            for mf in spec.files:
+                rel = Path(spec.folder) / mf.path
+                dest = root / rel
+                if not _check_no_symlink_components(root, rel):
+                    corrupt.append(f"{mf.path}: symlink in path")
+                    continue
+                ok, reason = _check_file(dest, mf, verify=verify)
+                if ok:
+                    spec_have += mf.size
+                elif reason == "missing":
+                    missing.append(mf.path)
+                else:
+                    corrupt.append(f"{mf.path}: {reason}")
+        ready = root_ok and not missing and not corrupt
         all_ready = all_ready and ready
         total_bytes += spec_total
         installed_bytes += spec_have
@@ -201,7 +252,7 @@ def models_status(target_dir: Optional[Path | str] = None, *, verify: bool = Fal
             "bytes": spec_have,
             "expected_bytes": spec_total,
         }
-    return {
+    out = {
         "ready": all_ready,
         "models_dir": str(root),
         "revision": DOCLING_MODEL_REVISION,
@@ -211,16 +262,23 @@ def models_status(target_dir: Optional[Path | str] = None, *, verify: bool = Fal
         "models": details,
         "download_command": DOWNLOAD_COMMAND,
     }
+    if not root_ok and root_reason != "missing":
+        out["error"] = root_reason
+    return out
 
 
 def models_ready(target_dir: Optional[Path | str] = None) -> bool:
     """Fast check (<1 ms) that every pinned Docling model file is present with exact size."""
     root = models_dir(target_dir)
-    if not root.is_dir() or root.is_symlink():
+    root_ok, _ = _validate_models_root(root, allow_missing=False)
+    if not root_ok:
         return False
     for spec in DOCLING_MODELS:
         for mf in spec.files:
-            ok, _ = _check_file(root / spec.folder / mf.path, mf, verify=False)
+            rel = Path(spec.folder) / mf.path
+            if not _check_no_symlink_components(root, rel):
+                return False
+            ok, _ = _check_file(root / rel, mf, verify=False)
             if not ok:
                 return False
     return True
@@ -273,21 +331,35 @@ def _stage_and_verify(dest: Path, expected: ModelFile, reader: Callable[[Callabl
         raise
 
 
-def _find_offline_source(source_root: Path, spec: ModelSpec, mf: ModelFile) -> Optional[Path]:
-    """Locate a model file inside an offline ``--from`` bundle."""
-    candidates = [
-        source_root / spec.folder / mf.path,
-        source_root / spec.repo_id / mf.path,
-        source_root / spec.name / mf.path,
-        source_root / mf.path,
+def _find_offline_source(raw_source: Path, resolved_root: Path, spec: ModelSpec, mf: ModelFile) -> Optional[Path]:
+    """Locate a regular, non-symlink model file contained strictly inside ``raw_source``."""
+    rel_candidates = [
+        Path(spec.folder) / mf.path,
+        Path(spec.repo_id) / mf.path,
+        Path(spec.name) / mf.path,
+        Path(mf.path),
     ]
-    for candidate in candidates:
+    for rel in rel_candidates:
+        candidate = raw_source / rel
+        if not _check_no_symlink_components(raw_source, rel):
+            raise ValueError(f"Refusing symlink in offline model bundle: {candidate}")
         try:
-            info = os.stat(candidate)
-            if stat.S_ISREG(info.st_mode):
-                return candidate
+            info = os.lstat(candidate)
+        except FileNotFoundError:
+            continue
         except OSError:
             continue
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError(f"Refusing symlink in offline model bundle: {candidate}")
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError as exc:
+            raise ValueError(f"Unreadable file in offline model bundle: {candidate}") from exc
+        if not resolved.is_relative_to(resolved_root):
+            raise ValueError(f"Refusing file outside offline model bundle: {candidate}")
+        return candidate
     return None
 
 
@@ -340,16 +412,32 @@ def download_models(
     document data.
     """
     root = models_dir(target_dir)
+    root_ok, root_reason = _validate_models_root(root, allow_missing=True)
+    if not root_ok:
+        raise ValueError(f"Invalid models directory {root}: {root_reason}")
     _ensure_private_dirs(root)
-    source_root = Path(from_folder).expanduser().resolve() if from_folder is not None else None
-    if source_root is not None and not source_root.is_dir():
-        raise ValueError(f"Offline model folder not found: {source_root}")
+    raw_source: Optional[Path] = None
+    source_root: Optional[Path] = None
+    if from_folder is not None:
+        raw_source = Path(from_folder).expanduser()
+        try:
+            src_info = os.lstat(raw_source)
+        except FileNotFoundError as exc:
+            raise ValueError(f"Offline model folder not found: {raw_source}") from exc
+        if stat.S_ISLNK(src_info.st_mode):
+            raise ValueError(f"Offline model folder must not be a symlink: {raw_source}")
+        if not stat.S_ISDIR(src_info.st_mode):
+            raise ValueError(f"Offline model folder is not a directory: {raw_source}")
+        source_root = raw_source.resolve(strict=True)
 
     fetched = []
     skipped = []
     for spec in DOCLING_MODELS:
         for mf in spec.files:
-            dest = root / spec.folder / mf.path
+            rel = Path(spec.folder) / mf.path
+            if not _check_no_symlink_components(root, rel):
+                raise ValueError(f"Refusing symlink inside models directory: {root / rel}")
+            dest = root / rel
             if not force:
                 ok, _ = _check_file(dest, mf, verify=True)
                 if ok:
@@ -358,8 +446,8 @@ def download_models(
                         progress(f"Verified existing {spec.name}/{mf.path}")
                     continue
 
-            if source_root is not None:
-                src = _find_offline_source(source_root, spec, mf)
+            if source_root is not None and raw_source is not None:
+                src = _find_offline_source(raw_source, source_root, spec, mf)
                 if src is None:
                     raise ValueError(
                         f"Missing required model file in {source_root}: {spec.folder}/{mf.path}"
@@ -368,9 +456,18 @@ def download_models(
                     progress(f"Installing offline {spec.name}/{mf.path} ({mf.size:,} bytes)...")
 
                 def copy_from_disk(write_chunk, _src=src):
-                    with open(_src, "rb") as inp:
-                        for block in iter(lambda: inp.read(1 << 20), b""):
-                            write_chunk(block)
+                    fd = os.open(_src, os.O_RDONLY | _NOFOLLOW)
+                    try:
+                        info = os.fstat(fd)
+                        if not stat.S_ISREG(info.st_mode):
+                            raise ValueError(f"Offline model source is not a regular file: {_src}")
+                        with os.fdopen(fd, "rb") as inp:
+                            fd = -1
+                            for block in iter(lambda: inp.read(1 << 20), b""):
+                                write_chunk(block)
+                    finally:
+                        if fd >= 0:
+                            os.close(fd)
 
                 _stage_and_verify(dest, mf, copy_from_disk)
             else:
