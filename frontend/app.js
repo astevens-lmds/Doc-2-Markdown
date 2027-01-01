@@ -1273,12 +1273,14 @@ function initDoc2MdApp() {
         if (summary?.pleading_numbers_removed) accounting.push(`${summary.pleading_numbers_removed} line numbers removed`);
         if (summary?.running_lines_removed) accounting.push(`${summary.running_lines_removed} margin lines removed`);
         if (summary?.first_bates) {
-            const last = summary.last_bates;
-            const range = last && last !== summary.first_bates
-                ? `Bates ${summary.first_bates} – ${last}` : `Bates ${summary.first_bates}`;
+            const formatRange = ({ first_bates: first, last_bates: last }) =>
+                last && last !== first ? `${first} – ${last}` : first;
+            const range = summary.bates_ranges?.length > 1
+                ? summary.bates_ranges.map(r => `${formatRange(r)} (${r.pages_with_bates} pages)`).join(', ')
+                : formatRange(summary);
             const coverage = summary.bates_total_pages
                 ? `, detected on ${summary.pages_with_bates} of ${summary.bates_total_pages} pages` : '';
-            accounting.push(range + (summary.bates_range_incomplete ? ' (incomplete)' : '') + coverage);
+            accounting.push('Bates ' + range + (summary.bates_range_incomplete ? ' (incomplete)' : '') + coverage);
         }
         $('review-accounting').textContent = accounting.filter(Boolean).join(' · ');
         $('btn-review-volumes').classList.toggle('hidden', !(job.volumes && job.volumes.length));

@@ -341,6 +341,32 @@ test('review header matches queue status and zoom has a single Fit control', asy
     assert.ok(get('review-ocr-banner').classList.contains('hidden'));
 });
 
+test('review shows separate ranges and counts for combined productions', async () => {
+    const job = { job_id: 'd'.repeat(32), status: 'done', input_name: 'records.pdf', filename: 'records.md' };
+    const { get } = makeMockEnv(async url => {
+        if (url === '/api/status') return { ok: true, json: async () => ({ supported_extensions: ['.pdf'] }) };
+        if (url === '/api/jobs') return { ok: true, json: async () => [job] };
+        if (url.endsWith('/pages')) return { ok: true, json: async () => ({
+            ...job, total_pages: 5, page_details: [], trust_summary: {
+                first_bates: 'DEF_000101', last_bates: 'PLTF000002', pages_with_bates: 5, bates_total_pages: 5,
+                bates_ranges: [
+                    { first_bates: 'DEF_000101', last_bates: 'DEF_000103', pages_with_bates: 3 },
+                    { first_bates: 'PLTF000001', last_bates: 'PLTF000002', pages_with_bates: 2 },
+                ],
+            },
+        }) };
+        return { ok: true, json: async () => ({}) };
+    });
+    frontend.initDoc2MdApp();
+    await new Promise(setImmediate);
+    const findReview = node => node.tagName === 'BUTTON' && node.textContent?.startsWith('Review')
+        ? node : (node.children || []).map(findReview).find(Boolean);
+    await findReview(get('history-list')).click();
+    await new Promise(setImmediate);
+    assert.match(get('review-accounting').textContent,
+        /DEF_000101 – DEF_000103 \(3 pages\), PLTF000001 – PLTF000002 \(2 pages\), detected on 5 of 5 pages/);
+});
+
 test('forced click on hidden Re-run sends no request when the feature is off', async () => {
     const jobId = 'c'.repeat(32);
     let rerunCalled = 0;
