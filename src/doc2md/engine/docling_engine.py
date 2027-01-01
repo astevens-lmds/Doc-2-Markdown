@@ -162,8 +162,18 @@ def _images_to_pdf_bytes(images: list) -> bytes:
 
 
 def _export_page_markdown(doc, page_no: int) -> str:
-    """Export one 1-based page from a DoclingDocument as clean Markdown."""
-    md = doc.export_to_markdown(page_no=page_no)
+    """Export one 1-based page from a DoclingDocument as clean Markdown.
+
+    Includes both ``BODY`` and ``FURNITURE`` content layers so page headers,
+    page footers, and Bates labels are preserved (opt-in header/footer
+    stripping is deferred to Phase 3c).
+    """
+    from docling_core.types.doc import ContentLayer
+
+    md = doc.export_to_markdown(
+        page_no=page_no,
+        included_content_layers={ContentLayer.BODY, ContentLayer.FURNITURE},
+    )
     return (md or "").strip()
 
 

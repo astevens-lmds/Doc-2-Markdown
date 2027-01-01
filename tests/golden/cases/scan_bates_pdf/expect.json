@@ -1,0 +1,34 @@
+{
+  "fixture": "scan_bates_pdf",
+  "source": "scan_bates.pdf",
+  "options": {},
+  "error": null,
+  "status": "ok",
+  "method": "docling",
+  "pages": [
+    "ok"
+  ],
+  "warnings": [],
+  "structure": {
+    "headings": 1,
+    "list_items": 0,
+    "table_rows": 0,
+    "page_markers": 1
+  },
+  "min": {
+    "recall": 1.0,
+    "order": 1.0
+  },
+  "max": {
+    "dup": 0.0,
+    "replacement_chars": 0
+  },
+  "contains": [
+    "MERCY GENERAL HOSPITAL",
+    "Jordan Placeholder",
+    "01/01/1970",
+    "SYN-001042",
+    "Page 1 of 1",
+    "LMDS-001231"
+  ]
+}

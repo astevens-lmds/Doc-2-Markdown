@@ -116,6 +116,76 @@ def build_scan_pdf(path):
         doc.save(path)
 
 
+BATES_HEADER = "MERCY GENERAL HOSPITAL | Patient: Jordan Placeholder | DOB: 01/01/1970 | MRN: SYN-001042"
+SCAN_BATES_BODY = [
+    "PROGRESS NOTE",
+    "Patient evaluated in outpatient clinic for lumbar strain.",
+    "Vital signs stable. Continue home physical therapy exercises.",
+]
+SCAN_BATES_FOOTER = "Page 1 of 1    LMDS-001231"
+SCAN_BATES_REFERENCE = " ".join([BATES_HEADER, *SCAN_BATES_BODY, SCAN_BATES_FOOTER])
+
+
+def _render_bates_page_pixmap(header, body_lines, footer, *, dpi=180):
+    fitz = _fitz()
+    with fitz.open() as scratch:
+        page = scratch.new_page(width=PAGE_W, height=PAGE_H)
+        page.insert_text((54, 42), header, fontsize=9, fontname="helv")
+        _lines(page, body_lines, x=54, y=120, size=13, gap=24)
+        page.insert_text((54, 756), footer, fontsize=10, fontname="helv")
+        return page.get_pixmap(dpi=dpi, colorspace=fitz.csRGB)
+
+
+def build_scan_bates_pdf(path):
+    fitz = _fitz()
+    pix = _render_bates_page_pixmap(BATES_HEADER, SCAN_BATES_BODY, SCAN_BATES_FOOTER)
+    with fitz.open() as doc:
+        page = doc.new_page(width=PAGE_W, height=PAGE_H)
+        page.insert_image(page.rect, stream=pix.tobytes("png"))
+        doc.save(path)
+
+
+TABLE_BATES_FOOTER = "Page 1 of 1    LMDS-002341"
+TABLE_BATES_REFERENCE = " ".join([BATES_HEADER, TABLE_REFERENCE, TABLE_BATES_FOOTER])
+
+
+def build_table_bates_pdf(path):
+    fitz = _fitz()
+    with fitz.open() as doc:
+        page = doc.new_page(width=PAGE_W, height=PAGE_H)
+        page.insert_text((54, 42), BATES_HEADER, fontsize=9, fontname="helv")
+        page.insert_text((72, 92), "Billing Summary", fontsize=16, fontname="hebo")
+        left, top, col, row = 72, 120, 150, 24
+        for r in range(len(TABLE_ROWS) + 1):
+            page.draw_line((left, top + r * row), (left + 3 * col, top + r * row))
+        for c in range(4):
+            page.draw_line((left + c * col, top), (left + c * col, top + len(TABLE_ROWS) * row))
+        for r, cells in enumerate(TABLE_ROWS):
+            for c, value in enumerate(cells):
+                page.insert_text((left + c * col + 6, top + r * row + 16), value, fontsize=10)
+        page.insert_text((72, top + len(TABLE_ROWS) * row + 30),
+                         "Totals are shown before insurance adjustments.", fontsize=11)
+        page.insert_text((54, 756), TABLE_BATES_FOOTER, fontsize=10, fontname="helv")
+        doc.save(path)
+
+
+TIFF_BATES_BODY = [
+    "RADIOLOGY EXHIBIT",
+    "Lumbar spine radiograph shows normal alignment without fracture.",
+    "Reviewed by attending radiologist Morgan Example MD.",
+]
+TIFF_BATES_FOOTER = "Page 1 of 1    LMDS-003451"
+TIFF_BATES_REFERENCE = " ".join([BATES_HEADER, *TIFF_BATES_BODY, TIFF_BATES_FOOTER])
+
+
+def build_tiff_bates(path):
+    from PIL import Image
+
+    pix = _render_bates_page_pixmap(BATES_HEADER, TIFF_BATES_BODY, TIFF_BATES_FOOTER, dpi=200)
+    img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+    img.save(path, format="TIFF", compression="tiff_deflate")
+
+
 def build_partial_fax(path):
     """A scanned page 1 plus a text page 2: with page 1's OCR failing, a partial result.
 
@@ -296,6 +366,10 @@ FIXTURES = [
             options={"use_pymupdf4llm": False}),
     Fixture("scan_pdf", "scan.pdf", build_scan_pdf, SCAN_TEXT.replace("\n", " "),
             ocr={1: SCAN_TEXT + "\n"}),
+    Fixture("scan_bates_pdf", "scan_bates.pdf", build_scan_bates_pdf, SCAN_BATES_REFERENCE,
+            ocr={1: "\n".join([BATES_HEADER, *SCAN_BATES_BODY, SCAN_BATES_FOOTER]) + "\n"}),
+    Fixture("table_bates_pdf", "billing_bates.pdf", build_table_bates_pdf, TABLE_BATES_REFERENCE),
+    Fixture("tiff_bates", "exhibit_bates.tiff", build_tiff_bates, TIFF_BATES_REFERENCE),
     Fixture("mixed_pdf", "packet.pdf", build_mixed_pdf, MIXED_REFERENCE,
             ocr={2: MIXED_SCAN + "\n"}),
     Fixture("blank_page_pdf", "separator.pdf", build_blank_page_pdf,

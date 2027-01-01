@@ -65,7 +65,8 @@ def legacy(path, **options):
                                   if f.filename.endswith(".pdf")])
 def test_goldens_identical_with_one_page_windows(name, tmp_path, monkeypatch):
     from doc2md import models
-    if name in ("table_pdf", "scan_pdf", "mixed_pdf", "scan_blank_back_pdf"):
+    if name in ("table_pdf", "scan_pdf", "mixed_pdf", "scan_blank_back_pdf",
+                "scan_bates_pdf", "table_bates_pdf"):
         host_dir = models.platform_models_dir()
         if not models.models_ready(host_dir):
             pytest.skip("Docling models not installed; run 'doc2md models download'")

@@ -419,6 +419,32 @@ def test_multipage_tiff_input_and_page_range(tmp_path, monkeypatch):
     res2.release()
 
 
+def test_docling_preserves_headers_footers_and_bates_across_scan_table_and_tiff(tmp_path, monkeypatch):
+    """B1 regression: BODY + FURNITURE layers preserve hospital headers, footers, and Bates labels."""
+    from doc2md.engine.pdf_engines import find_bates
+
+    _require_docling_models(monkeypatch)
+    for name, bates_label in (
+        ("scan_bates_pdf", "LMDS-001231"),
+        ("table_bates_pdf", "LMDS-002341"),
+        ("tiff_bates", "LMDS-003451"),
+    ):
+        src = synthetic.build(synthetic.BY_NAME[name], tmp_path / name)
+        res = doc2md.convert(src, execution=Execution(workers=1))
+        try:
+            assert res.status == "ok" and res.method == "docling", name
+            md = res.markdown
+            assert "MERCY GENERAL HOSPITAL" in md, name
+            assert "Jordan Placeholder" in md, name
+            assert "01/01/1970" in md, name
+            assert "SYN-001042" in md, name
+            assert "Page 1 of 1" in md, name
+            assert bates_label in md, name
+            assert find_bates(md) == bates_label, name
+        finally:
+            res.release()
+
+
 # --- 7. Network-denied sandbox-exec Docling conversion (including workers) ---
 
 @pytest.mark.skipif(not NO_NETWORK, reason="needs macOS sandbox-exec")

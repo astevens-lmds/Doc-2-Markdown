@@ -19,7 +19,10 @@ from doc2md.lab import synthetic
 CASES = Path(__file__).parent / "golden" / "cases"
 UPDATE = os.environ.get("DOC2MD_UPDATE_GOLDEN") == "1"
 # Scanned and complex fixtures that route through Tier 1 Docling when models are installed.
-DOCLING_GOLDENS = frozenset({"table_pdf", "scan_pdf", "mixed_pdf", "scan_blank_back_pdf"})
+DOCLING_GOLDENS = frozenset({
+    "table_pdf", "scan_pdf", "mixed_pdf", "scan_blank_back_pdf",
+    "scan_bates_pdf", "table_bates_pdf", "tiff_bates",
+})
 
 
 def _configure_docling_golden(name, monkeypatch):
@@ -35,10 +38,14 @@ def _configure_docling_golden(name, monkeypatch):
 
 
 def page_statuses(source, metrics):
-    if source.suffix.lower() != ".pdf":
+    ext = source.suffix.lower()
+    if ext == ".pdf":
+        with pymupdf.open(source) as doc:
+            count = len(doc)
+    elif ext in (".tif", ".tiff", ".jpg", ".jpeg", ".png"):
+        count = int(metrics.get("page_count") or 1)
+    else:
         return []
-    with pymupdf.open(source) as doc:
-        count = len(doc)
     failed, blank = set(metrics.get("failed_pages") or ()), set(metrics.get("blank_pages") or ())
     return ["failed" if n in failed else "blank" if n in blank else "ok" for n in range(1, count + 1)]
 
