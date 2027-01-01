@@ -1072,3 +1072,110 @@ def test_names_without_room_for_backups_fail_clearly(tmp_path):
     result.release()
     assert sorted(p.name for p in out.iterdir() if not p.name.startswith("._")) == [
         ".doc2md-replaced", longest.name]
+
+
+# -- PR #12 review 5 -----------------------------------------------------------------------
+# A folder retry after a publish killed right after claiming its output name (the exFAT
+# fallback's empty placeholder) must produce every expected file. The skip-existing
+# decision used to run before recovery, so CLI batch and MCP folder jobs skipped that
+# source and reported success with its output missing.
+from doc2md import cli  # noqa: E402
+
+
+def _killed_placeholder(inputs, out, name):
+    """Leave what a publish killed right after its exclusive create of ``out/name`` leaves."""
+    source = inputs / (Path(name).stem + ".pdf")
+    assert _killed_after_placeholder(
+        lambda: publish_output(source, out / name, "synthetic\n"), name) == 9
+    assert (out / name).stat().st_size == 0
+
+
+def _inputs(tmp_path, count):
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    for stem in "ab"[:count]:
+        note_pdf(inputs / f"{stem}.pdf", 2, f"Record {stem}")
+    out = tmp_path / "outputs"
+    out.mkdir()
+    return inputs, out
+
+
+@FORK
+@pytest.mark.parametrize("count", [1, 2])
+def test_batch_retry_after_a_killed_placeholder_produces_every_output(tmp_path, monkeypatch, capsys, count):
+    monkeypatch.setattr(export, "ABANDONED_AGE", 0.0, raising=False)
+    inputs, out = _inputs(tmp_path, count)
+    _killed_placeholder(inputs, out, "a.md")
+    unrelated = out / "notes.md"
+    unrelated.write_bytes(b"")   # an empty file doc2md never claimed stays untouched
+    code = cli.main(["batch", str(inputs), "-o", str(out)])
+    text = capsys.readouterr().out
+    assert code == 0
+    assert "Skipping existing output" not in text
+    for stem in "ab"[:count]:
+        assert f"Record {stem}" in (out / f"{stem}.md").read_text()
+    assert unrelated.exists() and unrelated.stat().st_size == 0
+
+
+@FORK
+def test_batch_dry_run_stays_read_only(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(export, "ABANDONED_AGE", 0.0, raising=False)
+    inputs, out = _inputs(tmp_path, 1)
+    _killed_placeholder(inputs, out, "a.md")
+    before = sorted(os.listdir(out))
+    assert cli.main(["batch", str(inputs), "-o", str(out), "--dry-run"]) == 0
+    assert sorted(os.listdir(out)) == before
+
+
+def _policy(tmp_path, monkeypatch):
+    from doc2md.security import EgressPolicy, Limits, PathPolicy, private_dir
+    monkeypatch.setenv("DOC2MD_ALLOWED_ROOTS", str(tmp_path))
+    private = private_dir(tmp_path / "private")
+    return PathPolicy(private, Limits(), [tmp_path]), EgressPolicy(private)
+
+
+def _folder_args(inputs, out):
+    return dict(mode="local_ocr", folder=str(inputs), output_dir=str(out), recursive=False,
+                extensions=[], overwrite=False, skip_existing=True, max_files=100)
+
+
+@FORK
+@pytest.mark.parametrize("count", [1, 2])
+def test_mcp_folder_plan_recovers_the_placeholder_before_skipping(tmp_path, monkeypatch, count):
+    from doc2md import mcp_documents
+    monkeypatch.setattr(export, "ABANDONED_AGE", 0.0, raising=False)
+    inputs, out = _inputs(tmp_path, count)
+    _killed_placeholder(inputs, out, "a.md")
+    policy, _ = _policy(tmp_path, monkeypatch)
+    spec = mcp_documents.plan(policy, _folder_args(inputs, out))
+    assert [bool(item.get("skip")) for item in spec["items"]] == [False] * count
+    assert not (out / "a.md").exists()
+
+
+@pytest.mark.parametrize("present", [False, True], ids=["output-gone", "output-present"])
+def test_job_rechecks_a_planned_skip_when_it_runs(tmp_path, monkeypatch, present):
+    """A skip decided at planning time (or in an earlier run of a resumed job) is rechecked:
+    a missing output is produced, not reported as skipped."""
+    from doc2md import jobs, mcp_documents
+    policy, egress = _policy(tmp_path, monkeypatch)
+    inputs, out = _inputs(tmp_path, 1)
+    target = out / "a.md"
+    target.write_text("earlier export\n")
+    spec = mcp_documents.plan(policy, _folder_args(inputs, out))
+    assert spec["items"][0]["skip"]
+    if not present:
+        target.unlink()
+    calls = []
+
+    def fake_convert(policy, egress, spec, item, token, progress, checkpoint):
+        calls.append(item)
+        return {"status": "ok"}, None
+    monkeypatch.setattr(mcp_documents, "convert_one", fake_convert)
+    store = jobs.JobStore(tmp_path / "store")
+    job = store.create(spec)
+    jobs._run(store, job, policy, egress, os.getpid())
+    results = store.results(job)
+    if present:
+        assert not calls and results[0]["status"] == "skipped"
+    else:
+        assert len(calls) == 1 and not calls[0]["skip"] and results[0]["status"] == "ok"

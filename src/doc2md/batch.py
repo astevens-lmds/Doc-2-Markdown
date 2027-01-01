@@ -317,7 +317,15 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
 
     # Validate the complete plan before starting any worker, including case
     # collisions on the default macOS filesystem and links to other inputs.
-    from .export import ExportRecord, file_identity
+    from .export import ExportRecord, file_identity, recover
+    if not dry_run:
+        # A publish killed after claiming its output name can leave an empty
+        # placeholder there. Clear it (under each destination's publish lock)
+        # before deciding which outputs already exist, or the retry would skip
+        # that source and report success with its output missing.
+        for folder in sorted({destination(f) for f in files}):
+            if folder.is_dir():
+                recover(folder)
     previous = read_manifest(output_root)
     records = {}
     inputs = {identity(f) for f in files}

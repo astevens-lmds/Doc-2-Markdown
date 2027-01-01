@@ -11,7 +11,7 @@ from pathlib import Path
 from . import AiOptions, ConvertOptions, SUPPORTED_EXTENSIONS, batch, convert, inspect
 from ._paths import is_within, same_folder
 from .errors import CloudDisabled, CorruptDocument, EncryptedDocument, InvalidOptions, UnsupportedFormat
-from .export import ExportRecord, file_identity, publish_output, publish_volumes, verify_volume_set
+from .export import ExportRecord, file_identity, publish_output, publish_volumes, recover, verify_volume_set
 from .results import ranges
 from .screen import screen
 from .security import LimitExceeded, PathDenied, opaque, untrusted
@@ -176,6 +176,8 @@ def _item(policy, source, target, overwrite, skip_existing=False):
     item = dict(source=str(source))
     if target:
         target = _target(policy, target, overwrite)
+        if os.path.lexists(target):
+            recover(target.parent)   # an empty placeholder a killed publish left is not an output
         expected = file_identity(target)
         if expected and source.samefile(target):
             if overwrite:

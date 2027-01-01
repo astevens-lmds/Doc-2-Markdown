@@ -379,6 +379,14 @@ def _run(store, job_id, policy, egress, owner):
             try:
                 if item.get("error") == "OUTPUT_EXISTS":
                     raise FileExistsError()
+                if item.get("skip") and item.get("target"):
+                    # The skip was decided when the job was planned. Recheck it
+                    # now: a placeholder a killed publish left is cleared here,
+                    # and a missing output must be produced, not reported done.
+                    from .export import recover
+                    recover(Path(item["target"]).parent)
+                    if not os.path.lexists(item["target"]):
+                        item = dict(item, skip=False, expected=None)
                 if item.get("skip"):
                     result, body = {"status": "skipped", "error_code": item.get("reason")}, None
                 else:
