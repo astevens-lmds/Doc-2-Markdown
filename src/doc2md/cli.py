@@ -404,12 +404,23 @@ def cmd_lab_score(args):
     return EXIT_FAILED if regressed else EXIT_OK
 
 
+def cmd_app(args):
+    from .launcher import run_app
+    return run_app(port=args.port, browser=args.browser, no_open=args.no_open)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="doc2md", description="Convert documents to Markdown on this machine. Nothing is uploaded.")
     parser.add_argument("--version", action="version", version=f"doc2md {__version__}")
     parser.add_argument("-v", "--verbose", action="count", default=0, help="Log to stderr (-vv for debug)")
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    p = sub.add_parser("app", help="Start the local Doc-2-Markdown desktop/web app (127.0.0.1 only)")
+    p.add_argument("--port", type=int, default=None, help="Loopback port to listen on (default: 5005 or next free)")
+    p.add_argument("--browser", action="store_true", help="Open in the default web browser instead of a native window")
+    p.add_argument("--no-open", action="store_true", help="Start the local server without opening a window")
+    p.set_defaults(func=cmd_app)
 
     p = sub.add_parser("convert", help="Convert one document (Markdown to stdout unless -o)")
     p.add_argument("file")

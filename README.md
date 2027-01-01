@@ -3,7 +3,35 @@
 [![Python 3.11–3.13](https://img.shields.io/badge/python-3.11%E2%80%933.13-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**Version 3.0.0 · Internal firm use only.** Convert PDF, DOCX, TXT, MSG, EML, EPUB and MOBI documents to Markdown on this computer.
+**Version 3.2.0a1 · Internal firm use only.** Convert PDF, DOCX, TXT, MSG, EML, EPUB and MOBI documents to Markdown on this Mac. Nothing ever leaves your computer.
+
+## Getting started (for attorneys, paralegals & staff)
+
+No terminal knowledge is required. Everything runs locally on your Mac with zero cloud uploads.
+
+### 1. Open Doc-2-Markdown
+- **In Finder (easiest):** Double-click **`Doc2MD.command`** inside the Doc-2-Markdown folder. It sets up its local environment on first run and opens the app window automatically.
+- **From Terminal:** Run `doc2md app` (opens a native macOS window if `pywebview` is installed via `pip install 'lmds-doc2md[app]'`, or opens your default web browser). Use `doc2md app --browser` if you prefer Safari/Chrome.
+
+### 2. Convert files or folders
+1. **Drop files or an entire folder** onto the large drop zone (or click **Choose files…** / **Choose folder…**).
+2. **Check the preflight card:** See page count, whether the record looks digital or scanned, estimated time, and volume advice before starting.
+3. **Pick a preset:**
+   - **Fast** *(default)* — reads embedded text and runs local OCR only on scanned pages.
+   - **Accurate** — runs local OCR on every PDF page for faxes, degraded scans, or broken text layers.
+4. Click **Convert now** (or press **Enter**). Watch per-page progress with **Cancel** and **Resume** always visible.
+5. When finished, use **Review** to inspect the original PDF page side-by-side next to the Markdown, filter to **Needs review** pages, **Re-run this page**, **Copy Markdown**, **Open in Finder**, **Download**, or **Download all (.zip)**. Any incomplete file stays clearly marked and named `.partial.md`.
+
+### 3. Large records (1,000–5,000 pages) & 16 GB Macs
+- **Convert directly from disk without uploading:** Add your case folder in **Settings → Allowed input folders**, then paste its path (**⌘V**) into *Convert a file or folder on this Mac*.
+- **Split long records into volumes:** Open **Advanced options** and set **Pages per volume** to `500` (creating an indexed `.volumes.zip` with Bates ranges).
+- **Tips for 16 GB Macs:** Doc-2-Markdown keeps memory usage low by running batch files sequentially through a shared worker budget, streaming one review page at a time, and capping preview caches. For very large scanned records on a 16 GB Mac, expect conversions to take longer; open **Advanced options** and check **Use less memory** (uses fewer concurrent OCR workers), split into 500-page volumes, and close heavy apps while converting.
+
+### Keyboard shortcuts
+- **⌘O** — Choose files
+- **⌘V** — Paste a local file or folder path
+- **Enter** — Start converting staged files
+- **Esc** — Close the Review window (**←** / **→** move between pages)
 
 ## Local processing
 
@@ -39,25 +67,26 @@ The default install contains the converters, local OCR and stdio MCP server. It 
 | `rag-local` | `rag` plus sentence-transformers (and torch), the only local embedding engine |
 | `java` | Tika and Tabula (need a Java runtime) |
 | `web` | Flask, for `python app.py` |
-| `gui` | Drag and drop for the legacy desktop app (also needs Python with Tk) |
+| `app` | Flask plus `pywebview` (BSD-3-Clause) for a native macOS window with `doc2md app` |
+| `gui-legacy` | Drag and drop for the legacy tkinter desktop app (also needs Python with Tk; not recommended) |
 | `dev` | pytest, pyflakes and JSON Schema validation |
 
 The `rag` extra alone has no local embedding engine: its OpenAI client is a cloud provider and stays disabled. For local embeddings install `rag-local`. Its client loads the `all-MiniLM-L6-v2` model with `local_files_only=True` and never downloads at run time, so place the model in the Hugging Face cache once. On a machine allowed to reach Hugging Face, run `python -c "from huggingface_hub import snapshot_download; snapshot_download('sentence-transformers/all-MiniLM-L6-v2')"`. This fetches public model weights only, never documents. Or copy an existing `~/.cache/huggingface/hub/models--sentence-transformers--all-MiniLM-L6-v2` folder. Set `HF_HUB_OFFLINE=1` to make sure nothing is fetched later.
 
 Python 3.14 and newer are not supported yet. The heavy optional dependencies, and next phase's Docling, publish wheels for new Python releases months later, and Homebrew's newest Python lacks Tk.
 
-### Web app
+### Local app (`doc2md app`)
 
-Use Python 3.12. On macOS with Homebrew Python 3.12 installed, run `./start_mac.sh`. It creates a separate environment on first launch. To run from source on other systems or in an existing checkout, use the following commands.
+Use Python 3.12. On macOS with Homebrew Python 3.12 installed, double-click `Doc2MD.command` or run `./start_mac.sh`. It creates a separate environment on first launch and runs `doc2md app`. To run from source in an existing checkout:
 
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt
-python app.py
+python -m pip install -e ".[app]"
+doc2md app
 ```
 
-On Windows, activate with `.venv\Scripts\activate`. Open `http://127.0.0.1:5005/`. The legacy desktop command `python pdf_to_markdown.py` also requires Python's Tk extension. Optional Tika parsing uses an already running server at `127.0.0.1:9998`.
+`doc2md app` binds to `127.0.0.1` only and opens a native macOS WKWebView window (when `pywebview` is installed) or your default browser (`doc2md app --browser`). The legacy tkinter desktop app (`python pdf_to_markdown.py`, behind `[gui-legacy]`) is still present for compatibility but is no longer recommended. Optional Tika parsing uses an already running server at `127.0.0.1:9998`.
 
 Direct launches store settings, logs and jobs in the source directory unless `DOC2MD_DATA_DIR` specifies another directory. An installed `doc2md` without `DOC2MD_DATA_DIR` uses `~/Library/Application Support/Doc-2-Markdown` on macOS. Keep this directory private and outside synced folders. The web UI displays whether a key is saved. Saved keys are stored in the local settings file.
 

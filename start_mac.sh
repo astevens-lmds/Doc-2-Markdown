@@ -49,26 +49,15 @@ if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null; then
     exit 1
 fi
 
-# Tell the Python app where to put runtime data and which port to bind.
+# Tell the Python app where to put runtime data, code, and which port to bind.
 export DOC2MD_DATA_DIR="$APP_SUPPORT"
+export DOC2MD_APP_DIR="$BUNDLE_DIR"
 export DOC2MD_PORT="$PORT"
+export PYTHONPATH="$BUNDLE_DIR/src${PYTHONPATH:+:$PYTHONPATH}"
 
 # Run from the writable dir so relative side-effects land somewhere safe.
 cd "$APP_SUPPORT"
-"$PYTHON" "$BUNDLE_DIR/app.py" &
-APP_PID=$!
-trap 'kill "$APP_PID" 2>/dev/null || true' INT TERM EXIT
-
-for attempt in {1..60}; do
-    kill -0 "$APP_PID" 2>/dev/null || { echo "Startup failed." >&2; exit 1; }
-    if curl --noproxy '*' --max-time 1 -fs "http://127.0.0.1:$PORT/api/status" | grep -q '"online"'; then
-        open "http://127.0.0.1:$PORT"
-        echo "Keep this window open. Press CTRL+C to stop the server."
-        wait "$APP_PID"
-        trap - EXIT
-        exit 0
-    fi
-    sleep 0.5
-done
-echo "Timed out waiting for Doc-2-Markdown." >&2
+if "$PYTHON" -m doc2md app --port "$PORT" "$@"; then
+    exit 0
+fi
 exit 1

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.0a1] - 2026-12-31 — Phase 4: easy-to-use local app (alpha)
+
+Conversion output is unchanged: all 34 golden tests pass byte for byte.
+
+### Added
+- **One-click local app (`doc2md app` & `Doc2MD.command`).** Starts the loopback-only server (`127.0.0.1`) and opens either a native macOS window via optional `pywebview` (BSD-3-Clause, `[app]` extra) or your default browser. Double-click `Doc2MD.command` in Finder to start without typing terminal commands. Every launcher sets `ORT_DISABLE_TELEMETRY=1`, `HF_HUB_OFFLINE=1` and `HF_HUB_DISABLE_TELEMETRY=1`.
+- **Redesigned macOS-style web app (local only).** Built with system fonts (`-apple-system`), automatic light and dark mode (`prefers-color-scheme`), WCAG AA contrast, visible focus rings, ARIA labels, reduced-motion support, empty states, loading skeletons, and full keyboard navigation (`⌘O`, `⌘V`, `Esc`, `Enter`, `←`/`→`).
+- **Home screen with files & folders drop + preflight.** Drop files or entire folders (skipping macOS `._` metadata files), choose files or folders, or convert large 1,000–5,000 page records directly from allowlisted folders without uploading a browser copy. Preflight cards show page count, scan/digital detection, estimated time, split-volume recommendations, and 16 GB Mac memory guidance.
+- **Two clear presets + Advanced drawer.** Replace technical toggles with **Fast** (text layer + OCR only on scanned pages) and **Accurate** (Force OCR on every PDF page). Advanced holds output format (Markdown, TXT, DOCX), pages per volume, PDF page range, Force OCR, **Use less memory**, and optional loopback-only local AI (Ollama / LM Studio). All cloud provider options and API key fields are removed from the GUI.
+- **Trustworthy progress & bounded batch queue.** Shows per-file and per-page progress, elapsed time, estimated time remaining, and always-visible **Cancel** and **Resume** buttons. Batch uploads and folder conversions run sequentially through a bounded queue within the shared cross-process worker slot budget (`shared_slots`). Errors are translated to plain English with suggested next steps (never Python tracebacks).
+- **Side-by-side results & review.** View the original PDF page image (rendered locally via PyMuPDF without loading whole PDFs into RAM) beside streamed per-page Markdown with Formatted/Raw toggle, zoom controls, **Needs review** filter (failed, blank, low-text, fallback, or hard-scan pages; displays Phase 3b triage/engine/fallback badges when present), one-click **Re-run this page**, hidden-text / failed-redaction warning banners (`screen_hidden_text`), **Copy Markdown**, **Open in Finder** (confined to verified outputs and allowlisted paths), **Download**, **Volumes (.zip)**, and **Download all (.zip)**. Partial outputs stay visibly marked and named `.partial.md`.
+- **History, short Settings & About.** Searchable/filterable history with reopen and delete; streamlined Settings for allowed folders, retention days, loopback-only local AI with **Test connection**, OCR model status (and explicit network-notice download button once Phase 3b is installed), and an About panel with version, local-only guarantee, and licences (including the PyMuPDF AGPL-3.0 internal-firm-use note).
+- **16 GB Mac memory friendliness.** Client-side review caches are capped (max 5 page images with `URL.revokeObjectURL` eviction, max 10 Markdown pages), Markdown is streamed per page/chunk, PDF page previews seek on disk, and **Use less memory** lowers page workers while staying inside the shared slot pool.
+
+### Changed
+- Moved the legacy tkinter GUI dependency to the `[gui-legacy]` extra; `README.md` now points staff to `Doc2MD.command` and `doc2md app`.
+- Updated `start_mac.sh` to launch through `doc2md app`.
+
 ### Fixed
 - **macOS `._` metadata files are no longer taken as documents.** macOS writes a `._name` AppleDouble companion beside every file copied to exFAT, FAT or SMB volumes. CLI batch and MCP `convert_folder` converted `._record.pdf` as input, reported a failure and (CLI) exited 1. They are now left out, identified by their AppleDouble header; a real document whose name merely starts with `._` is still converted.
 

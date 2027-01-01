@@ -9,10 +9,16 @@ _os.environ["HF_HUB_OFFLINE"] = "1"
 _os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 
 from flask import Flask, request, jsonify, send_file, send_from_directory, render_template
+from collections import deque
+import importlib.util
+import io
 import ipaddress
 import re
 import secrets
 import stat
+import subprocess
+import sys
+import zipfile
 from urllib.parse import urlsplit
 import os
 import json
@@ -30,6 +36,8 @@ from pdf_to_markdown import (
     cloud_allowed, cloud_model, ensure_data_dir, load_config, load_usage, local_url, provider_json,
     provider_models, save_config,
 )
+import doc2md
+from doc2md.api import SUPPORTED_EXTENSIONS as _SUPPORTED_EXTENSIONS
 from doc2md.results import outcome, ranges
 
 app = Flask(__name__, static_folder=None, template_folder="frontend")
@@ -67,7 +75,8 @@ def protect_request():
 def local_headers(response):
     response.headers["Cache-Control"] = "no-store"
     response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+        "default-src 'self'; img-src 'self' blob:; style-src 'self' 'unsafe-inline'; "
+        "frame-ancestors 'none'; base-uri 'none'")
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
     return response
@@ -115,10 +124,14 @@ if _SERVER:
 # Initialize document converter
 converter = DocumentConverter()
 
+def _has_ocr_models():
+    return importlib.util.find_spec("doc2md.models") is not None
+
+
 @app.get("/")
 @app.get("/index.html")
 def index():
-    return render_template("index.html", session_token=SESSION_TOKEN, cloud=cloud_allowed())
+    return render_template("index.html", session_token=SESSION_TOKEN, version=doc2md.__version__)
 
 
 @app.get("/app.js")
@@ -127,9 +140,57 @@ def assets():
     return send_from_directory(app.template_folder, request.path[1:])
 
 
+def _memory_info():
+    from doc2md.engine.slots import default_workers, detected_memory_gb
+    gb = detected_memory_gb()
+    limits = _limits()
+    workers = min(limits.max_page_workers, default_workers())
+    low_mem_machine = gb is not None and gb <= 16.5
+    return {
+        "system_memory_gb": round(gb, 1) if gb is not None else None,
+        "low_memory_machine": low_mem_machine,
+        "default_workers": workers,
+    }
+
+
 @app.get("/api/status")
 def get_status():
-    return jsonify(status="online", missing_dependencies=check_dependencies())
+    mem = _memory_info()
+    return jsonify(
+        status="online",
+        version=doc2md.__version__,
+        missing_dependencies=check_dependencies(),
+        supported_extensions=sorted(_input_suffixes()),
+        output_formats=["markdown", "txt", "docx"],
+        system_memory_gb=mem["system_memory_gb"],
+        low_memory_machine=mem["low_memory_machine"],
+        default_workers=mem["default_workers"],
+        features={
+            "page_range": True,
+            "rerun_page": True,
+            "hidden_text_screen": True,
+            "ocr_models": _has_ocr_models(),
+            "reveal_in_finder": sys.platform == "darwin",
+        },
+    )
+
+
+@app.get("/api/about")
+def get_about():
+    return jsonify(
+        name="Doc-2-Markdown",
+        version=doc2md.__version__,
+        local_only=True,
+        statement="Local only — nothing leaves this Mac.",
+        licences=[
+            {"name": "Doc-2-Markdown", "licence": "MIT", "note": "Internal firm document converter."},
+            {"name": "PyMuPDF / pymupdf4llm", "licence": "AGPL-3.0",
+             "note": "Approved for internal firm use. Distribution outside the firm requires counsel review or a commercial licence."},
+            {"name": "Flask", "licence": "BSD-3-Clause", "note": "Local loopback web server."},
+            {"name": "pywebview (optional)", "licence": "BSD-3-Clause", "note": "Native macOS WKWebView window."},
+            {"name": "Tesseract OCR", "licence": "Apache-2.0", "note": "Local optical character recognition."},
+        ],
+    )
 
 
 def _public_config(config):
@@ -222,8 +283,18 @@ def _hash_stream(stream, chunk_size=1 << 20):
 # through the browser. Only files under folders the user allowed in
 # Settings qualify; the file is cloned (APFS) or copied into the private
 # job folder, and that copy is what is converted and kept for resume.
-INPUT_SUFFIXES = {".pdf", ".docx", ".msg", ".eml", ".mobi", ".epub", ".txt"}
+INPUT_SUFFIXES = set(_SUPPORTED_EXTENSIONS)
 MAX_INPUT_ROOTS = 20
+MAX_FOLDER_FILES = 200
+OUTPUT_FORMATS = {"markdown": (".md", "text/markdown"), "txt": (".txt", "text/plain; charset=utf-8"),
+                  "docx": (".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+                  "html": (".html", "text/html; charset=utf-8")}
+REVIEW_SOURCE_NAME = ".review-source.pdf"
+PAGE_MARKER_RE = re.compile(r"(?m)^\[\[PAGE_START:\s*(\d+)(?:\s*\|[^\]]*)?\]\]\s*$")
+
+
+def _input_suffixes():
+    return set(INPUT_SUFFIXES) | set(_SUPPORTED_EXTENSIONS)
 
 
 class InputDenied(Exception):
@@ -281,7 +352,7 @@ def _stage_local_input(value, roots, destination, max_bytes):
     except (OSError, RuntimeError):
         raise InputDenied() from None
     root = next((r for r in roots if path.is_relative_to(r) and path != r), None)
-    if root is None or path.suffix.lower() not in INPUT_SUFFIXES:
+    if root is None or path.suffix.lower() not in _input_suffixes():
         raise InputDenied()
     flags = os.O_RDONLY | os.O_NOFOLLOW
     parent = os.open(root, flags | os.O_DIRECTORY)
@@ -325,13 +396,154 @@ _JOBS_LOCK = threading.Lock()
 
 
 ACTIVE = {"queued", "running"}
-JOB_FIELDS = {"status", "filename", "input_name", "updated_at", "model", "provider",
-              "percent", "message", "cost_info", "warnings", "failed_pages", "error", "resumable",
-              "pages", "accounting", "page_counts", "volumes", "estimate", "artifacts", "download_name",
-              "volumes_name", "unverified"}
-# Cancel tokens of running jobs. A page job ("pages" in its state) keeps its
+JOB_FIELDS = {"status", "filename", "input_name", "updated_at", "started_at", "elapsed_s", "model",
+              "provider", "percent", "current", "total", "message", "cost_info", "warnings",
+              "failed_pages", "error", "resumable", "pages", "accounting", "page_counts", "volumes",
+              "estimate", "artifacts", "download_name", "volumes_name", "unverified", "output_format",
+              "page_range", "page_details", "screen_findings", "has_source_preview",
+              "needs_review_count", "preset", "low_memory"}
+# Cancel tokens of running/queued jobs. A page job ("pages" in its state) keeps its
 # input copy and page checkpoints until it succeeds, so it can be resumed.
 _CANCELS = {}
+# Bounded FIFO dispatcher: at most one web conversion runs at a time, and its
+# PDF page workers draw on the shared machine-wide slot pool (CLI, MCP, web).
+_JOB_QUEUE = deque()
+_QUEUE_LOCK = threading.Lock()
+_ACTIVE_JOB_ID = None
+_OCR_DOWNLOAD = {"running": False, "status": "idle", "message": "", "error": None}
+_OCR_DOWNLOAD_LOCK = threading.Lock()
+
+
+def _valid_job_id(job_id):
+    return isinstance(job_id, str) and bool(re.fullmatch(r"[a-f0-9]{32}", job_id))
+
+
+def _parse_page_slices(markdown_text):
+    """Split Markdown by ``[[PAGE_START: N]]`` markers into ``{page_num: slice_text}``."""
+    matches = list(PAGE_MARKER_RE.finditer(markdown_text))
+    if not matches:
+        return {}
+    slices = {}
+    for idx, match in enumerate(matches):
+        page_num = int(match.group(1))
+        start = match.start()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(markdown_text)
+        slices[page_num] = markdown_text[start:end]
+    return slices
+
+
+def _screen_pdf(path, source_id, cancel=None):
+    """Run heuristic hidden-text / failed-redaction screening without storing snippets."""
+    from doc2md.screen import screen as run_screen
+    import pymupdf
+    try:
+        with pymupdf.open(str(path)) as doc:
+            if doc.is_encrypted:
+                return None
+            raw = run_screen(doc, source_id, include_text=False, limit=100, cancel=cancel)
+    except Exception:
+        return None
+    warnings = [{"code": w["code"], "page": w["page"]} for w in raw.get("warnings", [])]
+    summary = {}
+    for item in warnings:
+        pages = summary.setdefault(item["code"], [])
+        if item["page"] not in pages:
+            pages.append(item["page"])
+    for pages in summary.values():
+        pages.sort()
+    return {
+        "warnings": warnings,
+        "summary": summary,
+        "warning_count": len(warnings),
+        "info_count": len(raw.get("info", [])),
+        "truncated": bool(raw.get("truncated")),
+    }
+
+
+def _count_page_chars(output_md_path):
+    """Stream ``output.md`` line-by-line to compute per-page body char counts without loading the whole file."""
+    counts = {}
+    current_page = None
+    try:
+        with open(output_md_path, "r", encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                match = PAGE_MARKER_RE.match(line.rstrip("\r\n"))
+                if match:
+                    current_page = int(match.group(1))
+                    counts.setdefault(current_page, 0)
+                elif current_page is not None:
+                    counts[current_page] += len(line.strip())
+    except OSError:
+        return {}
+    return counts
+
+
+def _build_page_details(pages, output_md_path, screen_findings=None):
+    """Compact per-page metadata for side-by-side review and 3b triage/fallback display."""
+    screen_by_page = {}
+    for w in (screen_findings or {}).get("warnings", []):
+        screen_by_page.setdefault(w["page"], []).append(w["code"])
+    char_counts = _count_page_chars(output_md_path) if output_md_path.is_file() else {}
+    details = []
+    for p in pages:
+        num = p.number
+        status = p.status
+        chars = char_counts.get(num, 0)
+        triage = getattr(p, "triage", None)
+        engine = getattr(p, "engine", None)
+        fallback = bool(getattr(p, "fallback", False))
+        low_text = status == "ok" and chars < 40
+        reasons = []
+        if status == "failed":
+            reasons.append("OCR or extraction failed")
+        elif status == "blank":
+            reasons.append("Blank page")
+        elif low_text:
+            reasons.append(f"Low text ({chars} chars)")
+        if fallback:
+            reasons.append("Used fallback OCR")
+        if triage == "scan_hard":
+            reasons.append("Hard scan")
+        if num in screen_by_page:
+            if "POSSIBLE_FAILED_REDACTION" in screen_by_page[num]:
+                reasons.append("Possible failed redaction")
+            else:
+                reasons.append("Hidden text flagged")
+        entry = {
+            "number": num,
+            "status": status,
+            "chars": chars,
+            "low_text": low_text,
+            "needs_review": bool(reasons),
+            "reasons": reasons,
+        }
+        if triage is not None:
+            entry["triage"] = triage
+        if engine is not None:
+            entry["engine"] = engine
+        if fallback:
+            entry["fallback"] = True
+        if num in screen_by_page:
+            entry["screen_codes"] = sorted(set(screen_by_page[num]))
+        details.append(entry)
+    return details
+
+
+def _keep_review_source(input_path, job_dir):
+    """Move a completed PDF's private input copy to ``.review-source.pdf`` (0600)."""
+    if input_path is None or input_path.suffix.lower() != ".pdf":
+        return False
+    target = job_dir / REVIEW_SOURCE_NAME
+    try:
+        info = input_path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return False
+        os.replace(input_path, target)
+        os.chmod(target, 0o600, follow_symlinks=False)
+        return True
+    except OSError:
+        input_path.unlink(missing_ok=True)
+        return False
 
 
 def _save_job(state):
@@ -530,6 +742,8 @@ def _run_conversion(job_id, input_path, output_path,
                           custom_prompt=config.get("custom_prompt") or None)
 
         _set_job(job_id, status="running", message="Starting conversion...")
+        started = time.monotonic()
+        screen_findings = _screen_pdf(input_path, job_id, token) if input_path.suffix.lower() == ".pdf" else None
 
         cost_info = converter.convert_file(
             input_path=str(input_path),
@@ -544,15 +758,33 @@ def _run_conversion(job_id, input_path, output_path,
                                                     len(failed)) == "failed":
             output_path.unlink(missing_ok=True)
             _set_job(job_id, status="error", percent=100, resumable=False, failed_pages=failed,
+                     elapsed_s=round(time.monotonic() - started, 2),
                      error=f"No page could be converted: pages {ranges(failed)} failed. Review the original.",
                      warnings=cost_info.get("warnings", []))
             return
         with open(output_path, "rb") as stream:
             artifacts = {"output.md": _hash_stream(stream)}
+        page_details = []
+        if type(count) is int and count > 0:
+            from doc2md.results import PageReport
+            failed_set, blank_set = set(failed), set(cost_info.get("blank_pages") or ())
+            reports = [PageReport(n, "failed" if n in failed_set else "blank" if n in blank_set else "ok")
+                       for n in range(1, count + 1)]
+            page_details = _build_page_details(reports, output_path, screen_findings)
+        state = _get_job(job_id) or {}
+        stem = Path(state.get("filename") or "document.md").stem + (".partial" if failed else "")
+        has_preview = input_path.suffix.lower() == ".pdf"
         _set_job(job_id, durable=True, status="partial" if failed else "done", percent=100,
                  message="Review failed pages" if failed else "Complete.",
+                 elapsed_s=round(time.monotonic() - started, 2),
                  cost_info=cost_info, failed_pages=failed, artifacts=artifacts,
-                 warnings=cost_info.get("warnings", []))
+                 download_name=stem + ".md",
+                 warnings=cost_info.get("warnings", []),
+                 page_details=page_details, screen_findings=screen_findings,
+                 needs_review_count=sum(1 for p in page_details if p.get("needs_review")),
+                 has_source_preview=has_preview)
+        if has_preview:
+            _keep_review_source(input_path, job_dir)
     except Exception as exc:
         app.logger.error("Conversion failed (job=%s, type=%s)", job_id, type(exc).__name__)
         token = _CANCELS.get(job_id)
@@ -679,6 +911,9 @@ def _run_pages(job_id, job_dir):
         def progress(event):
             total, phase = event.total or 0, event.phase
             patch = {"status": "running", "message": event.message or ""}
+            if total:
+                patch["current"] = int(event.current)
+                patch["total"] = int(total)
             if phase == "classify" and total:
                 patch["percent"] = int(10 * event.current / total)
             elif phase in ("extract", "") and total:
@@ -687,11 +922,19 @@ def _run_pages(job_id, job_dir):
                 patch["estimate"] = event.message
             _set_job(job_id, **patch)
 
-        workers = min(limits.max_page_workers, default_workers())
+        budget = min(limits.max_page_workers, default_workers())
+        if spec.get("low_memory"):
+            mem = _memory_info()
+            workers = 1 if mem["low_memory_machine"] else max(1, min(2, budget // 2))
+        else:
+            workers = budget
         execution = Execution(page_store=PageCheckpointStore(job_dir / "pages"), quiet_workers=True,
-                              workers=workers, slots=shared_slots(workers))
-        _set_job(job_id, status="running", message="Starting conversion...")
-        result = convert_document(input_path, ConvertOptions(force_ocr=bool(spec.get("use_ocr"))),
+                              workers=workers, slots=shared_slots(budget))
+        started = time.monotonic()
+        _set_job(job_id, status="running", message="Starting conversion...", started_at=time.time())
+        page_range = tuple(spec["page_range"]) if spec.get("page_range") else None
+        result = convert_document(input_path,
+                                  ConvertOptions(force_ocr=bool(spec.get("use_ocr")), page_range=page_range),
                                   progress=progress, cancel=token, execution=execution)
         failed = result.failed_pages
         warnings = list(result.warnings)
@@ -701,6 +944,7 @@ def _run_pages(job_id, job_dir):
             result.release()
             input_path.unlink(missing_ok=True)
             _set_job(job_id, status="error", percent=100, error=str(error), resumable=False,
+                     elapsed_s=round(time.monotonic() - started, 2),
                      failed_pages=failed, warnings=warnings, accounting=result.accounting(),
                      page_counts=result.page_counts(), volumes=[])
             return
@@ -710,19 +954,26 @@ def _run_pages(job_id, job_dir):
         volumes = []
         if spec.get("split_pages"):
             volumes, artifacts["volumes.zip"] = _volume_zip(job_dir, input_path, result, spec["split_pages"], stem)
+        screen_findings = _screen_pdf(input_path, job_id, token)
+        page_details = _build_page_details(result.pages, job_dir / "output.md", screen_findings)
         cost_info = {"cost": 0, "input_tokens": 0, "output_tokens": result.usage.output_tokens,
                      "estimated_tokens": True, "method": result.method, "page_count": len(result.pages),
                      "failed_pages": failed, "blank_pages": result.blank_pages, "warnings": warnings}
         # Commit: the job record, with every artifact's digest, is written atomically after
         # all artifacts exist. Only then are the input copy and page checkpoints removed.
         _set_job(job_id, durable=True, status="partial" if failed else "done", percent=100,
+                 current=len(result.pages), total=len(result.pages),
+                 elapsed_s=round(time.monotonic() - started, 2),
                  message="Review failed pages" if failed else "Complete.", cost_info=cost_info,
                  failed_pages=failed, warnings=warnings, accounting=result.accounting(),
                  page_counts=result.page_counts(), volumes=volumes, resumable=False, error=None,
                  artifacts=artifacts, download_name=stem + ".md",
-                 volumes_name=stem + ".volumes.zip" if volumes else None)
+                 volumes_name=stem + ".volumes.zip" if volumes else None,
+                 page_details=page_details, screen_findings=screen_findings,
+                 needs_review_count=sum(1 for p in page_details if p.get("needs_review")),
+                 has_source_preview=True)
         result.release()
-        input_path.unlink(missing_ok=True)
+        _keep_review_source(input_path, job_dir)
     except Exception as exc:
         app.logger.error("Conversion failed (job=%s, type=%s)", job_id, type(exc).__name__)
         error, resumable = _page_error(exc, token.cancelled)
@@ -738,14 +989,70 @@ def _run_pages(job_id, job_dir):
         _CANCELS.pop(job_id, None)
 
 
+def _run_queued_job(job_id, target, args):
+    global _ACTIVE_JOB_ID
+    try:
+        token = _CANCELS.get(job_id)
+        if token is not None and token.cancelled:
+            state = _get_job(job_id) or {}
+            paged = isinstance(state.get("pages"), dict)
+            job_dir = TEMP_DIR / job_id
+            kept = paged and _job_input(job_dir, state) is not None
+            if not kept:
+                inp = _job_input(job_dir, state)
+                if inp is not None:
+                    inp.unlink(missing_ok=True)
+            _set_job(job_id, status="error",
+                     error="Cancelled. Resume to continue." if kept else "Cancelled.",
+                     resumable=kept)
+            _CANCELS.pop(job_id, None)
+            return
+        target(job_id, *args)
+    finally:
+        with _QUEUE_LOCK:
+            if _ACTIVE_JOB_ID == job_id:
+                _ACTIVE_JOB_ID = None
+            _pump_queue_locked()
+
+
+def _pump_queue_locked():
+    global _ACTIVE_JOB_ID
+    while _ACTIVE_JOB_ID is None and _JOB_QUEUE:
+        job_id, target, args = _JOB_QUEUE.popleft()
+        token = _CANCELS.get(job_id)
+        if token is not None and token.cancelled:
+            state = _get_job(job_id) or {}
+            paged = isinstance(state.get("pages"), dict)
+            job_dir = TEMP_DIR / job_id
+            kept = paged and _job_input(job_dir, state) is not None
+            if not kept:
+                inp = _job_input(job_dir, state)
+                if inp is not None:
+                    inp.unlink(missing_ok=True)
+            _set_job(job_id, status="error",
+                     error="Cancelled. Resume to continue." if kept else "Cancelled.",
+                     resumable=kept)
+            _CANCELS.pop(job_id, None)
+            continue
+        _ACTIVE_JOB_ID = job_id
+        try:
+            threading.Thread(target=_run_queued_job, daemon=True, args=(job_id, target, args)).start()
+        except RuntimeError:
+            _ACTIVE_JOB_ID = None
+            _CANCELS.pop(job_id, None)
+            raise
+
+
 def _start(job_id, target, *args):
     from doc2md import CancelToken
-    _CANCELS[job_id] = CancelToken()
-    try:
-        threading.Thread(target=target, daemon=True, args=(job_id, *args)).start()
-    except RuntimeError:
-        _CANCELS.pop(job_id, None)
-        raise
+    with _QUEUE_LOCK:
+        _CANCELS[job_id] = CancelToken()
+        _JOB_QUEUE.append((job_id, target, args))
+        try:
+            _pump_queue_locked()
+        except RuntimeError:
+            _CANCELS.pop(job_id, None)
+            raise
 
 
 @app.post("/api/convert")
@@ -759,16 +1066,36 @@ def convert():
     else:
         return jsonify(error="Select a file"), 400
     suffix = Path(name).suffix.lower()
-    if suffix not in INPUT_SUFFIXES:
+    if suffix not in _input_suffixes():
         return jsonify(error="Unsupported format"), 400
     filename = (secure_filename(Path(name).stem) or "document") + suffix
     config = load_config()
+    preset = request.form.get("preset", "").strip().lower()
+    if preset and preset not in {"fast", "accurate"}:
+        return jsonify(error="Unknown preset"), 400
     use_ai = request.form.get("use_ai", "false").lower() == "true"
-    use_ocr = request.form.get("use_ocr", "false").lower() == "true"
+    low_memory = request.form.get("low_memory", "false").lower() == "true"
+    raw_ocr = request.form.get("use_ocr")
+    use_ocr = (raw_ocr.lower() == "true") if raw_ocr is not None else (preset == "accurate" and suffix == ".pdf")
+    output_format = request.form.get("output_format", "markdown").strip().lower() or "markdown"
+    if output_format not in OUTPUT_FORMATS:
+        return jsonify(error="Unsupported output format"), 400
     split = request.form.get("split_pages", "").strip()
+    page_start_raw = request.form.get("page_start", "").strip()
+    page_end_raw = request.form.get("page_end", "").strip()
     provider, model, api_key, vision = "local", None, "", None
-    if use_ocr and suffix != ".pdf":
+    if raw_ocr is not None and use_ocr and suffix != ".pdf":
         return jsonify(error="OCR requires a PDF"), 400
+    page_range = None
+    if page_start_raw or page_end_raw:
+        if not (page_start_raw.isdigit() and page_end_raw.isdigit()):
+            return jsonify(error="Page range must be two whole numbers (start and end)"), 400
+        p_start, p_end = int(page_start_raw), int(page_end_raw)
+        if not 1 <= p_start <= p_end:
+            return jsonify(error="Start page must be at least 1 and no greater than end page"), 400
+        if suffix != ".pdf" or use_ai:
+            return jsonify(error="Page ranges are supported for PDFs converted locally without AI"), 400
+        page_range = [p_start, p_end]
     split_pages = None
     if split and split != "0":
         if not split.isdigit() or not 1 <= int(split) <= 100_000:
@@ -835,11 +1162,15 @@ def convert():
                     except FileNotFoundError:
                         continue
             (job_dir / identity).touch()
-        extra = {"pages": {"use_ocr": use_ocr, "split_pages": split_pages}} if paged else {}
+        extra = {"pages": {"use_ocr": use_ocr, "split_pages": split_pages,
+                           "page_range": page_range, "low_memory": low_memory}} if paged else {}
         # The job record must reach disk before the job starts: without it a restart
         # could not tell an unfinished job from a finished one.
         _set_job(job_id, durable=True, status="queued", filename=output_filename,
                  input_name=filename, percent=0, current=0, total=1, message="Queued...",
+                 started_at=time.time(), output_format=output_format, page_range=page_range,
+                 low_memory=low_memory,
+                 preset=preset or ("accurate" if use_ocr else "fast"),
                  provider=provider, model=model, **extra)
         if paged:
             _start(job_id, _run_pages, job_dir)
@@ -867,6 +1198,31 @@ def cancel_job(job_id):
     if token is None:
         return jsonify(error="Job is not running"), 409
     token.cancel()
+    # If the job is still waiting in the FIFO queue (not yet active), remove and finalize it immediately.
+    with _QUEUE_LOCK:
+        if _ACTIVE_JOB_ID != job_id:
+            removed = False
+            remaining = deque()
+            while _JOB_QUEUE:
+                entry = _JOB_QUEUE.popleft()
+                if entry[0] == job_id:
+                    removed = True
+                else:
+                    remaining.append(entry)
+            _JOB_QUEUE.extend(remaining)
+            if removed:
+                state = _get_job(job_id) or {}
+                paged = isinstance(state.get("pages"), dict)
+                job_dir = TEMP_DIR / job_id
+                kept = paged and _job_input(job_dir, state) is not None
+                if not kept:
+                    inp = _job_input(job_dir, state)
+                    if inp is not None:
+                        inp.unlink(missing_ok=True)
+                _set_job(job_id, status="error",
+                         error="Cancelled. Resume to continue." if kept else "Cancelled.",
+                         resumable=kept)
+                _CANCELS.pop(job_id, None)
     return jsonify(status="cancelling", job_id=job_id)
 
 
@@ -892,20 +1248,169 @@ def resume_job(job_id):
     return jsonify(job_id=job_id, status="queued")
 
 
+def _open_allowed_dir(value, roots):
+    """Open an allowed directory by walking from its allowed root with O_NOFOLLOW."""
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise InputDenied()
+    path = Path(value.strip()).expanduser()
+    if not path.is_absolute() or path.is_symlink():
+        raise InputDenied()
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise InputDenied() from None
+    root = next((r for r in roots if resolved == r or resolved.is_relative_to(r)), None)
+    if root is None or not resolved.is_dir():
+        raise InputDenied()
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    fd = os.open(root, flags)
+    try:
+        for part in resolved.relative_to(root).parts:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+    except OSError:
+        os.close(fd)
+        raise InputDenied() from None
+    return resolved, root, fd
+
+
+def _scan_allowed_folder(value, roots, recursive=True, limit=MAX_FOLDER_FILES):
+    """Safely enumerate regular, non-symlink, single-link supported files in an allowed folder."""
+    from doc2md._paths import is_appledouble
+    folder, root, base_fd = _open_allowed_dir(value, roots)
+    suffixes = _input_suffixes()
+    files = []
+    skipped = 0
+    total_bytes = 0
+    truncated = False
+    try:
+        for rel, dirs, names, dir_fd in os.fwalk(".", dir_fd=base_fd):
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            if not recursive:
+                dirs.clear()
+            current = folder if rel == "." else (folder / rel)
+            for name in sorted(names):
+                if Path(name).suffix.lower() not in suffixes:
+                    continue
+                try:
+                    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except OSError:
+                    skipped += 1
+                    continue
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                    skipped += 1
+                    continue
+                if is_appledouble(name, dir_fd=dir_fd):
+                    continue
+                candidate = current / name
+                try:
+                    resolved = candidate.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    skipped += 1
+                    continue
+                if not resolved.is_relative_to(root):
+                    skipped += 1
+                    continue
+                if len(files) >= limit:
+                    truncated = True
+                    break
+                files.append(candidate)
+                total_bytes += st.st_size
+            if truncated:
+                break
+    finally:
+        os.close(base_fd)
+    return folder, files, skipped, total_bytes, truncated
+
+
+def _inspect_payload(report, name, limits):
+    mem = _memory_info()
+    data = {
+        "name": name,
+        "supported": report.supported,
+        "encrypted": bool(report.encrypted),
+        "size_mb": round(report.source.size_bytes / 1e6, 2) if report.source else None,
+        "looks_like": "non_pdf",
+        "recommended_split_pages": None,
+        "system_memory_gb": mem["system_memory_gb"],
+        "low_memory_machine": mem["low_memory_machine"],
+        "memory_advice": None,
+    }
+    if report.pages:
+        est = report.estimate(min(limits.max_page_workers, _default_workers()))
+        data.update(est)
+        data["over_limit"] = len(report.pages) > limits.max_pages
+        scanned_share = est.get("scanned_share", 0.0)
+        scanned_pages = est.get("scanned_pages", 0)
+        if scanned_share >= 0.7:
+            data["looks_like"] = "scanned"
+        elif scanned_share >= 0.15:
+            data["looks_like"] = "mixed"
+        else:
+            data["looks_like"] = "digital"
+        if len(report.pages) >= 500:
+            data["recommended_split_pages"] = 500
+        if mem["low_memory_machine"] and (
+            scanned_pages >= 50
+            or (len(report.pages) >= 200 and scanned_share >= 0.2)
+            or len(report.pages) >= 500
+        ):
+            data["memory_advice"] = (
+                f"This Mac has {int(round(mem['system_memory_gb']))} GB of memory. "
+                "Large scanned records take longer — consider splitting into 500-page volumes, "
+                "turning on 'Use less memory' under Advanced, or closing other heavy apps."
+            )
+    return data
+
+
 @app.post("/api/inspect")
 def inspect_path():
-    """Preflight a local file under an allowed folder: page mix and estimated time."""
+    """Preflight a local file/folder under an allowed folder, or an uploaded file."""
     from doc2md import inspect as inspect_document
     from doc2md.errors import Doc2MdError
+    limits = _limits()
+    uploaded = request.files.get("file")
+    if uploaded and uploaded.filename:
+        suffix = Path(uploaded.filename).suffix.lower()
+        name = (secure_filename(Path(uploaded.filename).stem) or "document") + suffix
+        if suffix not in _input_suffixes():
+            return jsonify(name=name, supported=False, looks_like="unsupported")
+        try:
+            with tempfile.TemporaryDirectory(dir=TEMP_DIR, prefix=".inspect-") as folder:
+                staged = Path(folder) / name
+                uploaded.save(staged)
+                report = inspect_document(staged)
+        except (Doc2MdError, OSError):
+            return jsonify(error="Unable to read this file. Make sure it is a valid document."), 400
+        return jsonify(_inspect_payload(report, name, limits))
+
     value = (request.get_json(silent=True) or {}).get("path", "")
     roots = _allowed_roots(load_config())
     if not roots:
         return jsonify(error="Add an allowed folder in Settings to convert by path"), 400
+    # Check if the allowed path is a folder first.
+    if isinstance(value, str) and value.strip() and "\0" not in value:
+        raw_path = Path(value.strip()).expanduser()
+        if raw_path.is_absolute() and not raw_path.is_symlink() and raw_path.is_dir():
+            try:
+                folder, files, skipped, total_bytes, truncated = _scan_allowed_folder(value, roots)
+            except InputDenied:
+                return jsonify(error="Choose a regular file or folder inside an allowed folder"), 400
+            return jsonify(
+                is_folder=True,
+                name=folder.name or "folder",
+                supported=bool(files),
+                file_count=len(files),
+                skipped_count=skipped,
+                truncated=truncated,
+                total_size_mb=round(total_bytes / 1e6, 2),
+                sample_files=[f.name for f in files[:10]],
+            )
     try:
         with tempfile.TemporaryDirectory(dir=TEMP_DIR, prefix=".inspect-") as folder:
             name = (secure_filename(Path(str(value)).stem) or "document") + Path(str(value)).suffix.lower()
             staged = Path(folder) / name
-            limits = _limits()
             _stage_local_input(value, roots, staged, limits.max_file_mb << 20)
             report = inspect_document(staged)
     except InputDenied:
@@ -914,12 +1419,642 @@ def inspect_path():
         return jsonify(error=str(exc)), 400
     except (Doc2MdError, OSError):
         return jsonify(error="Unable to read this file"), 400
-    data = {"name": name, "supported": report.supported, "size_mb": round(report.source.size_bytes / 1e6, 1)
-            if report.source else None}
-    if report.pages:
-        data.update(report.estimate(min(limits.max_page_workers, _default_workers())))
-        data["over_limit"] = len(report.pages) > limits.max_pages
-    return jsonify(data)
+    return jsonify(_inspect_payload(report, name, limits))
+
+
+@app.post("/api/convert-folder")
+def convert_folder():
+    """Convert all supported regular files inside an allowlisted folder."""
+    payload = request.get_json(silent=True) or request.form or {}
+    value = str(payload.get("path", "")).strip()
+    config = load_config()
+    roots = _allowed_roots(config)
+    if not roots:
+        return jsonify(error="Add an allowed folder in Settings to convert by path"), 400
+    preset = str(payload.get("preset", "fast")).strip().lower() or "fast"
+    if preset not in {"fast", "accurate"}:
+        return jsonify(error="Unknown preset"), 400
+    output_format = str(payload.get("output_format", "markdown")).strip().lower() or "markdown"
+    if output_format not in OUTPUT_FORMATS:
+        return jsonify(error="Unsupported output format"), 400
+    split_raw = str(payload.get("split_pages", "")).strip()
+    split_pages = None
+    if split_raw and split_raw != "0":
+        if not split_raw.isdigit() or not 1 <= int(split_raw) <= 100_000:
+            return jsonify(error="Pages per volume must be a whole number from 1 to 100000"), 400
+        split_pages = int(split_raw)
+    recursive = str(payload.get("recursive", "true")).lower() != "false"
+    low_memory = str(payload.get("low_memory", "false")).lower() == "true"
+    try:
+        folder, files, skipped, _, truncated = _scan_allowed_folder(value, roots, recursive=recursive)
+    except InputDenied:
+        return jsonify(error="Choose a folder inside an allowed folder"), 400
+    if not files:
+        return jsonify(error="No supported documents were found in that folder"), 400
+
+    limits = _limits()
+    max_bytes = limits.max_file_mb << 20
+    started_jobs = []
+    errors = []
+    for candidate in files:
+        suffix = candidate.suffix.lower()
+        filename = (secure_filename(candidate.stem) or "document") + suffix
+        use_ocr = preset == "accurate" and suffix == ".pdf"
+        paged = suffix == ".pdf"
+        job_id = secrets.token_hex(16)
+        job_dir = TEMP_DIR / job_id
+        input_path = job_dir / filename
+        output_filename = Path(filename).stem + ".md"
+        try:
+            job_dir.mkdir(mode=0o700)
+            _stage_local_input(str(candidate), roots, input_path, max_bytes)
+            extra = {"pages": {"use_ocr": use_ocr, "split_pages": split_pages if paged else None,
+                               "low_memory": low_memory}} if paged else {}
+            _set_job(job_id, durable=True, status="queued", filename=output_filename,
+                     input_name=filename, percent=0, current=0, total=1, message="Queued...",
+                     started_at=time.time(), output_format=output_format, preset=preset,
+                     low_memory=low_memory, provider="local", model=None, **extra)
+            if paged:
+                _start(job_id, _run_pages, job_dir)
+            else:
+                _start(job_id, _run_conversion, input_path, job_dir / "output.md", job_dir,
+                       config, False, False, "local", "", None, None)
+            started_jobs.append({"job_id": job_id, "filename": filename, "status": "queued"})
+        except (InputDenied, ValueError, OSError, RuntimeError):
+            shutil.rmtree(job_dir, ignore_errors=True)
+            with _JOBS_LOCK:
+                _JOBS.pop(job_id, None)
+            errors.append(filename)
+    return jsonify(jobs=started_jobs, skipped=skipped + len(errors), total=len(started_jobs),
+                   truncated=truncated, folder=folder.name)
+
+
+def _verified_markdown_text(job_id, state):
+    """Return verified UTF-8 text of ``output.md`` for a done/partial job, or None."""
+    artifacts = state.get("artifacts")
+    expected = artifacts.get("output.md") if isinstance(artifacts, dict) else None
+    if not isinstance(expected, str):
+        return None
+    stream = _open_artifact(TEMP_DIR / job_id, "output.md")
+    if stream is None:
+        return None
+    copied = _snapshot(stream, expected)
+    if copied is None:
+        return None
+    snap, _ = copied
+    with snap:
+        return snap.read().decode("utf-8", errors="replace")
+
+
+def _stream_verified_markdown_page(job_id, state, page_num=None, offset=0, limit=60_000):
+    """Stream-verify ``output.md`` without holding the whole document in memory.
+
+    When ``page_num`` is given and markers exist, returns only that page's text.
+    Otherwise returns a paginated slice ``[offset:offset+limit]``.
+    """
+    artifacts = state.get("artifacts")
+    expected = artifacts.get("output.md") if isinstance(artifacts, dict) else None
+    if not isinstance(expected, str):
+        return None
+    stream = _open_artifact(TEMP_DIR / job_id, "output.md")
+    if stream is None:
+        return None
+    digest = hashlib.sha256()
+    has_markers = False
+    found_page = False
+    page_parts = []
+    page_chars = 0
+    chunk_parts = []
+    total_chars = 0
+    seen_pages = []
+    in_target = False
+    with stream:
+        for raw_line in stream:
+            digest.update(raw_line)
+            line = raw_line.decode("utf-8", errors="replace")
+            match = PAGE_MARKER_RE.match(line.rstrip("\r\n"))
+            if match:
+                has_markers = True
+                num = int(match.group(1))
+                seen_pages.append(num)
+                in_target = (page_num is not None and num == page_num)
+                if in_target:
+                    found_page = True
+            if in_target and page_chars < 200_000:
+                page_parts.append(line)
+                page_chars += len(line)
+            if not has_markers and page_num in (None, 1):
+                line_len = len(line)
+                end_pos = total_chars + line_len
+                if end_pos > offset and total_chars < offset + limit:
+                    start_idx = max(0, offset - total_chars)
+                    end_idx = min(line_len, offset + limit - total_chars)
+                    chunk_parts.append(line[start_idx:end_idx])
+                total_chars = end_pos
+    if digest.hexdigest() != expected:
+        return None
+    if has_markers:
+        text = "".join(page_parts) if found_page else None
+        return {"has_markers": True, "found": found_page, "text": text,
+                "pages": seen_pages, "truncated": page_chars >= 200_000}
+    text = "".join(chunk_parts)
+    next_offset = offset + len(text) if offset + len(text) < total_chars else None
+    return {"has_markers": False, "found": page_num in (None, 1), "text": text,
+            "offset": offset, "next_offset": next_offset, "total_chars": total_chars,
+            "pages": []}
+
+
+@app.get("/api/jobs/<job_id>/pages")
+def job_pages(job_id):
+    """Return page metadata (and optional single-page streamed Markdown) for side-by-side review."""
+    if not _valid_job_id(job_id):
+        return jsonify(error="Unknown job"), 404
+    state = _get_job(job_id)
+    if not state or state["status"] not in {"done", "partial"}:
+        return jsonify(error="Job is not ready for review"), 404
+    page_param = request.args.get("page")
+    try:
+        offset = max(0, int(request.args.get("offset", "0")))
+    except ValueError:
+        offset = 0
+    try:
+        limit = max(1000, min(120_000, int(request.args.get("limit", "60000"))))
+    except ValueError:
+        limit = 60_000
+
+    page_num = None
+    if page_param is not None:
+        if not page_param.isdigit():
+            return jsonify(error="Invalid page number"), 400
+        page_num = int(page_param)
+
+    streamed = _stream_verified_markdown_page(job_id, state, page_num=page_num, offset=offset, limit=limit)
+    if streamed is None:
+        return jsonify(error="The saved output changed or is unavailable. Convert the file again."), 409
+
+    details = list(state.get("page_details") or [])
+    if not details and streamed["pages"]:
+        details = [{"number": n, "status": "ok", "chars": 0, "low_text": False,
+                    "needs_review": False, "reasons": []} for n in streamed["pages"]]
+    is_pdf = (state.get("input_name") or "").lower().endswith(".pdf") or streamed["has_markers"]
+    has_preview = _open_artifact(TEMP_DIR / job_id, REVIEW_SOURCE_NAME)
+    if has_preview is not None:
+        has_preview.close()
+
+    if page_num is not None:
+        if not streamed["found"] or streamed["text"] is None:
+            return jsonify(error="Page not found"), 404
+        detail = next((d for d in details if d.get("number") == page_num), {"number": page_num, "status": "ok"})
+        return jsonify(
+            job_id=job_id,
+            page=page_num,
+            detail=detail,
+            markdown=streamed["text"],
+            offset=streamed.get("offset", 0),
+            next_offset=streamed.get("next_offset"),
+            total_chars=streamed.get("total_chars", len(streamed["text"])),
+            truncated=bool(streamed.get("truncated")),
+            has_source_preview=has_preview is not None,
+        )
+
+    return jsonify(
+        job_id=job_id,
+        filename=state.get("input_name") or state.get("filename"),
+        download_name=state.get("download_name") or state.get("filename"),
+        status=state["status"],
+        accounting=state.get("accounting") or "",
+        failed_pages=state.get("failed_pages") or [],
+        warnings=state.get("warnings") or [],
+        screen_findings=state.get("screen_findings"),
+        is_pdf=is_pdf,
+        has_source_preview=has_preview is not None,
+        total_pages=len(details) if details else (len(streamed["pages"]) if streamed["pages"] else 1),
+        page_details=details,
+        markdown=None if streamed["has_markers"] else streamed["text"],
+        offset=0,
+        next_offset=streamed.get("next_offset"),
+        total_chars=streamed.get("total_chars"),
+    )
+
+
+@app.get("/api/jobs/<job_id>/page/<int:page_num>/image")
+def job_page_image(job_id, page_num):
+    """Render one original PDF page locally as PNG without loading the whole PDF into Python RAM."""
+    if not _valid_job_id(job_id) or page_num < 1:
+        return jsonify(error="Unknown page"), 404
+    state = _get_job(job_id)
+    if not state or state["status"] not in {"done", "partial"}:
+        return jsonify(error="Job is not ready for review"), 404
+    try:
+        dpi = max(72, min(200, int(request.args.get("dpi", "120"))))
+    except ValueError:
+        dpi = 120
+    job_dir = TEMP_DIR / job_id
+    opened = _open_artifact(job_dir, REVIEW_SOURCE_NAME)
+    if opened is None:
+        return jsonify(error="Original page preview is not available for this job"), 404
+    import pymupdf
+    try:
+        with opened:
+            finfo = os.fstat(opened.fileno())
+            pdf_path = job_dir / REVIEW_SOURCE_NAME
+            linfo = os.lstat(pdf_path)
+            if (linfo.st_dev, linfo.st_ino) != (finfo.st_dev, finfo.st_ino):
+                return jsonify(error="Original page preview is unavailable"), 404
+            with pymupdf.open(str(pdf_path)) as doc:
+                if page_num > len(doc):
+                    return jsonify(error="Page out of range"), 404
+                page = doc[page_num - 1]
+                w = page.rect.width * dpi / 72
+                h = page.rect.height * dpi / 72
+                if max(w, h) > 10_000 or w * h > 12_000_000:
+                    dpi = max(72, int(dpi * min(10_000 / max(w, h, 1), (12_000_000 / max(w * h, 1)) ** 0.5)))
+                pix = page.get_pixmap(dpi=dpi)
+                png = pix.tobytes("png")
+                if len(png) > 8 << 20:
+                    return jsonify(error="Page image is too large to render"), 413
+    except Exception:
+        return jsonify(error="Unable to render page image"), 500
+    response = send_file(io.BytesIO(png), mimetype="image/png", as_attachment=False)
+    response.content_length = len(png)
+    return response
+
+
+@app.post("/api/jobs/<job_id>/page/<int:page_num>/rerun")
+def rerun_job_page(job_id, page_num):
+    """Re-run OCR/conversion on a single PDF page and splice it into the verified output."""
+    from doc2md import ConvertOptions, convert as convert_document
+    from doc2md.engine import Execution
+    from doc2md.results import PageReport
+    if not _valid_job_id(job_id) or page_num < 1:
+        return jsonify(error="Unknown page"), 404
+    state = _get_job(job_id)
+    if not state or state["status"] not in {"done", "partial"}:
+        return jsonify(error="Only finished jobs can re-run a page"), 409
+    if job_id in _CANCELS:
+        return jsonify(error="Job is currently active"), 409
+    job_dir = TEMP_DIR / job_id
+    opened = _open_artifact(job_dir, REVIEW_SOURCE_NAME)
+    if opened is None:
+        return jsonify(error="Original PDF is not available to re-run this page"), 404
+    existing_md = _verified_markdown_text(job_id, state)
+    if existing_md is None:
+        opened.close()
+        return jsonify(error="The saved output changed. Convert the file again."), 409
+    payload = request.get_json(silent=True) or {}
+    force_ocr = bool(payload.get("force_ocr", True))
+    try:
+        with tempfile.TemporaryDirectory(dir=TEMP_DIR, prefix=".rerun-") as stage_dir:
+            copy_path = Path(stage_dir) / (state.get("input_name") or "document.pdf")
+            with opened, open(copy_path, "wb") as out:
+                shutil.copyfileobj(opened, out, 1 << 20)
+            result = convert_document(
+                copy_path,
+                ConvertOptions(force_ocr=force_ocr, page_range=(page_num, page_num)),
+                execution=Execution(workers=1),
+            )
+            try:
+                page_report = next((p for p in result.pages if p.number == page_num), None)
+                if page_report is None:
+                    return jsonify(error="Page out of range"), 404
+                new_slices = _parse_page_slices(result.markdown)
+                new_block = new_slices.get(page_num)
+                if new_block is None:
+                    return jsonify(error="Could not isolate re-run page output"), 500
+            finally:
+                result.release()
+    except Exception:
+        app.logger.warning("Single-page rerun failed (job=%s, page=%d)", job_id, page_num)
+        return jsonify(error="Could not re-run this page. Check that OCR is installed."), 500
+
+    # Splice the single page back into existing_md at its [[PAGE_START: page_num]] boundary.
+    matches = list(PAGE_MARKER_RE.finditer(existing_md))
+    target_idx = next((i for i, m in enumerate(matches) if int(m.group(1)) == page_num), None)
+    if target_idx is None:
+        return jsonify(error="Page marker not found in saved Markdown"), 409
+    start = matches[target_idx].start()
+    end = matches[target_idx + 1].start() if target_idx + 1 < len(matches) else len(existing_md)
+    sep = "\n\n" if (end < len(existing_md) and not new_block.endswith("\n\n")) else ""
+    updated_md = existing_md[:start] + new_block.rstrip("\n") + (sep if end < len(existing_md) else "\n") + existing_md[end:]
+
+    new_digest = _stage_file(job_dir, "output.md", lambda s: s.write(updated_md.encode("utf-8")))
+    old_details = list(state.get("page_details") or [])
+    by_num = {d["number"]: d for d in old_details if isinstance(d, dict) and "number" in d}
+    total_pages = max([len(old_details), *(int(m.group(1)) for m in matches), page_num])
+    reports = []
+    for n in range(1, total_pages + 1):
+        if n == page_num:
+            reports.append(page_report)
+        else:
+            prev = by_num.get(n, {})
+            reports.append(PageReport(n, prev.get("status", "ok")))
+    new_details = _build_page_details(reports, job_dir / "output.md", state.get("screen_findings"))
+    # Preserve any prior 3b triage/engine/fallback metadata on untouched pages.
+    for entry in new_details:
+        if entry["number"] != page_num and entry["number"] in by_num:
+            for extra_key in ("triage", "engine", "fallback"):
+                if extra_key in by_num[entry["number"]]:
+                    entry[extra_key] = by_num[entry["number"]][extra_key]
+    failed = [d["number"] for d in new_details if d["status"] == "failed"]
+    blank = [d["number"] for d in new_details if d["status"] == "blank"]
+    counts = {"ok": 0, "blank": 0, "failed": 0, "skipped": 0}
+    for d in new_details:
+        if d["status"] in counts:
+            counts[d["status"]] += 1
+    accounting = (f"{len(new_details)} pages: ok {counts['ok']}, blank {counts['blank']}, "
+                  f"failed {counts['failed']}, skipped {counts['skipped']}")
+    if failed:
+        accounting += f" (failed: {ranges(failed)})"
+    base_stem = Path(state.get("filename") or "document.md").stem
+    stem = base_stem + (".partial" if failed else "")
+    artifacts = {"output.md": new_digest}
+    volumes = []
+    volumes_name = None
+    # If a stale volumes.zip existed, drop it rather than serving mismatched bytes.
+    (job_dir / "volumes.zip").unlink(missing_ok=True)
+    cost_info = dict(state.get("cost_info") or {})
+    cost_info.update(failed_pages=failed, blank_pages=blank, page_count=len(new_details))
+    _set_job(
+        job_id,
+        durable=True,
+        status="partial" if failed else "done",
+        message="Review failed pages" if failed else "Complete.",
+        failed_pages=failed,
+        page_counts=counts,
+        accounting=accounting,
+        cost_info=cost_info,
+        artifacts=artifacts,
+        volumes=volumes,
+        volumes_name=volumes_name,
+        download_name=stem + ".md",
+        page_details=new_details,
+        needs_review_count=sum(1 for p in new_details if p.get("needs_review")),
+    )
+    updated_detail = next(d for d in new_details if d["number"] == page_num)
+    return jsonify(job=_get_job(job_id), page=updated_detail, markdown=new_block)
+
+
+@app.post("/api/jobs/download-zip")
+def download_batch_zip():
+    """Download multiple verified completed/partial job outputs as one ZIP archive."""
+    payload = request.get_json(silent=True) or {}
+    job_ids = payload.get("job_ids")
+    if not isinstance(job_ids, list) or not job_ids or len(job_ids) > MAX_FOLDER_FILES:
+        return jsonify(error="Select between 1 and 200 completed jobs"), 400
+    entries = []
+    used_names = set()
+    for job_id in job_ids:
+        if not _valid_job_id(job_id):
+            continue
+        state = _get_job(job_id)
+        if not state or state["status"] not in {"done", "partial"}:
+            continue
+        artifacts = state.get("artifacts")
+        expected = artifacts.get("output.md") if isinstance(artifacts, dict) else None
+        if not isinstance(expected, str):
+            continue
+        stream = _open_artifact(TEMP_DIR / job_id, "output.md")
+        if stream is None:
+            continue
+        copied = _snapshot(stream, expected)
+        if copied is None:
+            continue
+        snap, _ = copied
+        stem = Path(state["filename"]).stem + (".partial" if state["status"] == "partial" else "")
+        raw_name = state.get("download_name") or (stem + ".md")
+        name = Path(raw_name).name
+        candidate = name
+        n = 2
+        while candidate.casefold() in used_names:
+            candidate = f"{Path(name).stem} ({n}){Path(name).suffix}"
+            n += 1
+        used_names.add(candidate.casefold())
+        entries.append((candidate, snap))
+    if not entries:
+        return jsonify(error="No verified completed jobs to download"), 404
+    snap_path = ensure_data_dir(_downloads_dir()) / f"snapshot-{secrets.token_hex(16)}"
+    fd = os.open(snap_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.unlink(snap_path)
+        bundle_file = os.fdopen(fd, "w+b")
+    except BaseException:
+        os.close(fd)
+        for _, s in entries:
+            s.close()
+        raise
+    try:
+        with zipfile.ZipFile(bundle_file, "w", zipfile.ZIP_DEFLATED) as zf:
+            for member_name, snap in entries:
+                with snap:
+                    zf.writestr(member_name, snap.read())
+        bundle_file.flush()
+        size = bundle_file.tell()
+        bundle_file.seek(0)
+    except BaseException:
+        bundle_file.close()
+        raise
+    return _send_snapshot(bundle_file, size, "doc2md-converted.zip", "application/zip")
+
+
+def _resolve_reveal_target(job_id=None, part=None, path=None):
+    """Resolve a safe Finder reveal target: only verified doc2md outputs or allowlisted paths."""
+    if job_id is not None:
+        if not _valid_job_id(job_id):
+            raise InputDenied()
+        state = _get_job(job_id)
+        if not state or state["status"] not in {"done", "partial"}:
+            raise InputDenied()
+        artifact = "volumes.zip" if part == "volumes" else "output.md"
+        artifacts = state.get("artifacts")
+        expected = artifacts.get(artifact) if isinstance(artifacts, dict) else None
+        if not isinstance(expected, str):
+            raise InputDenied()
+        directory = TEMP_DIR / job_id
+        stream = _open_artifact(directory, artifact)
+        if stream is None:
+            raise InputDenied()
+        with stream:
+            if _hash_stream(stream) != expected:
+                raise InputDenied()
+        return (directory / artifact).resolve()
+    if path is not None:
+        if not isinstance(path, str) or not path.strip() or "\0" in path:
+            raise InputDenied()
+        roots = _allowed_roots(load_config())
+        if not roots:
+            raise InputDenied()
+        raw = Path(path.strip()).expanduser()
+        if not raw.is_absolute() or raw.is_symlink():
+            raise InputDenied()
+        try:
+            resolved = raw.resolve(strict=True)
+        except (OSError, RuntimeError):
+            raise InputDenied() from None
+        root = next((r for r in roots if resolved == r or resolved.is_relative_to(r)), None)
+        if root is None:
+            raise InputDenied()
+        flags = os.O_RDONLY | os.O_NOFOLLOW
+        parent = os.open(root, flags | os.O_DIRECTORY)
+        try:
+            parts = resolved.relative_to(root).parts
+            for part_name in parts[:-1]:
+                child = os.open(part_name, flags | os.O_DIRECTORY, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            if parts:
+                fd = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=parent)
+                try:
+                    info = os.fstat(fd)
+                    if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                        raise InputDenied()
+                finally:
+                    os.close(fd)
+        except OSError:
+            raise InputDenied() from None
+        finally:
+            os.close(parent)
+        return resolved
+    raise InputDenied()
+
+
+def _open_in_finder(target):
+    subprocess.Popen(["open", "-R", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+@app.post("/api/reveal")
+def reveal_in_finder():
+    """Reveal a verified doc2md output or allowlisted path in macOS Finder."""
+    if sys.platform != "darwin":
+        return jsonify(error="Open in Finder is only available on macOS"), 400
+    payload = request.get_json(silent=True) or {}
+    try:
+        target = _resolve_reveal_target(
+            job_id=payload.get("job_id"),
+            part=payload.get("part"),
+            path=payload.get("path"),
+        )
+    except InputDenied:
+        return jsonify(error="Only verified conversion outputs or allowed folders can be opened in Finder"), 403
+    try:
+        _open_in_finder(target)
+    except OSError:
+        return jsonify(error="Unable to open Finder"), 500
+    return jsonify(status="ok")
+
+
+@app.post("/api/local-ai/test")
+def test_local_ai():
+    """Test connectivity to the loopback-only local AI server (Ollama / LM Studio)."""
+    import requests
+    from doc2md.providers import verify_local_model
+    payload = request.get_json(silent=True) or {}
+    raw_url = str(payload.get("local_base_url") or load_config().get("local_base_url") or "").strip()
+    model = str(payload.get("local_model") or "").strip()
+    try:
+        base = local_url(raw_url)
+    except (ValueError, OSError):
+        return jsonify(ok=False, error="Enter a loopback HTTP address such as http://127.0.0.1:11434/v1"), 400
+    if model and cloud_model(model):
+        return jsonify(ok=False, error="Cloud-tagged models are disabled. Enter an installed local model ID."), 400
+    models_found = []
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            resp = session.get(base + "/models", timeout=(3, 5), allow_redirects=False)
+            if 200 <= resp.status_code < 300:
+                data = resp.json()
+                if isinstance(data, dict) and isinstance(data.get("data"), list):
+                    models_found = [str(m.get("id")) for m in data["data"]
+                                    if isinstance(m, dict) and m.get("id") and not cloud_model(str(m.get("id")))]
+            else:
+                return jsonify(ok=False, error=f"Local server replied with HTTP {resp.status_code}. Check that Ollama or LM Studio is running.")
+    except requests.RequestException:
+        return jsonify(ok=False, error="Could not connect to the local server. Make sure Ollama or LM Studio is running on this Mac.")
+    except ValueError:
+        return jsonify(ok=False, error="The local server did not return a valid model list.")
+    if model:
+        try:
+            verify_local_model(base, model)
+        except (ProviderError, ValueError, OSError) as exc:
+            return jsonify(ok=False, error=str(exc), models=models_found)
+        if models_found and model not in models_found:
+            return jsonify(ok=False, models=models_found,
+                           error=f"Connected, but model '{model}' was not found on this server.")
+        return jsonify(ok=True, models=models_found,
+                       message=f"Connected locally. Model '{model}' is ready on this Mac.")
+    if models_found:
+        return jsonify(ok=True, models=models_found,
+                       message=f"Connected locally. Found {len(models_found)} installed model(s).")
+    return jsonify(ok=True, models=[], message="Connected locally. Enter an installed model ID to use it.")
+
+
+@app.get("/api/ocr-models")
+def ocr_models_status():
+    """Report local OCR engine status and Phase 3b Docling models status when available."""
+    deps = check_dependencies()
+    tesseract_ok = not any("tesseract" in str(item).lower() for item in deps)
+    with _OCR_DOWNLOAD_LOCK:
+        dl = dict(_OCR_DOWNLOAD)
+    if not _has_ocr_models():
+        return jsonify(
+            available=False,
+            ready=tesseract_ok,
+            engine="tesseract",
+            tesseract_installed=tesseract_ok,
+            download=dl,
+            message=("Local Tesseract OCR is ready." if tesseract_ok
+                     else "Tesseract is not installed. Install it with 'brew install tesseract' for scanned PDFs."),
+        )
+    from doc2md import models as ocr_models
+    try:
+        info = ocr_models.models_status()
+    except Exception:
+        return jsonify(available=True, ready=False, engine="docling", tesseract_installed=tesseract_ok,
+                       download=dl, error="Unable to check OCR model files.")
+    return jsonify(
+        available=True,
+        ready=bool(info.get("ready")),
+        engine="docling",
+        tesseract_installed=tesseract_ok,
+        bytes=info.get("bytes", 0),
+        expected_bytes=info.get("expected_bytes", 0),
+        revision=info.get("revision"),
+        models=info.get("models", {}),
+        download=dl,
+    )
+
+
+@app.post("/api/ocr-models/download")
+def ocr_models_download():
+    """Download public OCR model weights when Phase 3b is installed (explicit user confirmation required)."""
+    if not _has_ocr_models():
+        return jsonify(error="OCR model downloads become available once Docling (Phase 3b) is installed."), 400
+    payload = request.get_json(silent=True) or {}
+    if payload.get("confirm_network") is not True:
+        return jsonify(error="Confirm that you want to download public OCR model weights from the internet."), 400
+    with _OCR_DOWNLOAD_LOCK:
+        if _OCR_DOWNLOAD["running"]:
+            return jsonify(status="running", message=_OCR_DOWNLOAD["message"]), 202
+        _OCR_DOWNLOAD.update(running=True, status="running", message="Starting model download…", error=None)
+
+    def worker():
+        from doc2md import models as ocr_models
+
+        def on_progress(msg):
+            with _OCR_DOWNLOAD_LOCK:
+                _OCR_DOWNLOAD["message"] = str(msg)
+        try:
+            ocr_models.download_models(progress=on_progress)
+            with _OCR_DOWNLOAD_LOCK:
+                _OCR_DOWNLOAD.update(running=False, status="done", message="OCR models downloaded and verified.", error=None)
+        except Exception:
+            with _OCR_DOWNLOAD_LOCK:
+                _OCR_DOWNLOAD.update(running=False, status="error",
+                                     message="Model download failed. Check your internet connection and try again.",
+                                     error="Model download failed.")
+
+    threading.Thread(target=worker, daemon=True).start()
+    return jsonify(status="running", message="Downloading public OCR model weights…"), 202
 
 
 def _default_workers():
@@ -1267,6 +2402,26 @@ def download():
     if copied is None:
         return jsonify(error="The saved output changed. Convert the file again."), 409
     stem = Path(state["filename"]).stem + (".partial" if state["status"] == "partial" else "")
+    fmt = (request.args.get("format") or "").strip().lower()
+    if not volumes and fmt and fmt != "markdown":
+        if fmt not in OUTPUT_FORMATS:
+            copied[0].close()
+            return jsonify(error="Unsupported format"), 400
+        from doc2md.export import ExportManager
+        snap, _ = copied
+        with snap:
+            md_text = snap.read().decode("utf-8", errors="replace")
+        ext, mime = OUTPUT_FORMATS[fmt]
+        export_fn = {"txt": ExportManager.to_txt, "docx": ExportManager.to_docx, "html": ExportManager.to_html}[fmt]
+        try:
+            with tempfile.TemporaryDirectory(dir=_downloads_dir(), prefix=".exp-") as exp_dir:
+                out_path = Path(exp_dir) / ("export" + ext)
+                export_fn(md_text, str(out_path))
+                with open(out_path, "rb") as rendered:
+                    exported = _snapshot(rendered)
+        except Exception:
+            return jsonify(error=f"Unable to export as {fmt.upper()}"), 500
+        return _send_snapshot(*exported, stem + ext, mime)
     name = (state.get("volumes_name") or stem + ".volumes.zip") if volumes else (
         state.get("download_name") or stem + ".md")
     return _send_snapshot(*copied, name, "application/zip" if volumes else "text/markdown")

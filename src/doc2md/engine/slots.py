@@ -31,13 +31,28 @@ def default_workers(reserve: int = 2) -> int:
     return max(1, min((os.cpu_count() or 2) - reserve, _memory_workers()))
 
 
-def _memory_workers() -> int:
+def detected_memory_gb() -> float | None:
+    """Detected physical RAM in GiB, or ``DOC2MD_MEMORY_GB`` when overridden (e.g. testing 16 GiB Macs)."""
+    override = os.environ.get("DOC2MD_MEMORY_GB")
+    if override:
+        try:
+            gb = float(override)
+            if gb > 0:
+                return gb
+        except ValueError:
+            pass
     try:
         import psutil
-        total = psutil.virtual_memory().total
+        return round(psutil.virtual_memory().total / (1 << 30), 2)
     except Exception:
+        return None
+
+
+def _memory_workers() -> int:
+    gb = detected_memory_gb()
+    if gb is None:
         return 1 << 16   # unknown: cores decide
-    return max(1, int(total // (4 << 30)))
+    return max(1, int(gb // 4))
 
 
 def shared_slots(count=None) -> "SlotPool":
