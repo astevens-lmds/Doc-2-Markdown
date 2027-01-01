@@ -224,3 +224,17 @@ def test_get_job_stamps_and_margin_options(tmp_path):
         kept = client.call("convert_document", path="pleading.pdf", keep_pleading_numbers=True)
         assert kept["trust_summary"]["pleading_numbers_removed"] == 0
         assert re.search(r"(?m)^28 *$", kept["markdown"])
+
+
+def test_real_docling_and_fast_headings_share_ranking(tmp_path, monkeypatch):
+    from doc2md import models
+    host = models.platform_models_dir()
+    if not models.models_ready(host):
+        pytest.skip("Local models unavailable")
+    monkeypatch.setenv("DOC2MD_MODELS_DIR", str(host))
+    path = tmp_path / "headings.pdf"
+    synthetic.build_ranked_headings_pdf(path)
+    result = doc2md.convert(path, execution=Execution(workers=1, window_pages=1))
+    assert [p.engine for p in result.pages] == ["docling", "pymupdf4llm"]
+    assert "# Billing Summary" in result.markdown.splitlines()
+    assert "## **Treatment Plan**" in result.markdown

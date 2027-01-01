@@ -593,3 +593,15 @@ def build_cid_digits_pdf(path, *, missing_map=False, bad_gid=False):
             descendant = int(doc.xref_get_key(font, "DescendantFonts")[1][1:].split()[0])
             doc.xref_set_key(descendant, "CIDToGIDMap", "/Invalid")
         doc.save(path)
+
+
+def build_ranked_headings_pdf(path):
+    """Combine a Docling 16 pt heading with a 15 pt Tier 0 heading."""
+    import io
+    table, text = io.BytesIO(), io.BytesIO()
+    build_table_pdf(table)
+    build_text_pdf(text)
+    fitz = _fitz()
+    with fitz.open(stream=table, filetype="pdf") as doc, fitz.open(stream=text, filetype="pdf") as notes:
+        doc.insert_pdf(notes, from_page=1, to_page=1)
+        doc.save(path)
