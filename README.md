@@ -3,7 +3,7 @@
 [![Python 3.11–3.13](https://img.shields.io/badge/python-3.11%E2%80%933.13-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**Version 3.2.0a1 · Internal firm use only.** Convert PDF, DOCX, TXT, MSG, EML, EPUB and MOBI documents to Markdown on this Mac. Nothing ever leaves your computer.
+**Version 3.2.0a2 · Internal firm use only.** Convert PDF, DOCX, TIFF (multi-page), JPG, PNG, TXT, MSG, EML, EPUB and MOBI documents to Markdown on this Mac. Nothing ever leaves your computer.
 
 ## Getting started (for attorneys, paralegals & staff)
 
@@ -55,11 +55,39 @@ Install the `doc2md` command with [uv](https://docs.astral.sh/uv/). uv downloads
 
 ```bash
 uv tool install --python 3.12 .          # from a checkout of this repository
-brew install tesseract                   # local OCR for scanned pages
+doc2md models download                   # one-time fetch of pinned Docling layout & table models (~384 MB)
+brew install tesseract                   # local fallback OCR + OSD orientation detection
 doc2md --version
 ```
 
-The default install contains the converters, local OCR and stdio MCP server. It does not include chromadb, torch, Tika or Flask. Add extras as needed, for example `uv tool install --python 3.12 ".[rag]"`:
+The default install contains the converters, Tier 1 Docling (Heron layout + TableFormer + Apple Vision `ocrmac` on macOS), local Tesseract fallback, and stdio MCP server. It does not include chromadb, Tika or Flask. Add extras as needed, for example `uv tool install --python 3.12 ".[rag]"`:
+
+### Local Docling models (required for Tier 1 OCR & tables)
+
+Conversion **never** downloads models or touches the network. Every entry point and worker forces `HF_HUB_OFFLINE=1`, `HF_HUB_DISABLE_TELEMETRY=1`, `HF_HUB_DISABLE_UPDATE_CHECK=1`, `TRANSFORMERS_OFFLINE=1`, `ORT_DISABLE_TELEMETRY=1`, and `DO_NOT_TRACK=1`. EasyOCR and all auto-download paths are disabled.
+
+Run `doc2md models download` once to install the pinned layout (`docling-project/docling-layout-heron`) and table (`docling-project/docling-models` v2.3.0) weights (~384 MB total) into the doc2md-owned local models folder (`~/Library/Application Support/Doc-2-Markdown/models/docling` on macOS; `DOC2MD_MODELS_DIR` overrides). Every file is pinned to an exact 40-character commit SHA and verified by SHA-256 before installation.
+
+```bash
+doc2md models download                   # only command that uses the network (public model files only)
+doc2md models status --verify            # verify installed model files and SHA-256 checksums
+```
+
+**Air-gapped / offline Mac install:** copy the downloaded `docling` models folder (containing `docling-project--docling-layout-heron/` and `docling-project--docling-models/`) onto removable media and run:
+
+```bash
+doc2md models download --from /Volumes/Transfer/docling-models
+```
+
+This copies strictly offline with zero network calls and verifies every SHA-256 checksum. If Docling models are not installed during conversion, scanned and complex pages fall back cleanly to local Tesseract OCR with a warning naming the command above, and checkpoints mark fallen-back pages for automatic retry once models are installed.
+
+### Memory notes when Docling is active
+
+Clean digital pages (`digital_clean`) stay on Tier 0 PyMuPDF4LLM and never load Docling models, using the full default worker budget (CPU cores minus 2, up to 1 worker per 4 GB RAM). When a PDF contains complex digital or scanned pages (`digital_complex`, `scan_standard`, `scan_hard`) and Docling models are installed, models are loaded **once per worker process** (~1.5–2 GB RSS per worker) and the default worker count is automatically lowered to:
+
+`max(1, min(4, (cores - 2) // 2, (total_ram_gb - 4) // 6))`
+
+That gives 1 worker on 8 GB Macs, 2 on 16 GB, 3 on 24 GB, and 4 on 32+ GB. Override with `--workers N` or `DOC2MD_PAGE_WORKERS`.
 
 | Extra | Adds |
 |-------|------|
@@ -271,7 +299,8 @@ Drag files into the desktop app or browse to select them. Configure the local en
 
 | Format | Extension | Notes |
 |--------|-----------|-------|
-| PDF | `.pdf` | Native text + OCR for scanned |
+| PDF | `.pdf` | Per-page triage: Tier 0 PyMuPDF4LLM (clean digital) + Tier 1 Docling & preprocessing (tables, multi-column, scans) |
+| Images | `.tif`, `.tiff`, `.jpg`, `.jpeg`, `.png` | Single & multi-page TIFF, JPG, PNG through preprocessing + Tier 1 Docling |
 | Word | `.docx` | Preserves paragraphs, headings and tables |
 | Plain Text | `.txt` | Direct conversion |
 | Email | `.msg`, `.eml` | Extracts headers and message body |

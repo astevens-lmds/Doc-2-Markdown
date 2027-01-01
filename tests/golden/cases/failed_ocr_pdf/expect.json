@@ -9,6 +9,7 @@
     "failed"
   ],
   "warnings": [
+    "Docling models are not installed; page 1 fell back to local OCR. Run 'doc2md models download' (or 'doc2md models download --from <folder>' offline).",
     "Page 1: local OCR failed (TimeoutError)."
   ],
   "structure": {
@@ -27,5 +28,6 @@
   },
   "contains": [
     "[Page 1 extraction failed. Review the original.]"
-  ]
+  ],
+  "reason": "Phase 3b: when Docling models are missing and fallback Tesseract OCR fails, both the typed Docling-missing warning and the page OCR failure warning are reported; output.md is unchanged."
 }

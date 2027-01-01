@@ -8,12 +8,16 @@
 """
 from __future__ import annotations
 
+import contextlib
 import re
 import threading
 
+from .docling_engine import DoclingEngine
 from .model import PageResult, WindowContext, WindowOutput, ocr_failed
+from .triage import BLANK, DIGITAL_CLEAN, triage_pdf_page
 
 _converter = None
+_local_converter = threading.local()
 _SENTINEL = 10_000             # a heading of size s is rendered as '#' * (_SENTINEL + s)
 _SENTINEL_RUN = re.compile("#{%d,} " % _SENTINEL)
 _capture = threading.local()
@@ -21,8 +25,22 @@ _install_lock = threading.Lock()
 _rag_headers = {}              # path -> IdentifyHeaders (pre-layout pymupdf4llm only)
 
 
+@contextlib.contextmanager
+def use_converter(instance):
+    """Temporarily bind a caller's DocumentConverter (preserves instance monkeypatches)."""
+    prev = getattr(_local_converter, "instance", None)
+    _local_converter.instance = instance
+    try:
+        yield
+    finally:
+        _local_converter.instance = prev
+
+
 def converter():
     """One DocumentConverter per process (class attributes stay patchable)."""
+    override = getattr(_local_converter, "instance", None)
+    if override is not None:
+        return override
     global _converter
     from ..readers import DocumentConverter
     if _converter is None or type(_converter) is not DocumentConverter:
@@ -106,7 +124,7 @@ def consistent_bates(labels: dict, pages: int) -> dict:
 # --- triage -------------------------------------------------------------------------------
 
 def classify(path: str, pages: list, check_cancel=lambda: None, page_done=lambda n: None) -> dict:
-    """Triage each page: ``{number: text|scan|faint|blank}`` (the v3.0 rule)."""
+    """Legacy triage helper: ``{number: text|scan|faint|blank}``."""
     from ..readers.pdf import _library_output_to_log
     reader = converter()
     kinds = {}
@@ -116,6 +134,21 @@ def classify(path: str, pages: list, check_cancel=lambda: None, page_done=lambda
             kinds[number] = reader._page_kind(doc[number - 1])
             page_done(number)
     return kinds
+
+
+def classify_triage(path: str, pages: list, check_cancel=lambda: None, page_done=lambda n: None) -> dict:
+    """Phase 3b per-page triage: ``{number: (legacy_kind, triage_class, (w, h))}``."""
+    from ..readers.pdf import _library_output_to_log
+    reader = converter()
+    out = {}
+    with _library_output_to_log(), reader.fitz.open(path) as doc:
+        for number in pages:
+            check_cancel()
+            page = doc[number - 1]
+            tr = triage_pdf_page(page, reader.fitz)
+            out[number] = (tr.kind, tr.triage, (float(page.rect.width), float(page.rect.height)))
+            page_done(number)
+    return out
 
 
 def preflight_ocr(path: str, pages: list, check_cancel=lambda: None) -> dict:
@@ -248,9 +281,10 @@ class FastPathEngine:
             # The v3.0 validity rule looks at the rendered text, headings included.
             nonempty = bool(apply_headers(text, headers, lambda size: 1).strip())
             kind = ctx.kinds.get(number, "text")
+            triage = ctx.triages.get(number, BLANK if kind == "blank" else DIGITAL_CLEAN)
             results.append(PageResult(number=number, status="blank" if kind == "blank" else "ok",
                                       engine=self.name, text=text, headers=headers, nonempty=nonempty,
-                                      kind=kind, bates=find_bates(text)))
+                                      kind=kind, triage=triage, tier="tier0", bates=find_bates(text)))
             page_done(number)
         return WindowOutput(pages=results)
 
@@ -294,14 +328,19 @@ class PerPageEngine:
                             preflight=tuple(preflight) if preflight is not None else None,
                             warnings=warnings)
                     text = reader._with_tables(text, tables.get(number - 1))
+                    triage = ctx.triages.get(number, BLANK if status == "blank" else kind)
                     results.append(PageResult(number=number, status=status, engine=self.name, text=text,
-                                              warnings=warnings, kind=kind, bates=find_bates(text),
-                                              retry=ocr_failed(warnings)))
+                                              warnings=warnings, kind=kind, triage=triage, tier="legacy",
+                                              bates=find_bates(text), retry=ocr_failed(warnings)))
                     page_done(number)
         return WindowOutput(pages=results, warnings=window_warnings)
 
 
-ENGINES = {FastPathEngine.name: FastPathEngine, PerPageEngine.name: PerPageEngine}
+ENGINES = {
+    FastPathEngine.name: FastPathEngine,
+    DoclingEngine.name: DoclingEngine,
+    PerPageEngine.name: PerPageEngine,
+}
 
 
 def run_window(engine: str, ctx: WindowContext, pages: list, check_cancel, page_done) -> WindowOutput:

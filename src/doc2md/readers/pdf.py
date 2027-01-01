@@ -669,6 +669,61 @@ class PdfReader:
                 cost_info.update(method='datalab', page_count=_page_count)
                 return content, str(output_path), cost_info
 
+        # Delegate local non-AI / non-Tika / non-image-extraction PDF conversions to
+        # the Phase 3b page-window engine so legacy callers (DocumentConverter.convert_file)
+        # get identical per-page triage, preprocessing, and Docling routing.
+        if not (use_ai or use_vision or use_tika or extract_images or embed_images):
+            from ..engine.pdf_engines import use_converter
+            from ..engine.run import Execution, convert_pdf_pages
+            from ..options import ConvertOptions
+            from ..progress import CancelToken
+
+            tables = "off" if not use_tables else ("tabula" if use_tabula else "auto")
+            opts = ConvertOptions(
+                force_ocr=bool(use_ocr),
+                tables=tables,
+                fast_path=bool(use_pymupdf4llm),
+                use_tika=False,
+                detect_headers=bool(detect_headers),
+                include_metadata=bool(include_metadata),
+                wrap_xml=False,
+            )
+            token = CancelToken()
+
+            def _cb(event):
+                if check_cancel and check_cancel():
+                    token.cancel()
+                if progress_callback:
+                    progress_callback(event.current, event.total, event.message)
+
+            with use_converter(self):
+                pageset = convert_pdf_pages(
+                    pdf_path,
+                    pdf_path.name,
+                    opts,
+                    Execution(workers=1),
+                    progress=_cb if (progress_callback or check_cancel) else None,
+                    cancel=token,
+                )
+            try:
+                content = pageset.text()
+                failed = [n for n, s in pageset.statuses.items() if s == "failed"]
+                blanks = [n for n, s in pageset.statuses.items() if s == "blank"]
+                cost_info.update(
+                    method=pageset.method,
+                    page_count=pageset.page_count,
+                    failed_pages=sorted(failed),
+                    blank_pages=sorted(blanks),
+                    warnings=list(pageset.warnings),
+                    output_tokens=self.count_tokens(content),
+                    estimated_tokens=True,
+                )
+            finally:
+                pageset.release()
+            if _publish:
+                publish_output(pdf_path, output_path, content)
+            return content, str(output_path), cost_info
+
         # Try PyMuPDF4LLM first (2025 best practice for LLM/RAG).
         # Skipped when the caller asked for OCR/vision/tika — those paths
         # need the per-page extraction loop further down.

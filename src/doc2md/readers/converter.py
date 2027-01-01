@@ -61,6 +61,26 @@ class DocumentConverter(PdfReader, DocxReader, TextReader, EmailReader, EbookRea
             content, cost_info = self.convert_epub_to_markdown(input_path, **kwargs)
         elif ext == '.mobi':
             content, cost_info = self.convert_mobi_to_markdown(input_path)
+        elif ext in ('.tif', '.tiff', '.jpg', '.jpeg', '.png'):
+            from ..engine.image_engine import convert_image_pages
+            from ..engine.run import Execution
+            from ..options import ConvertOptions
+            opts = ConvertOptions(
+                include_metadata=kwargs.get("include_metadata", True),
+                wrap_xml=False,
+            )
+            pageset = convert_image_pages(input_path, path.name, opts, Execution(workers=1))
+            try:
+                content = pageset.text()
+                cost_info.update(
+                    method=pageset.method,
+                    page_count=pageset.page_count,
+                    failed_pages=sorted(n for n, s in pageset.statuses.items() if s == "failed"),
+                    blank_pages=sorted(n for n, s in pageset.statuses.items() if s == "blank"),
+                    warnings=list(pageset.warnings),
+                )
+            finally:
+                pageset.release()
         else:
             raise ValueError(f"Unsupported file format: {ext}")
             

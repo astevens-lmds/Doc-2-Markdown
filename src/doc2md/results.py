@@ -9,8 +9,11 @@ PageStatus = Literal["ok", "blank", "failed", "skipped"]
 
 @dataclass(frozen=True)
 class PageReport:
-    number: int           # 1-based
-    status: PageStatus    # ok | blank | failed | skipped (outside a requested page range)
+    number: int                     # 1-based
+    status: PageStatus              # ok | blank | failed | skipped (outside a requested page range)
+    triage: Optional[str] = None    # digital_clean | digital_complex | scan_standard | scan_hard | blank
+    engine: Optional[str] = None    # pymupdf4llm | docling | pymupdf
+    fallback: bool = False          # True when Tier 1 fell back to local OCR
 
 
 @dataclass(frozen=True)
@@ -177,11 +180,27 @@ class ConversionResult:
         return line
 
     def to_dict(self, include_markdown: bool = True) -> dict:
+        pages_data = []
+        for p in self.pages:
+            item = {"number": p.number, "status": p.status}
+            if p.triage:
+                item["triage"] = p.triage
+            if p.engine:
+                item["engine"] = p.engine
+            if p.fallback:
+                item["fallback"] = True
+            pages_data.append(item)
         data = {"source": asdict(self.source) if self.source else None,
-                "pages": [asdict(p) for p in self.pages], "warnings": list(self.warnings),
+                "pages": pages_data, "warnings": list(self.warnings),
                 "method": self.method, "usage": asdict(self.usage), "elapsed_s": self.elapsed_s,
                 "status": self.status, "page_counts": self.page_counts(),
                 "failed_ranges": ranges(self.failed_pages)}
+        if any(p.triage for p in self.pages):
+            triage_counts = {}
+            for p in self.pages:
+                if p.triage:
+                    triage_counts[p.triage] = triage_counts.get(p.triage, 0) + 1
+            data["triage_counts"] = triage_counts
         if include_markdown:
             data["markdown"] = self.markdown
         else:
@@ -194,7 +213,8 @@ class PageInfo:
     number: int
     chars: int
     images: int
-    kind: str              # text | scan | faint | blank, as the converter classifies it
+    kind: str              # legacy coarse kind: text | scan | faint | blank
+    triage: str = ""       # digital_clean | digital_complex | scan_standard | scan_hard | blank
 
 
 @dataclass(frozen=True)
@@ -206,6 +226,19 @@ class InspectReport:
     metadata: dict = field(default_factory=dict)
     warnings: tuple = ()
 
+    def triage_counts(self) -> dict:
+        from .engine.triage import TRIAGE_CLASSES
+        counts = {cls: 0 for cls in TRIAGE_CLASSES}
+        for p in self.pages:
+            cls = p.triage or (
+                "blank" if p.kind == "blank"
+                else "scan_hard" if p.kind == "faint"
+                else "scan_standard" if p.kind == "scan"
+                else "digital_clean"
+            )
+            counts[cls] = counts.get(cls, 0) + 1
+        return counts
+
     def estimate(self, workers: Optional[int] = None, window_pages: int = 32) -> dict:
         """Preflight estimate for a long job: page mix and expected time.
 
@@ -214,16 +247,22 @@ class InspectReport:
         """
         from .engine.run import Execution, estimate_seconds, describe_estimate
         from .engine.slots import default_workers
+        from .engine.triage import TIER1_CLASSES
+        from . import models
         kinds = [p.kind for p in self.pages]
+        triages = [p.triage or p.kind for p in self.pages]
+        uses_docling = any(t in TIER1_CLASSES for t in triages) and models.models_ready()
         windows = -(-len(kinds) // max(1, window_pages))
-        workers = Execution(workers=workers or default_workers(), window_pages=window_pages).worker_count(windows)
+        default_w = default_workers(docling=uses_docling)
+        cap = min(workers, default_w) if (workers and uses_docling) else (workers or default_w)
+        planned_workers = Execution(workers=cap, window_pages=window_pages).worker_count(windows)
         counts = {kind: kinds.count(kind) for kind in ("text", "scan", "faint", "blank")}
         scanned = counts["scan"] + counts["faint"]
         return {"pages": len(kinds), "text_pages": counts["text"], "scanned_pages": scanned,
                 "blank_pages": counts["blank"],
                 "scanned_share": round(scanned / len(kinds), 3) if kinds else 0.0,
-                "workers": workers, "est_seconds": round(estimate_seconds(kinds, workers), 1),
-                "summary": describe_estimate(kinds, workers) if kinds else ""}
+                "workers": planned_workers, "est_seconds": round(estimate_seconds(triages, planned_workers), 1),
+                "summary": describe_estimate(triages, planned_workers) if kinds else ""}
 
     @property
     def scanned_pages(self) -> list:
@@ -235,5 +274,6 @@ class InspectReport:
         data["warnings"] = list(self.warnings)
         data["scanned_pages"] = self.scanned_pages
         if self.pages:
+            data["triage_counts"] = self.triage_counts()
             data["estimate"] = self.estimate()
         return data

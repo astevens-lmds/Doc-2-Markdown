@@ -111,11 +111,16 @@ def examine(policy, egress, tool, args):
             report = inspect(copy)
             low = [p.number for p in report.pages if p.chars < 40]
             chars = sum(p.chars for p in report.pages)
+            page_classes = ([{"page": p.number, "triage": p.triage} for p in report.pages]
+                            if report.pages else None)
+            triage_counts = report.triage_counts() if report.pages else None
             return dict(source_id=source_id, format=report.source.format, size_bytes=report.source.size_bytes,
                         sha256=report.source.sha256, page_count=report.source.page_count,
                         encrypted=report.encrypted, has_text_layer=bool(chars), low_text_pages=low,
                         est_tokens=(chars + 3) // 4 if report.pages else None,
                         recommended_mode="local_ocr",
+                        triage_counts=triage_counts,
+                        page_classes=page_classes,
                         estimate=report.estimate(policy.limits.max_page_workers) if report.pages else None)
         with pdf(copy, policy.limits) as doc:
             if tool == "screen_hidden_text":

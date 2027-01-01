@@ -6,6 +6,8 @@ from typing import Literal, Optional
 
 TableEngine = Literal["auto", "pdfplumber", "tabula", "off"]
 TABLE_ENGINES = ("auto", "pdfplumber", "tabula", "off")
+OcrEngine = Literal["auto", "docling", "tesseract"]
+OCR_ENGINES = ("auto", "docling", "tesseract")
 LOCAL_URL = "http://127.0.0.1:11434/v1"  # same value as doc2md.config.LOCAL_URL
 
 
@@ -56,6 +58,7 @@ class ConvertOptions:
 
     force_ocr: bool = False
     tables: TableEngine = "auto"
+    ocr_engine: OcrEngine = "auto"
     fast_path: bool = True
     use_tika: bool = False
     detect_headers: bool = True
@@ -68,6 +71,8 @@ class ConvertOptions:
     def __post_init__(self):
         if self.tables not in TABLE_ENGINES:
             raise ValueError(f"tables must be one of {', '.join(TABLE_ENGINES)}")
+        if self.ocr_engine not in OCR_ENGINES:
+            raise ValueError(f"ocr_engine must be one of {', '.join(OCR_ENGINES)}")
         if self.page_range is not None:
             first, last = self.page_range
             if type(first) is not int or type(last) is not int or not 1 <= first <= last:

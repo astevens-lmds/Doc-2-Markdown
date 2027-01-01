@@ -127,9 +127,12 @@ def test_batch_ignores_previous_default_output_tree(tmp_path, capsys):
 
 def test_inspect(tmp_path, capsys):
     code, out, _ = run(capsys, "inspect", str(build("mixed_pdf", tmp_path)))
-    assert code == 0 and "scan   2" in out and "text   1, 3" in out
+    assert code == 0 and "scan_standard    2" in out and "digital_clean    1, 3" in out
     code, out, _ = run(capsys, "inspect", str(build("mixed_pdf", tmp_path)), "--json")
-    assert json.loads(out)["scanned_pages"] == [2]
+    data = json.loads(out)
+    assert data["scanned_pages"] == [2]
+    assert [p["triage"] for p in data["pages"]] == ["digital_clean", "scan_standard", "digital_clean"]
+    assert data["triage_counts"]["digital_clean"] == 2 and data["triage_counts"]["scan_standard"] == 1
 
 
 def test_lab_snapshot_score_and_gate(tmp_path, capsys):
@@ -177,4 +180,4 @@ def test_lab_refuses_repo_and_sample_folders(tmp_path, capsys):
 def test_module_entry_point():
     out = subprocess.run([sys.executable, "-m", "doc2md", "--version"], capture_output=True, text=True,
                          check=True)
-    assert out.stdout.startswith("doc2md 3.2.0a1")
+    assert out.stdout.startswith("doc2md 3.2.0a2")

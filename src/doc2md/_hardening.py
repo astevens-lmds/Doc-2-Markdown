@@ -18,6 +18,9 @@ LOCAL_ENV = {
     "ORT_DISABLE_TELEMETRY": "1",
     "HF_HUB_OFFLINE": "1",
     "HF_HUB_DISABLE_TELEMETRY": "1",
+    "HF_HUB_DISABLE_UPDATE_CHECK": "1",
+    "TRANSFORMERS_OFFLINE": "1",
+    "DO_NOT_TRACK": "1",
     "OTEL_SDK_DISABLED": "true",
 }
 
@@ -51,6 +54,7 @@ def harden_worker(*, quiet: bool, single_thread_ocr: bool = True) -> None:
     if single_thread_ocr:
         # Parallel Tesseract processes must not each start a full OpenMP pool.
         os.environ["OMP_THREAD_LIMIT"] = "1"
+        os.environ["KMP_WARNINGS"] = "0"
     with open(os.devnull, "wb") as sink:
         os.dup2(sink.fileno(), 1)
         if quiet:

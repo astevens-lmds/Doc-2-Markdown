@@ -26,7 +26,7 @@ PORT="${DOC2MD_PORT:-5005}"
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 # Local-only: keep ONNX Runtime (via PyMuPDF/ChromaDB) telemetry off.
 export ORT_DISABLE_TELEMETRY=1
-export HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
+export HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 HF_HUB_DISABLE_UPDATE_CHECK=1 TRANSFORMERS_OFFLINE=1 DO_NOT_TRACK=1 OTEL_SDK_DISABLED=true
 PYTHON=/opt/homebrew/bin/python3.12
 if [[ ! -x "$PYTHON" ]]; then
     PYTHON="$(command -v python3.12 || true)"

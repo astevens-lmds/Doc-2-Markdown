@@ -24,16 +24,38 @@ _MIN_MEMORY_GB = 0.5
 _MAX_MEMORY_GB = 4096.0
 
 
-def default_workers(reserve: int = 2) -> int:
-    """Page workers by default: cores minus a reserve, capped by memory at about one
-    worker per 4 GB (four on a 16 GB Mac). ``DOC2MD_PAGE_WORKERS`` overrides. At least 1."""
+# Docling memory budgeting constants (models + PyTorch runtime + page buffers):
+# Each Docling worker holds Heron layout + TableFormer (~1.5–2 GB RSS) plus
+# rendered page buffers and MPS unified memory headroom.
+DOCLING_OS_RESERVE_GB = 4
+DOCLING_PER_WORKER_GB = 6
+DOCLING_MAX_DEFAULT_WORKERS = 4
+
+
+def default_workers(reserve: int = 2, *, docling: bool = False) -> int:
+    """Page workers by default. ``DOC2MD_PAGE_WORKERS`` always overrides. At least 1.
+
+    Without Docling (``docling=False``):
+        ``max(1, min(cores - reserve, total_ram // 4 GiB))`` (4 on a 16 GB Mac).
+
+    With Docling active (``docling=True``):
+        Models cost ~1.5–2 GB per worker process, plus page-image and MPS
+        headroom, so workers are lowered via:
+        ``max(1, min(4, (cores - reserve) // 2, (total_ram - 4 GiB) // 6 GiB))``
+        (1 on 8 GB, 2 on 16 GB, 3 on 24 GB, 4 on 32+ GB).
+    """
     value = os.environ.get("DOC2MD_PAGE_WORKERS")
     if value:
         try:
             return max(1, int(value))
         except ValueError:
             pass
-    return max(1, min((os.cpu_count() or 2) - reserve, _memory_workers()))
+    cores = os.cpu_count() or 2
+    if docling:
+        cpu_cap = max(1, (cores - reserve) // 2)
+        mem_cap = _docling_memory_workers()
+        return max(1, min(DOCLING_MAX_DEFAULT_WORKERS, cpu_cap, mem_cap))
+    return max(1, min(cores - reserve, _memory_workers()))
 
 
 def detected_memory_gb() -> float | None:
@@ -63,6 +85,18 @@ def _memory_workers() -> int:
     if gb is None or not math.isfinite(gb) or gb <= 0:
         return 1 << 16   # unknown: cores decide
     return max(1, int(gb // 4))
+
+
+def _docling_memory_workers() -> int:
+    try:
+        import psutil
+        total = psutil.virtual_memory().total
+    except Exception:
+        return 2   # conservative default when memory size is unknown
+    usable = total - (DOCLING_OS_RESERVE_GB << 30)
+    if usable <= 0:
+        return 1
+    return max(1, int(usable // (DOCLING_PER_WORKER_GB << 30)))
 
 
 def shared_slots(count=None) -> "SlotPool":

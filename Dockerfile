@@ -10,7 +10,7 @@ WORKDIR /app
 
 # Local-only: keep ONNX Runtime telemetry off.
 ENV ORT_DISABLE_TELEMETRY=1
-ENV HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
+ENV HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 HF_HUB_DISABLE_UPDATE_CHECK=1 TRANSFORMERS_OFFLINE=1 DO_NOT_TRACK=1 OTEL_SDK_DISABLED=true
 
 # Install the doc2md package (default extras only: no chromadb, torch or tika).
 COPY pyproject.toml README.md LICENSE ./

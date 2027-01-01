@@ -1,0 +1,489 @@
+"""Phase 3b tests: per-page triage, preprocessing, Docling Tier 1, routing, fallback,
+model provisioning (offline --from), checkpoint keys & resume, image inputs, and
+sandbox-exec zero-egress Docling verification.
+
+Synthetic inputs only.
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import types
+from pathlib import Path
+
+import numpy as np
+import pymupdf
+import pytest
+from PIL import Image, ImageDraw, ImageFont
+
+import doc2md
+from doc2md import ConvertOptions, Execution, models
+from doc2md.engine import PageCheckpointStore, preprocess, route, slots, triage
+from doc2md.engine.store import window_checkpoint_key
+from doc2md.lab import compare as lab_compare
+from doc2md.lab import synthetic
+
+ROOT = Path(__file__).resolve().parent.parent
+NO_NETWORK = (["sandbox-exec", "-p", "(version 1)(allow default)(deny network*)"]
+              if sys.platform == "darwin" and shutil.which("sandbox-exec") else [])
+
+
+def _require_docling_models(monkeypatch):
+    host = models.platform_models_dir()
+    if not models.models_ready(host):
+        pytest.skip("Docling models not installed; run 'doc2md models download'")
+    monkeypatch.setenv("DOC2MD_MODELS_DIR", str(host))
+    return host
+
+
+def _render_text_image(lines, *, width=1000, height=1400, font_size=32, bg=255, fg=15,
+                       skew_deg=0.0, rotate_ccw=0, noise_ratio=0.0):
+    img = Image.new("L", (width, height), bg)
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default(size=font_size)
+    y = 120
+    for line in lines:
+        draw.text((90, y), line, fill=fg, font=font)
+        y += int(font_size * 1.9)
+    if noise_ratio > 0:
+        rng = np.random.default_rng(11)
+        arr = np.asarray(img, dtype=np.uint8).copy()
+        arr[rng.random(arr.shape) < noise_ratio] = max(20, bg - 90)
+        img = Image.fromarray(arr, mode="L")
+    if abs(skew_deg) > 0.1:
+        img = img.rotate(skew_deg, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=bg)
+    if rotate_ccw:
+        img = img.rotate(rotate_ccw, expand=True, fillcolor=bg)
+    return img.convert("RGB")
+
+
+# --- 1. Per-page triage -------------------------------------------------------
+
+def test_triage_classes_on_synthetic_pages(tmp_path):
+    pdf_path = tmp_path / "triage.pdf"
+    with pymupdf.open() as doc:
+        # Page 1: digital_clean
+        p1 = doc.new_page(width=612, height=792)
+        p1.insert_text((72, 100), "Ordinary single-column legal memorandum paragraph.\n" * 4, fontsize=11)
+
+        # Page 2: digital_complex (ruled table)
+        p2 = doc.new_page(width=612, height=792)
+        for r in range(4):
+            p2.draw_line((72, 100 + r * 24), (500, 100 + r * 24))
+        for c in range(4):
+            p2.draw_line((72 + c * 140, 100), (72 + c * 140, 172))
+        p2.insert_text((80, 116), "Date       Provider       Amount", fontsize=10)
+        p2.insert_text((80, 140), "2026-01-01 Clinic Alpha   100.00", fontsize=10)
+        p2.insert_text((80, 164), "2026-01-02 Clinic Beta    250.00", fontsize=10)
+
+        # Page 3: digital_complex (multi-column)
+        p3 = doc.new_page(width=612, height=792)
+        for i in range(6):
+            p3.insert_text((50, 100 + i * 18), f"Left column body line number {i} prose.", fontsize=10)
+            p3.insert_text((340, 100 + i * 18), f"Right column body line number {i} prose.", fontsize=10)
+
+        # Page 4: scan_standard (crisp black-on-white scan)
+        p4 = doc.new_page(width=612, height=792)
+        buf = io.BytesIO()
+        _render_text_image(["SCANNED EXHIBIT ONE", "Clear typed record page."]).save(buf, format="PNG")
+        p4.insert_image(p4.rect, stream=buf.getvalue())
+
+        # Page 5: scan_hard (skewed scan)
+        p5 = doc.new_page(width=612, height=792)
+        buf = io.BytesIO()
+        _render_text_image(["SKEWED FAX PAGE", "Line two of skewed text", "Line three here",
+                            "Line four tilted text"], skew_deg=6.0).save(buf, format="PNG")
+        p5.insert_image(p5.rect, stream=buf.getvalue())
+
+        # Page 6: scan_hard (low contrast faint fax)
+        p6 = doc.new_page(width=612, height=792)
+        buf = io.BytesIO()
+        _render_text_image(["FAINT FAX HEADER", "Low contrast text line"], bg=240, fg=190).save(buf, format="PNG")
+        p6.insert_image(p6.rect, stream=buf.getvalue())
+
+        # Page 7: blank
+        doc.new_page(width=612, height=792)
+        doc.save(pdf_path)
+
+    report = doc2md.inspect(pdf_path)
+    classes = [p.triage for p in report.pages]
+    assert classes == [
+        triage.DIGITAL_CLEAN,
+        triage.DIGITAL_COMPLEX,
+        triage.DIGITAL_COMPLEX,
+        triage.SCAN_STANDARD,
+        triage.SCAN_HARD,
+        triage.SCAN_HARD,
+        triage.BLANK,
+    ]
+    d = report.to_dict()
+    assert d["triage_counts"] == {
+        "digital_clean": 1, "digital_complex": 2, "scan_standard": 1, "scan_hard": 2, "blank": 1,
+    }
+
+
+def test_triage_detects_mixed_page_orientation(tmp_path):
+    pdf_path = tmp_path / "orient.pdf"
+    with pymupdf.open() as doc:
+        for i in range(4):
+            w, h = (792, 612) if i == 2 else (612, 792)
+            page = doc.new_page(width=w, height=h)
+            page.insert_text((72, 100), f"Page {i + 1} body text for orientation test.", fontsize=11)
+        doc.save(pdf_path)
+    report = doc2md.inspect(pdf_path)
+    assert any("Mixed page orientation" in w and "3" in w for w in report.warnings)
+    assert triage.detect_mixed_orientations({1: (612, 792), 2: (612, 792), 3: (792, 612)}) == {3}
+
+
+def test_triage_surfaced_in_cli_json_and_mcp(tmp_path, monkeypatch):
+    from doc2md.mcp_documents import examine
+    from doc2md.security import EgressPolicy, Limits, PathPolicy
+
+    src = synthetic.build(synthetic.BY_NAME["mixed_pdf"], tmp_path)
+    # CLI inspect --json
+    out = subprocess.run(
+        [sys.executable, "-m", "doc2md", "inspect", str(src), "--json"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    data = json.loads(out)
+    assert [p["triage"] for p in data["pages"]] == ["digital_clean", "scan_standard", "digital_clean"]
+    assert data["triage_counts"]["digital_clean"] == 2
+    assert data["triage_counts"]["scan_standard"] == 1
+
+    # CLI convert --json
+    out_conv = subprocess.run(
+        [sys.executable, "-m", "doc2md", "convert", str(src), "--json", "--no-checkpoint"],
+        capture_output=True, text=True, check=True,
+        env=dict(os.environ, DOC2MD_DATA_DIR=str(tmp_path / "data")),
+    ).stdout
+    conv_data = json.loads(out_conv)
+    assert [p["triage"] for p in conv_data["pages"]] == ["digital_clean", "scan_standard", "digital_clean"]
+    assert conv_data["triage_counts"]["scan_standard"] == 1
+
+    # MCP inspect_document
+    monkeypatch.setenv("DOC2MD_ALLOWED_ROOTS", str(tmp_path))
+    private = tmp_path / ".mcp-private"
+    private.mkdir(mode=0o700)
+    policy = PathPolicy(private, Limits())
+    egress = EgressPolicy(private)
+    mcp_res = examine(policy, egress, "inspect_document", {"path": str(src)})
+    assert mcp_res["triage_counts"]["digital_clean"] == 2
+    assert mcp_res["triage_counts"]["scan_standard"] == 1
+    assert mcp_res["page_classes"] == [
+        {"page": 1, "triage": "digital_clean"},
+        {"page": 2, "triage": "scan_standard"},
+        {"page": 3, "triage": "digital_clean"},
+    ]
+
+
+# --- 2. Preprocessing ---------------------------------------------------------
+
+def test_preprocess_upscales_small_page_to_1600px():
+    small = _render_text_image(["RECEIPT", "Total: $42.00"], width=400, height=600, font_size=24)
+    dpi_small = preprocess.choose_render_dpi(288.0, 432.0, triage.SCAN_STANDARD)
+    assert dpi_small >= 400  # 4 inch short side needs 400 DPI to reach 1600 px
+    dpi_letter_std = preprocess.choose_render_dpi(612.0, 792.0, triage.SCAN_STANDARD)
+    dpi_letter_hard = preprocess.choose_render_dpi(612.0, 792.0, triage.SCAN_HARD)
+    assert dpi_letter_std == 200 and dpi_letter_hard == 300
+
+    out, upscaled = preprocess.upscale_if_small(small)
+    assert upscaled is True
+    assert min(out.size) >= 1600
+
+
+def test_preprocess_auto_rotates_90_and_deskews():
+    # 90° rotated scan
+    rot_img = _render_text_image(lab_compare.ROTATED_LINES, rotate_ccw=90)
+    deg = preprocess.detect_orientation(rot_img)
+    assert deg in (90, 270)
+    fixed = preprocess.rotate_clockwise(rot_img, deg)
+    # Upright image should now be portrait (height > width)
+    assert fixed.height > fixed.width
+
+    # Skewed scan (~6 degrees)
+    skewed = _render_text_image(lab_compare.SKEWED_LINES, skew_deg=6.0)
+    angle = preprocess.detect_skew_angle(np.asarray(skewed.convert("L"), dtype=np.uint8))
+    assert 3.0 <= abs(angle) <= 9.0
+    leveled = preprocess.deskew_image(skewed, angle)
+    residual = preprocess.detect_skew_angle(np.asarray(leveled.convert("L"), dtype=np.uint8))
+    assert abs(residual) < 1.5
+
+
+def test_preprocess_enhances_faint_fax_but_skips_clean_scan():
+    faint = _render_text_image(lab_compare.FAX_LINES, bg=240, fg=190, noise_ratio=0.004)
+    enhanced_img, did_enhance = preprocess.enhance_fax_contrast(faint)
+    assert did_enhance is True
+    # Contrast improved: ink pixels are substantially darker than before
+    assert int(np.asarray(enhanced_img.convert("L")).min()) < 100
+
+    clean = _render_text_image(lab_compare.SCAN_STD_LINES, bg=255, fg=10)
+    _, did_enhance_clean = preprocess.enhance_fax_contrast(clean)
+    assert did_enhance_clean is False
+
+
+def test_clean_digital_pages_skip_preprocessing_entirely(tmp_path, monkeypatch):
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("Preprocessing must not run on digital_clean pages")
+
+    monkeypatch.setattr(preprocess, "preprocess_pdf_page", fail_if_called)
+    monkeypatch.setattr(preprocess, "preprocess_image", fail_if_called)
+    src = synthetic.build(synthetic.BY_NAME["text_pdf"], tmp_path)
+    res = doc2md.convert(src, execution=Execution(workers=1))
+    assert res.method == "pymupdf4llm"
+    assert all(p.triage == triage.DIGITAL_CLEAN for p in res.pages)
+    res.release()
+
+
+# --- 3. Routing & worker budget ----------------------------------------------
+
+def test_router_tier_assignments_and_3c_hook():
+    r = route.Router(ConvertOptions(), has_fast_path=True)
+    assert r.route_page(triage.DIGITAL_CLEAN) == (route.TIER0, route.FAST)
+    assert r.route_page(triage.DIGITAL_COMPLEX) == (route.TIER1, route.DOCLING)
+    assert r.route_page(triage.SCAN_STANDARD) == (route.TIER1, route.DOCLING)
+    assert r.route_page(triage.SCAN_HARD) == r.hard_page_route() == (route.TIER1, route.DOCLING)
+
+    legacy = route.Router(ConvertOptions(ocr_engine="tesseract"), has_fast_path=True)
+    assert legacy.route_page(triage.SCAN_STANDARD) == (route.LEGACY, route.PER_PAGE)
+
+    # Plan consecutive windows cleanly without mixing engines
+    plan = route.plan_windows(
+        [1, 2, 3, 4, 5],
+        {1: ("tier0", "pymupdf4llm"), 2: ("tier0", "pymupdf4llm"),
+         3: ("tier1", "docling"), 4: ("tier0", "pymupdf4llm"), 5: ("tier0", "pymupdf4llm")},
+        window_pages=32,
+    )
+    assert plan == [(1, 2, "tier0", "pymupdf4llm"), (3, 3, "tier1", "docling"), (4, 5, "tier0", "pymupdf4llm")]
+
+
+def test_docling_worker_budget_formula(monkeypatch):
+    import psutil
+
+    monkeypatch.delenv("DOC2MD_PAGE_WORKERS", raising=False)
+    monkeypatch.setattr(slots.os, "cpu_count", lambda: 10)
+    # Without Docling: 16->4, 24->6, 64->8; With Docling: 8->1, 16->2, 24->3, 32->4, 64->4
+    for gb, expected_docling in ((8, 1), (16, 2), (24, 3), (32, 4), (64, 4)):
+        monkeypatch.setattr(psutil, "virtual_memory", lambda g=gb: types.SimpleNamespace(total=g << 30))
+        assert slots.default_workers(docling=True) == expected_docling, gb
+        assert slots.default_workers(docling=True) <= slots.default_workers(docling=False)
+
+
+# --- 4. Fallback when models are missing & checkpoint resume -----------------
+
+def test_fallback_when_models_missing_warns_and_sets_retry_for_resume(tmp_path, monkeypatch):
+    host_models = _require_docling_models(monkeypatch)
+    src = synthetic.build(synthetic.BY_NAME["mixed_pdf"], tmp_path / "in")
+    store = PageCheckpointStore(tmp_path / "pages")
+
+    # Run 1: point DOC2MD_MODELS_DIR at an empty folder (models missing)
+    empty_models = tmp_path / "empty-models"
+    empty_models.mkdir()
+    monkeypatch.setenv("DOC2MD_MODELS_DIR", str(empty_models))
+
+    execution = Execution(workers=1, window_pages=32, page_store=store, resume=True)
+    res1 = doc2md.convert(src, execution=execution)
+    assert res1.status == "ok"
+    assert any("doc2md models download" in w for w in res1.warnings)
+    # Page 1 and 3 stayed on pymupdf4llm (no fallback); page 2 fell back!
+    assert res1.pages[0].engine == "pymupdf4llm" and not res1.pages[0].fallback
+    assert res1.pages[1].engine == "pymupdf" and res1.pages[1].fallback is True
+    assert res1.pages[2].engine == "pymupdf4llm" and not res1.pages[2].fallback
+    res1.body.keep()
+
+    # Verify saved window 2 carries fallback + retry flags
+    (key,) = store.keys()
+    w2 = json.loads((tmp_path / "pages" / key / "w000002-000002.json").read_text())
+    assert w2["pages"][0]["fb"] is True and w2["pages"][0]["r"] is True
+    assert "window_key" in w2 and "model_revision" in w2
+
+    # Run 2: install/restore models -> resume must reuse pages 1 & 3 and reconvert page 2 with Docling!
+    monkeypatch.setenv("DOC2MD_MODELS_DIR", str(host_models))
+    events = []
+    res2 = doc2md.convert(src, execution=execution, progress=events.append)
+    assert any("Resumed: 2 pages from checkpoints" in e.message for e in events)
+    assert res2.method == "pymupdf4llm+docling"
+    assert res2.pages[1].engine == "docling" and not res2.pages[1].fallback
+    assert not any("models are not installed" in w for w in res2.warnings)
+    assert "SCANNED EXHIBIT" in res2.markdown
+    res2.release()
+
+
+def test_checkpoint_window_key_invalidates_on_model_revision_or_route_change():
+    k1 = window_checkpoint_key("tier1", "docling", "docling", "layout:aaa+tableformer:bbb")
+    k2 = window_checkpoint_key("tier1", "docling", "docling", "layout:ccc+tableformer:bbb")
+    k3 = window_checkpoint_key("tier0", "pymupdf4llm", "pymupdf4llm", "")
+    k4 = window_checkpoint_key("tier1_fallback", "docling", "pymupdf", "")
+    assert len({k1, k2, k3, k4}) == 4
+
+
+def test_per_page_docling_error_falls_back_cleanly(tmp_path, monkeypatch):
+    _require_docling_models(monkeypatch)
+    from doc2md.engine.docling_engine import DoclingEngine
+
+    def boom(self, *args, **kwargs):
+        raise RuntimeError("simulated docling failure")
+
+    monkeypatch.setattr(DoclingEngine, "_run_scanned_batch", boom)
+    src = synthetic.build(synthetic.BY_NAME["scan_pdf"], tmp_path / "in")
+    res = doc2md.convert(src, execution=Execution(workers=1))
+    assert res.status == "ok"
+    assert res.pages[0].fallback is True
+    assert res.pages[0].engine == "pymupdf"
+    assert any("Docling failed (RuntimeError); fell back to local OCR" in w for w in res.warnings)
+    assert "SCANNED" in res.markdown
+    res.release()
+
+
+# --- 5. Model provisioning (status & offline --from) --------------------------
+
+def test_models_offline_from_folder_and_checksum_verification(tmp_path, monkeypatch):
+    # Create a tiny synthetic model spec to test offline copy + SHA-256 verification without copying 384 MB
+    payload = b'{"test": "docling-model-weights"}'
+    digest = hashlib.sha256(payload).hexdigest()
+    fake_spec = (
+        models.ModelSpec(
+            name="tiny",
+            repo_id="docling-project/tiny-test",
+            folder="docling-project--tiny-test",
+            revision="a" * 40,
+            license="MIT",
+            files=(models.ModelFile(path="weights.bin", size=len(payload), sha256=digest),),
+        ),
+    )
+    monkeypatch.setattr(models, "DOCLING_MODELS", fake_spec)
+
+    offline_bundle = tmp_path / "usb-bundle"
+    (offline_bundle / "docling-project--tiny-test").mkdir(parents=True)
+    (offline_bundle / "docling-project--tiny-test" / "weights.bin").write_bytes(payload)
+
+    dest = tmp_path / "installed-models"
+    assert models.models_ready(dest) is False
+    status = models.download_models(dest, from_folder=offline_bundle)
+    assert status["ready"] is True
+    assert models.models_ready(dest) is True
+    assert models.models_status(dest, verify=True)["ready"] is True
+
+    # Corrupt file in bundle must be rejected by SHA-256 check and leave dest untouched
+    bad_bundle = tmp_path / "bad-bundle"
+    (bad_bundle / "docling-project--tiny-test").mkdir(parents=True)
+    (bad_bundle / "docling-project--tiny-test" / "weights.bin").write_bytes(b"X" * len(payload))
+    bad_dest = tmp_path / "bad-dest"
+    with pytest.raises(ValueError, match="SHA-256 verification failed"):
+        models.download_models(bad_dest, from_folder=bad_bundle)
+    assert models.models_ready(bad_dest) is False
+
+
+# --- 6. Image inputs (multi-page TIFF, JPG, PNG) -----------------------------
+
+@pytest.mark.parametrize("ext,fmt", [(".png", "PNG"), (".jpg", "JPEG")])
+def test_single_image_inputs_with_docling(tmp_path, monkeypatch, ext, fmt):
+    _require_docling_models(monkeypatch)
+    img_path = tmp_path / f"exhibit{ext}"
+    _render_text_image(["EXHIBIT ALPHA", "Contract dated April 2026."]).save(img_path, format=fmt)
+
+    report = doc2md.inspect(img_path)
+    assert report.supported and report.source.page_count == 1
+    assert report.pages[0].triage == triage.SCAN_STANDARD
+
+    res = doc2md.convert(img_path, execution=Execution(workers=1))
+    assert res.status == "ok" and res.method == "docling"
+    assert "EXHIBIT ALPHA" in res.markdown
+    assert "[[PAGE_START: 1]]" in res.markdown
+    res.release()
+
+
+def test_multipage_tiff_input_and_page_range(tmp_path, monkeypatch):
+    _require_docling_models(monkeypatch)
+    tiff_path = tmp_path / "records.tiff"
+    lab_compare.build_multipage_tiff(tiff_path)
+
+    report = doc2md.inspect(tiff_path)
+    assert report.supported and report.source.page_count == 2
+    assert len(report.pages) == 2
+
+    res = doc2md.convert(tiff_path, execution=Execution(workers=1))
+    assert res.status == "ok" and res.method == "docling"
+    assert "EXHIBIT ONE" in res.markdown and "EXHIBIT TWO" in res.markdown
+    assert "[[PAGE_START: 1]]" in res.markdown and "[[PAGE_START: 2]]" in res.markdown
+    res.release()
+
+    # page_range selects only page 2
+    res2 = doc2md.convert(tiff_path, ConvertOptions(page_range=(2, 2)), execution=Execution(workers=1))
+    assert [p.status for p in res2.pages] == ["skipped", "ok"]
+    assert "EXHIBIT TWO" in res2.markdown and "EXHIBIT ONE" not in res2.markdown
+    res2.release()
+
+
+# --- 7. Network-denied sandbox-exec Docling conversion (including workers) ---
+
+@pytest.mark.skipif(not NO_NETWORK, reason="needs macOS sandbox-exec")
+def test_docling_conversion_under_sandbox_exec_zero_network_and_no_telemetry(tmp_path, monkeypatch):
+    host_models = _require_docling_models(monkeypatch)
+    home = tmp_path / "fresh-home"
+    tmp = tmp_path / "fresh-tmp"
+    work = tmp_path / "work"
+    data = tmp_path / "data"
+    for d in (home, tmp, work, data):
+        d.mkdir(mode=0o700)
+
+    # Build a multi-page PDF with digital_complex (table) + scan_standard pages across multiple windows
+    # so spawned page workers also exercise Docling under network-denied sandbox-exec!
+    pdf_path = work / "bundle.pdf"
+    with pymupdf.open() as doc:
+        # 6 pages: 3 table pages + 3 scanned pages -> with window_pages=2 & workers=2, spawns real workers!
+        for i in range(3):
+            p = doc.new_page(width=612, height=792)
+            p.insert_text((72, 72), f"Billing Sheet {i + 1}", fontsize=16, fontname="hebo")
+            left, top, col, row = 72, 100, 150, 24
+            for r in range(4):
+                p.draw_line((left, top + r * row), (left + 3 * col, top + r * row))
+            for c in range(4):
+                p.draw_line((left + c * col, top), (left + c * col, top + 3 * row))
+            for r, cells in enumerate(synthetic.TABLE_ROWS):
+                for c, val in enumerate(cells):
+                    p.insert_text((left + c * col + 6, top + r * row + 16), val, fontsize=10)
+        for i in range(3):
+            p = doc.new_page(width=612, height=792)
+            buf = io.BytesIO()
+            _render_text_image([f"SCANNED EXHIBIT {i + 1}", "Zero egress verification page."]).save(buf, format="PNG")
+            p.insert_image(p.rect, stream=buf.getvalue())
+        doc.save(pdf_path)
+
+    out_md = work / "bundle.md"
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(home),
+        "TMPDIR": str(tmp),
+        "DOC2MD_DATA_DIR": str(data),
+        "DOC2MD_MODELS_DIR": str(host_models),
+        "PYTHONPATH": str(ROOT / "src"),
+    }
+    proc = subprocess.run(
+        [
+            *NO_NETWORK,
+            sys.executable, "-m", "doc2md", "convert", str(pdf_path),
+            "-o", str(out_md), "--window-pages", "2", "--workers", "2", "--json",
+        ],
+        cwd=work, env=env, capture_output=True, text=True, timeout=240,
+    )
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr[-3000:]}"
+    payload = json.loads(proc.stdout)
+    assert payload["status"] == "ok"
+    assert payload["method"] == "docling"
+    assert not any("fell back" in w for w in payload["warnings"])
+    text = out_md.read_text(encoding="utf-8")
+    assert "Clinic A" in text and "SCANNED EXHIBIT 3" in text
+
+    # Zero telemetry files in fresh HOME or TMPDIR
+    telemetry = [
+        p for p in (*home.rglob("*"), *tmp.rglob("*"))
+        if p.name in (".ses", "deviceid") or ".onnxruntime" in p.parts
+    ]
+    assert telemetry == [], f"Unexpected telemetry files: {telemetry}"
+    assert not (home / "Library" / "Application Support" / "Microsoft").exists()
+    assert not (home / ".cache" / "huggingface").exists()

@@ -4,7 +4,7 @@
   "options": {},
   "error": null,
   "status": "ok",
-  "method": "pymupdf4llm",
+  "method": "docling",
   "pages": [
     "ok"
   ],
@@ -24,6 +24,7 @@
     "replacement_chars": 0
   },
   "contains": [
-    "|2026-01-15|Clinic A|120.00|"
-  ]
+    "| 2026-01-15 | Clinic A   |   120.00 |"
+  ],
+  "reason": "Phase 3b: per-page triage classifies table_pdf as digital_complex and routes it to Tier 1 Docling (Heron layout + TableFormer) with 1.00 recall, 1.00 order, 0.00 dup, and 1.00 table structure."
 }

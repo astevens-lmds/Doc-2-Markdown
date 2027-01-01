@@ -64,6 +64,14 @@ def legacy(path, **options):
 @pytest.mark.parametrize("name", [f.name for f in synthetic.FIXTURES
                                   if f.filename.endswith(".pdf")])
 def test_goldens_identical_with_one_page_windows(name, tmp_path, monkeypatch):
+    from doc2md import models
+    if name in ("table_pdf", "scan_pdf", "mixed_pdf", "scan_blank_back_pdf"):
+        host_dir = models.platform_models_dir()
+        if not models.models_ready(host_dir):
+            pytest.skip("Docling models not installed; run 'doc2md models download'")
+        monkeypatch.setenv("DOC2MD_MODELS_DIR", str(host_dir))
+    elif name == "failed_ocr_pdf":
+        monkeypatch.setenv("DOC2MD_MODELS_DIR", "")
     fixture = synthetic.BY_NAME[name]
     expect = json.loads((CASES / name / "expect.json").read_text())
     if expect.get("error"):
@@ -97,7 +105,11 @@ def test_mixed_scanned_record_takes_the_per_page_path(tmp_path, monkeypatch):
     path = record_pdf(tmp_path / "mixed.pdf", 9, scans={3, 7})
     whole = legacy(path)
     result = engine(path, 2)
-    assert result.markdown == whole and result.method == "pymupdf"
+    assert result.markdown == whole and result.method == "pymupdf4llm+pymupdf"
+    assert [p.triage for p in result.pages] == [
+        "digital_clean", "digital_clean", "scan_standard", "digital_clean",
+        "digital_clean", "digital_clean", "scan_standard", "digital_clean", "digital_clean",
+    ]
     assert "Scanned page 7 intake form" in whole
 
 

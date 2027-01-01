@@ -60,7 +60,7 @@ def test_empty_ocr_on_visible_content_warns(tmp_path, monkeypatch):
     monkeypatch.setattr(core.DocumentConverter, "ocr_page", Mock(return_value=" "))
     _, _, metrics = core.DocumentConverter().convert_file(path)
     assert not metrics["failed_pages"] and not metrics["blank_pages"]
-    assert "Page 1" in metrics["warnings"][0]
+    assert any("Page 1" in w and "no OCR text" in w for w in metrics["warnings"])
 
 
 def test_failed_ocr_warns_about_skipped_ai(tmp_path, monkeypatch):
