@@ -144,6 +144,9 @@ def run_app(*, port: int | None = None, browser: bool = False, no_open: bool = F
     try:
         if not no_open and not browser and has_pywebview():
             import webview
+            # Enable native save dialogs for blob/attachment downloads in WKWebView.
+            # Downloads still go exclusively through the token-protected, digest-verified endpoints.
+            webview.settings["ALLOW_DOWNLOADS"] = True
             webview.create_window(
                 "Doc-2-Markdown",
                 url,
