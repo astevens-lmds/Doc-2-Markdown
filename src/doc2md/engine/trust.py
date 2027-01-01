@@ -182,7 +182,7 @@ def _stamps(text, lines, audit=None, warnings=None):
         inline = _BATES.search(cell.text)
         if inline:
             before = cell.text[:inline.start()].strip()
-            if _RECORD_PREFIX.search(before) or _CITATION.fullmatch(before):
+            if _RECORD_PREFIX.fullmatch(before) or _CITATION.fullmatch(before):
                 _flag_stamp(audit, "Possible Bates stamp appears to be a record field or citation.")
         for label, offset, period in stamp_matches(source):
             x, y = _position(cell.spans, offset)

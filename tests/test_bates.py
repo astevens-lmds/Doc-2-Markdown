@@ -454,3 +454,14 @@ def test_only_a_field_label_or_weak_signal_needs_corroboration():
         lines = [trust.Line("EXHIBIT", .78, .9, .94), trust.Line(f"DOC{n:06d}", .75, .9, .96)]
         audits[n] = {"_stamps": trust._stamps("", lines)}
     assert trust.validated_bates(audits, 3) == {n: f"DOC{n:06d}" for n in audits}
+
+
+def test_demographics_are_not_standalone_field_candidates():
+    audit = {}
+    lines = [trust.Line("Lab | Patient: A. Sample | MRN: SYN-77001", .1, .9, .04),
+             trust.Line("Patient: Sample  MRN: E00123456  Acct: A00998877", .1, .9, .94),
+             trust.Line("DOC000471", .75, .9, .96)]
+    assert trust._stamps("", lines, audit) == [("DOC000471", "bottom", .75, False)]
+    assert not audit.get("reason_codes")
+    assert not trust._stamps("", [trust.Line("MRN: SYN-77001", .55, .8, .04)], audit)
+    assert audit["reason_codes"] == ["unconfirmed_bates"]
