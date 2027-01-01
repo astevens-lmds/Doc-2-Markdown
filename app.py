@@ -416,7 +416,7 @@ JOB_FIELDS = {"status", "filename", "input_name", "updated_at", "started_at", "e
               "failed_pages", "error", "resumable", "pages", "accounting", "page_counts", "volumes",
               "estimate", "artifacts", "download_name", "volumes_name", "unverified", "output_format",
               "page_range", "page_details", "screen_findings", "has_source_preview",
-              "needs_review_count", "preset", "low_memory"}
+              "needs_review_count", "trust_summary", "preset", "low_memory"}
 # Cancel tokens of running/queued jobs. A page job ("pages" in its state) keeps its
 # input copy and page checkpoints until it succeeds, so it can be resumed.
 _CANCELS = {}
@@ -530,7 +530,7 @@ def _build_page_details(pages, output_md_path, screen_findings=None, *,
                         source_pdf_path=None, expected_text_pages=None):
     """Compact per-page metadata for side-by-side review and 3b triage/fallback display.
 
-    Needs-review rule (only these five categories flag a page):
+    Engine audit findings are combined with the following review checks:
       1. ``failed``: extraction or OCR failed.
       2. ``blank`` with text expected: a blank result on a page that had images/drawings/text
          in the source PDF or a non-blank triage classification (truly empty separator pages
@@ -579,7 +579,8 @@ def _build_page_details(pages, output_md_path, screen_findings=None, *,
                 or (triage is not None and triage not in ("blank", "empty"))
             )
         )
-        reasons = []
+        audit = p.review() if hasattr(p, "review") else {}
+        reasons = list(audit.get("reasons", []))
         if status == "failed":
             reasons.append("OCR or extraction failed")
         elif blank_expected:
@@ -597,9 +598,10 @@ def _build_page_details(pages, output_md_path, screen_findings=None, *,
             "number": num,
             "status": status,
             "chars": chars,
+            **audit,
             "low_text": low_text,
             "needs_review": bool(reasons),
-            "reasons": reasons,
+            "reasons": list(dict.fromkeys(reasons)),
         }
         if triage is not None:
             entry["triage"] = triage
@@ -1096,8 +1098,7 @@ def _run_pages(job_id, job_dir):
         budget = min(limits.max_page_workers, default_workers())
         docling_cap = min(limits.max_page_workers, default_workers(docling=True))
         if spec.get("low_memory"):
-            mem = _memory_info()
-            cap = 1 if mem["low_memory_machine"] else max(1, min(2, budget // 2))
+            cap = 1
             docling_cap = 1
         else:
             cap = budget
@@ -1112,7 +1113,9 @@ def _run_pages(job_id, job_dir):
         _set_job(job_id, status="running", message="Starting conversion...", started_at=time.time())
         page_range = tuple(spec["page_range"]) if spec.get("page_range") else None
         result = convert_document(input_path,
-                                  ConvertOptions(force_ocr=bool(spec.get("use_ocr")), page_range=page_range),
+                                  ConvertOptions(force_ocr=bool(spec.get("use_ocr")), page_range=page_range,
+                                                 keep_pleading_numbers=spec.get("keep_pleading_numbers", False),
+                                                 strip_repeated_headers_footers=spec.get("strip_repeated_headers_footers", False)),
                                   progress=progress, cancel=token, execution=execution)
         failed = result.failed_pages
         warnings = list(result.warnings)
@@ -1124,7 +1127,7 @@ def _run_pages(job_id, job_dir):
             _set_job(job_id, status="error", percent=100, error=str(error), resumable=False,
                      elapsed_s=round(time.monotonic() - started, 2),
                      failed_pages=failed, warnings=warnings, accounting=result.accounting(),
-                     page_counts=result.page_counts(), volumes=[])
+                     trust_summary=result.trust_summary(), page_counts=result.page_counts(), volumes=[])
             return
         # A partial result is named .partial everywhere: download, archive, index and volumes.
         stem = Path(state["filename"]).stem + (".partial" if failed else "")
@@ -1148,7 +1151,7 @@ def _run_pages(job_id, job_dir):
                  elapsed_s=round(time.monotonic() - started, 2),
                  message="Review failed pages" if failed else "Complete.", cost_info=cost_info,
                  failed_pages=failed, warnings=warnings, accounting=result.accounting(),
-                 page_counts=result.page_counts(), volumes=volumes, resumable=False, error=None,
+                 trust_summary=result.trust_summary(), page_counts=result.page_counts(), volumes=volumes, resumable=False, error=None,
                  artifacts=artifacts, download_name=stem + ".md",
                  volumes_name=stem + ".volumes.zip" if volumes else None,
                  page_details=page_details, screen_findings=screen_findings,
@@ -1348,6 +1351,8 @@ def convert():
                         continue
             (job_dir / identity).touch()
         extra = {"pages": {"use_ocr": use_ocr, "split_pages": split_pages,
+                           "keep_pleading_numbers": request.form.get("keep_pleading_numbers") == "true",
+                           "strip_repeated_headers_footers": request.form.get("strip_repeated_headers_footers") == "true",
                            "page_range": page_range, "low_memory": low_memory}} if paged else {}
         # The job record must reach disk before the job starts: without it a restart
         # could not tell an unfinished job from a finished one.
@@ -1529,7 +1534,8 @@ def _inspect_payload(report, name, limits):
         triages = [p.triage or p.kind for p in report.pages]
         uses_docling = any(t in TIER1_CLASSES for t in triages) and ocr_models.models_ready()
         worker_cap = mem["docling_workers"] if uses_docling else mem["default_workers"]
-        est = report.estimate(worker_cap)
+        est = report.estimate(worker_cap, min_parallel_windows=1)
+        data["low_memory_estimate"] = report.estimate(1, min_parallel_windows=1)
         data.update(est)
         data["triage_counts"] = report.triage_counts()
         data["uses_docling"] = uses_docling
@@ -1663,6 +1669,8 @@ def convert_folder():
             job_dir.mkdir(mode=0o700)
             _stage_local_input(str(candidate), roots, input_path, max_bytes)
             extra = {"pages": {"use_ocr": use_ocr, "split_pages": split_pages if paged else None,
+                               "keep_pleading_numbers": payload.get("keep_pleading_numbers") is True,
+                               "strip_repeated_headers_footers": payload.get("strip_repeated_headers_footers") is True,
                                "low_memory": low_memory}} if paged else {}
             _set_job(job_id, durable=True, unique_filename_stem=Path(filename).stem,
                      status="queued",
@@ -1825,6 +1833,7 @@ def job_pages(job_id):
         has_source_preview=has_preview is not None,
         total_pages=len(details) if details else (len(streamed["pages"]) if streamed["pages"] else 1),
         page_details=details,
+        trust_summary=state.get("trust_summary"),
         markdown=None if streamed["has_markers"] else streamed["text"],
         offset=0,
         next_offset=streamed.get("next_offset"),

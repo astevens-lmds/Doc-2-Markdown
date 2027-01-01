@@ -267,6 +267,7 @@ test('review header matches queue status and zoom has a single Fit control', asy
             ok: true,
             json: async () => ({
                 job_id: jobId, filename: 'redacted.pdf', status: 'done', total_pages: 1,
+                trust_summary: { lost_chars: 12, first_bates: 'LMDS-000123', last_bates: 'ABC 0001234' },
                 has_source_preview: true, accounting: '1 pages: ok 1, blank 0, failed 0, skipped 0',
                 screen_findings: { warning_count: 1, summary: { POSSIBLE_FAILED_REDACTION: [1] }, warnings: [{ code: 'POSSIBLE_FAILED_REDACTION', page: 1 }] },
                 page_details: [{ number: 1, status: 'ok', needs_review: true, reasons: ['Possible failed redaction'] }],
@@ -274,7 +275,7 @@ test('review header matches queue status and zoom has a single Fit control', asy
         };
         if (url.startsWith(`/api/jobs/${jobId}/pages?page=1`)) return {
             ok: true,
-            json: async () => ({ markdown: '[[PAGE_START: 1]]\n\nSynthetic text', detail: { number: 1, status: 'ok', needs_review: true } }),
+            json: async () => ({ markdown: '[[PAGE_START: 1]]\n\nSynthetic text', detail: { number: 1, status: 'ok', needs_review: true, bates: ['LMDS-000123', 'ABC 0001234'] } }),
         };
         if (url.startsWith(`/api/jobs/${jobId}/page/1/image`)) return { ok: true, blob: async () => ({}) };
         if (url === `/api/jobs/${jobId}/page/1/rerun`) {
@@ -320,6 +321,10 @@ test('review header matches queue status and zoom has a single Fit control', asy
     // Header pill must say "Needs review" (matching queue), NOT "Done"
     assert.equal(get('review-status-pill').textContent, 'Needs review');
 
+    assert.match(get('review-accounting').textContent, /12 missing characters/);
+    assert.match(get('review-accounting').textContent, /LMDS-000123 – ABC 0001234/);
+    assert.deepEqual(get('review-page-badges').children.map(el => el.textContent), ['LMDS-000123', 'ABC 0001234']);
+
     // Re-running a page refreshes the header pill to Partial when status becomes partial
     get('rerun-mode').value = 'auto';
     await get('btn-rerun-page').click();
@@ -359,4 +364,33 @@ test('forced click on hidden Re-run sends no request when the feature is off', a
     await get('btn-rerun-page').click();
     await new Promise(setImmediate);
     assert.equal(rerunCalled, 0);
+});
+
+test('upload preflight switches estimates without uploading a second time', async () => {
+    let requests = 0;
+    const { get } = makeMockEnv(async url => {
+        if (url === '/api/status') return { ok: true, json: async () => ({ supported_extensions: ['.pdf'] }) };
+        if (url === '/api/inspect') {
+            requests++;
+            return { ok: true, json: async () => ({
+                pages: 300, name: 'scan.pdf', workers: 2, est_seconds: 134,
+                low_memory_estimate: { workers: 1, est_seconds: 197 },
+            }) };
+        }
+        return { ok: true, json: async () => [] };
+    });
+    frontend.initDoc2MdApp();
+    await new Promise(setImmediate);
+    get('file-input').files = [{ name: 'scan.pdf' }];
+    await get('file-input').trigger('change');
+    await new Promise(setImmediate);
+    const meta = get('preflight-meta');
+    assert.match(meta.textContent, /2 workers/);
+    await get('btn-apply-low-mem').trigger('click');
+    assert.match(meta.textContent, /1 worker/);
+    assert.ok(meta.textContent.includes(frontend.formatDuration(197)));
+    get('opt-low-memory').checked = false;
+    await get('opt-low-memory').trigger('change');
+    assert.ok(meta.textContent.includes(frontend.formatDuration(134)));
+    assert.equal(requests, 1);
 });

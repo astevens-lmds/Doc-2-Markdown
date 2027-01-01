@@ -316,6 +316,7 @@ def convert(path, options: Optional[ConvertOptions] = None, *,
                 triage=pageset.triages.get(n) or None,
                 engine=pageset.engines.get(n) or None,
                 fallback=bool(pageset.fallbacks.get(n)),
+                **pageset.audits.get(n, {}),
             )
             for n in range(1, page_count + 1)
         )

@@ -87,6 +87,7 @@ class PageSet:
     triages: dict = field(default_factory=dict)     # number -> Phase 3b triage class
     engines: dict = field(default_factory=dict)     # number -> engine that produced the page
     fallbacks: dict = field(default_factory=dict)   # number -> bool (True when Docling fell back)
+    audits: dict = field(default_factory=dict)
     _chars: Optional[int] = None
 
     # -- pages

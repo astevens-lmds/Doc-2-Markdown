@@ -32,6 +32,14 @@ from . import __version__
 EXIT_OK, EXIT_FAILED, EXIT_PARTIAL = 0, 1, 3
 
 
+def _bates_prefix(value):
+    from .options import ConvertOptions
+    try:
+        return ConvertOptions(bates_prefix=value).bates_prefix
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
 def _add_conversion_options(parser):
     group = parser.add_argument_group("conversion options (defaults match the v2 app)")
     group.add_argument("--force-ocr", action="store_true", help="OCR every PDF page (Docling or Tesseract)")
@@ -42,6 +50,10 @@ def _add_conversion_options(parser):
     group.add_argument("--no-fast-path", action="store_true",
                        help="Skip PyMuPDF4LLM and use the per-page extractor")
     group.add_argument("--tika", action="store_true", help="Use a local Apache Tika server (needs Java)")
+    group.add_argument("--keep-pleading-numbers", action="store_true", help="Keep pleading-paper line numbers")
+    group.add_argument("--strip-repeated-headers-footers", action="store_true",
+                       help="Strip repeated margin lines on 3+ consecutive pages, except Bates labels")
+    group.add_argument("--bates-prefix", type=_bates_prefix, default="", help="Also protect this literal prefix followed by digits")
     group.add_argument("--no-headers", action="store_true", help="Do not infer headings from font sizes")
     group.add_argument("--no-metadata", action="store_true", help="Omit the YAML front matter")
     group.add_argument("--wrap-xml", action="store_true", help='Wrap output in <document name="...">')
@@ -52,6 +64,9 @@ def _options(args):
     return ConvertOptions(force_ocr=args.force_ocr, tables=args.tables,
                           ocr_engine=getattr(args, "ocr_engine", "auto"),
                           fast_path=not args.no_fast_path,
+                          keep_pleading_numbers=args.keep_pleading_numbers,
+                          strip_repeated_headers_footers=args.strip_repeated_headers_footers,
+                          bates_prefix=args.bates_prefix,
                           use_tika=args.tika, detect_headers=not args.no_headers,
                           include_metadata=not args.no_metadata, wrap_xml=args.wrap_xml)
 

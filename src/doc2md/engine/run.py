@@ -48,7 +48,7 @@ RATES = {
     DIGITAL_CLEAN: 0.077,
     DIGITAL_COMPLEX: 0.90,
     "scan": 0.85,
-    SCAN_STANDARD: 0.85,
+    SCAN_STANDARD: 0.60,
     "faint": 1.10,
     SCAN_HARD: 1.10,
     "blank": 0.005,
@@ -56,6 +56,7 @@ RATES = {
 }
 SCALING = 0.62
 STARTUP_S = 3.0
+DOCLING_LOAD_S = 17.0
 
 
 @dataclass
@@ -109,17 +110,28 @@ def fingerprint(options) -> dict:
     return {"force_ocr": options.force_ocr, "tables": options.tables,
             "ocr_engine": getattr(options, "ocr_engine", "auto"),
             "fast_path": options.fast_path,
+            "keep_pleading_numbers": options.keep_pleading_numbers,
+            "strip_repeated_headers_footers": options.strip_repeated_headers_footers,
+            "bates_prefix": options.bates_prefix,
             "detect_headers": options.detect_headers,
             "page_range": list(options.page_range) if options.page_range else None}
 
 
-def estimate_seconds(kinds, workers: int = 1) -> float:
+def estimate_seconds(kinds, workers: int = 1, *, docling=None, isolated=False) -> float:
+    kinds = list(kinds)
+    if docling is None:
+        docling = any(k in (DIGITAL_COMPLEX, SCAN_STANDARD, SCAN_HARD, "scan", "faint") for k in kinds)
     total = sum(RATES.get(kind, RATES["text"]) for kind in kinds)
     workers = max(1, workers)
-    return total / workers ** SCALING + (STARTUP_S if workers > 1 else 0.0)
+    # Models load concurrently in each worker. Startup sits on the critical
+    # path once, and is never divided by throughput or charged per window.
+    startup = STARTUP_S if workers > 1 else 0.0
+    if docling:
+        startup = DOCLING_LOAD_S if isolated or workers > 1 else 5.0
+    return total / workers ** SCALING + startup
 
 
-def describe_estimate(kinds, workers: int) -> str:
+def describe_estimate(kinds, workers: int, *, docling=None, isolated=False) -> str:
     counts = {}
     for kind in kinds:
         counts[kind] = counts.get(kind, 0) + 1
@@ -127,8 +139,8 @@ def describe_estimate(kinds, workers: int) -> str:
     complex_digital = counts.get(DIGITAL_COMPLEX, 0)
     scanned = (counts.get("scan", 0) + counts.get("faint", 0)
                + counts.get(SCAN_STANDARD, 0) + counts.get(SCAN_HARD, 0))
-    blank = counts.get("blank", 0) + counts.get(BLANK, 0)
-    seconds = estimate_seconds(kinds, workers)
+    blank = counts.get(BLANK, 0)
+    seconds = estimate_seconds(kinds, workers, docling=docling, isolated=isolated)
     when = f"{seconds / 60:.0f} min" if seconds >= 90 else f"{max(1, round(seconds))} s"
     parts = [f"{text:,} text"]
     if complex_digital:
@@ -559,6 +571,7 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
             "kinds": kinds,
             "triages": triages,
             "mixed_orientations": mixed_list,
+            "untrusted": [n for n, item in found.items() if len(item) > 3 and "broken_font" in item[3]],
         }
         run.write_json("manifest.json", manifest)
 
@@ -610,7 +623,11 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
             runner.workers = execution.worker_count(len(plan), docling=uses_docling)
 
         workers = runner.workers
-        _emit(progress, 0, total, describe_estimate(list(page_triages.values()), workers), "estimate")
+        estimated = [SCAN_STANDARD if options.force_ocr and t in (DIGITAL_COMPLEX, DIGITAL_CLEAN) else t
+                     for t in page_triages.values()]
+        estimate = describe_estimate(estimated, workers, docling=uses_docling,
+                                     isolated=execution.min_parallel_windows <= 1)
+        _emit(progress, 0, total, estimate, "estimate")
 
         # 3b. Collect heading font sizes from text-layer pages routed away from Tier 0
         #     (e.g. digital_complex table pages routed to Docling) so clean digital pages
@@ -643,13 +660,17 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
             path=path,
             source_kind=source_kind,
             force_ocr=options.force_ocr,
+            keep_pleading_numbers=options.keep_pleading_numbers,
+            strip_repeated_headers_footers=options.strip_repeated_headers_footers,
+            bates_prefix=options.bates_prefix,
             tables=options.tables,
             detect_headers=options.detect_headers,
             ocr_engine=getattr(options, "ocr_engine", "auto"),
             models_dir=resolved_models_dir,
             mixed_orientations=mixed_orientations,
+            untrusted=set(manifest.get("untrusted", ())),
         )
-        statuses, actual_triages, actual_engines, fallbacks, bates, header_sizes, page_warnings, window_warnings, final_windows = (
+        statuses, actual_triages, actual_engines, fallbacks, bates, header_sizes, page_warnings, window_warnings, final_windows, audits = (
             _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, active_rev,
                       progress, total, docling_models_ready, extra_header_sizes=extra_header_sizes)
         )
@@ -681,7 +702,7 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
         warnings=warnings,
         triages=actual_triages,
         engines=actual_engines,
-        fallbacks=fallbacks,
+        fallbacks=fallbacks, audits=audits,
     )
 
 
@@ -691,11 +712,13 @@ def _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, activ
     saved = run.windows()
     statuses, actual_triages, actual_engines, fallbacks = {}, {}, {}, {}
     bates, header_sizes, page_warnings, window_warnings = {}, set(extra_header_sizes), {}, []
+    audits = {}
     missing_model_pages = []
     done = [0]
 
     def absorb(pages_out, warnings_out, fallback_reason=""):
         for page in pages_out:
+            audits[page.number] = page.audit
             statuses[page.number] = page.status
             actual_triages[page.number] = page.triage or page_triages.get(page.number, "")
             actual_engines[page.number] = page.engine
@@ -765,6 +788,9 @@ def _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, activ
         absorb(output.pages, output.warnings, output.fallback_reason)
         run.save_window(first, last, output.pages, output.warnings, actual_engine,
                         tier=actual_tier, route=route_engine, model_revision=actual_rev)
+        if engine == FAST:
+            for number in pages:
+                page_finished(number)
         return True
 
     def make_jobs(window_specs):
@@ -776,6 +802,9 @@ def _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, activ
                 path=ctx.path,
                 source_kind=ctx.source_kind,
                 force_ocr=ctx.force_ocr,
+                keep_pleading_numbers=ctx.keep_pleading_numbers,
+                strip_repeated_headers_footers=ctx.strip_repeated_headers_footers,
+                bates_prefix=ctx.bates_prefix,
                 tables=ctx.tables,
                 detect_headers=ctx.detect_headers,
                 ocr_engine=ctx.ocr_engine,
@@ -783,6 +812,7 @@ def _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, activ
                 kinds={n: page_kinds[n] for n in pages},
                 triages={n: page_triages[n] for n in pages},
                 mixed_orientations=ctx.mixed_orientations,
+                untrusted=ctx.untrusted.intersection(pages),
                 preflight={n: preflight[n] for n in pages if n in preflight},
             )
             jobs.append((route_engine, window_ctx, pages))
@@ -818,7 +848,9 @@ def _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, activ
                 os.unlink(name, dir_fd=run.fd)
             except OSError:
                 pass
+    from .trust import finalize
+    finalize(run, final_windows, audits, header_sizes, runner._raise_if_cancelled)
     return (
         statuses, actual_triages, actual_engines, fallbacks,
-        bates, header_sizes, page_warnings, window_warnings, final_windows,
+        bates, header_sizes, page_warnings, window_warnings, final_windows, audits,
     )

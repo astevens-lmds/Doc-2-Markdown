@@ -449,6 +449,8 @@ def test_docling_preserves_headers_footers_and_bates_across_scan_table_and_tiff(
             assert "Page 1 of 1" in md, name
             assert bates_label in md, name
             assert find_bates(md) == bates_label, name
+            assert res.pages[0].bates == [bates_label]
+            assert res.pages[0].source_chars > 100 and res.pages[0].lost_chars == 0
         finally:
             res.release()
 
@@ -577,6 +579,7 @@ def test_clean_digital_pages_byte_identical_to_main_with_interleaved_tables(tmp_
                 assert res.pages[n - 1].triage == triage.DIGITAL_COMPLEX
                 assert res.pages[n - 1].engine == "docling"
             got_pages = _split_pages_markdown(res.markdown)
+            assert all(f"# Quarterly Billing Schedule {n}" in got_pages[n].splitlines() for n in table_pages)
             diffs = [n for n in clean_nums if got_pages[n].encode("utf-8") != main_pages[n].encode("utf-8")]
             assert diffs == [], f"Clean pages differed for workers={workers}, window={window}: {diffs[:5]}"
         finally:

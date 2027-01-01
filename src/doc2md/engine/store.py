@@ -135,6 +135,7 @@ class RunFolder:
         self.store, self.key, self.fd, self.temporary = store, key, fd, temporary
         self._lock_fd = None
         self.discarded = False
+        self.finalized = set()
 
     # -- locking: one live conversion per key (two MCP jobs on one file share pages, not writes)
     def lock(self, wait=True):
@@ -221,10 +222,18 @@ class RunFolder:
             "warnings": list(warnings),
             "pages": [page.to_json() for page in pages]})
 
+    def save_final(self, name, loaded):
+        # Raw windows stay immutable. A resumed job recomputes repetitions
+        # against the new neighbours if a failed window had to be retried.
+        first, last, engine, pages, warnings = loaded
+        self.write_json("final-" + name, dict(key=self.key, first=first, last=last, engine=engine,
+                                              pages=[p.to_json() for p in pages], warnings=warnings))
+        self.finalized.add(name)
+
     def load_window(self, name):
         """``(first, last, engine, pages, warnings)`` or None if missing or invalid."""
         match = _WINDOW.fullmatch(name)
-        data = self.read_json(name)
+        data = self.read_json("final-" + name if name in self.finalized else name)
         if not match or not isinstance(data, dict) or data.get("key") != self.key:
             return None
         first, last = int(match[1]), int(match[2])

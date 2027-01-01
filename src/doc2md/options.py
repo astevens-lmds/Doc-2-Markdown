@@ -44,6 +44,9 @@ class ConvertOptions:
     ``detect_headers`` Infer headings from font sizes on the per-page path.
     ``include_metadata`` Prepend YAML front matter (title, pages, source...).
     ``wrap_xml``       Wrap the output in ``<document name="...">``.
+    ``keep_pleading_numbers`` Preserve a full column of margin numbers.
+    ``strip_repeated_headers_footers`` Remove repeated margin lines except Bates stamps.
+    ``bates_prefix``   Additional literal prefix for stamps ending in digits.
     ``ai``             Optional :class:`AiOptions`.
     ``checkpoint_store`` Caller-owned AI checkpoint store (``load``/``save``,
                        see :mod:`doc2md.checkpoints`). The core itself never
@@ -67,8 +70,14 @@ class ConvertOptions:
     ai: Optional[AiOptions] = None
     checkpoint_store: Optional[object] = None
     page_range: Optional[tuple] = None
+    keep_pleading_numbers: bool = False
+    strip_repeated_headers_footers: bool = False
+    bates_prefix: str = ""
 
     def __post_init__(self):
+        import re
+        if self.bates_prefix and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", self.bates_prefix):
+            raise ValueError("Use a Bates prefix of up to 32 letters, digits, underscores or hyphens")
         if self.tables not in TABLE_ENGINES:
             raise ValueError(f"tables must be one of {', '.join(TABLE_ENGINES)}")
         if self.ocr_engine not in OCR_ENGINES:

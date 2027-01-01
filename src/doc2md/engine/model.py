@@ -8,7 +8,7 @@ from .. import __version__
 
 # Bump the suffix whenever a page engine's output for the same input changes:
 # checkpoints from another engine version are never reused.
-ENGINE_FORMAT = 2
+ENGINE_FORMAT = 3
 ENGINE_VERSION = f"{__version__}/pw{ENGINE_FORMAT}"
 PAGE_STATUSES = ("ok", "blank", "failed", "skipped")
 # The page warning every failed OCR attempt leaves (readers/pdf.py ``_page_text``).
@@ -42,9 +42,13 @@ class PageResult:
     bates: Optional[str] = None
     fallback: bool = False           # Tier 1 fell back to local OCR
     retry: bool = False              # OCR or Docling failed/fell back: redo on resume
+    audit: dict = field(default_factory=dict)
+    raw_ocr: Optional[str] = None    # worker only, cleared before checkpointing
 
     def to_json(self) -> dict:
         data = {"n": self.number, "s": self.status, "e": self.engine, "t": self.text, "k": self.kind}
+        if self.audit:
+            data["audit"] = self.audit
         if self.triage:
             data["tc"] = self.triage
         if self.tier:
@@ -80,13 +84,16 @@ class PageResult:
                     or type(item[1]) is not int or not 0 <= item[0] <= len(text)):
                 raise ValueError("page")
             clean.append(item)
+        audit = data.get("audit", {})
+        if not isinstance(audit, dict):
+            raise ValueError("audit")
         bates = data.get("b")
         fallback = data.get("fb") is True
         return cls(number=number, status=status, engine=engine, text=text, headers=clean,
                    nonempty=data.get("ne", True) is not False, warnings=list(warnings),
                    kind=str(data.get("k", "")), triage=str(data.get("tc", "")),
                    tier=str(data.get("tr", "")), bates=bates if isinstance(bates, str) else None,
-                   fallback=fallback,
+                   fallback=fallback, audit=audit,
                    # Checkpoints written before the flag existed still record the OCR error.
                    retry=data.get("r") is True or fallback or ocr_failed(warnings))
 
@@ -104,6 +111,10 @@ class WindowContext:
     models_dir: str = ""             # resolved Docling artifacts path (inherited by workers)
     kinds: dict = field(default_factory=dict)       # page number -> legacy kind
     triages: dict = field(default_factory=dict)     # page number -> Phase 3b triage class
+    keep_pleading_numbers: bool = False
+    strip_repeated_headers_footers: bool = False
+    bates_prefix: str = ""
+    untrusted: set = field(default_factory=set)
     mixed_orientations: set = field(default_factory=set)
     preflight: dict = field(default_factory=dict)   # page number -> (text, error) from blank-back OCR
 

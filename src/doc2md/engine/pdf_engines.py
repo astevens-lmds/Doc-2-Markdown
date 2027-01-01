@@ -137,7 +137,7 @@ def classify(path: str, pages: list, check_cancel=lambda: None, page_done=lambda
 
 
 def classify_triage(path: str, pages: list, check_cancel=lambda: None, page_done=lambda n: None) -> dict:
-    """Phase 3b per-page triage: ``{number: (legacy_kind, triage_class, (w, h))}``."""
+    """Phase 3b per-page triage: ``{number: (legacy_kind, triage_class, (w, h), reasons)}``."""
     from ..readers.pdf import _library_output_to_log
     reader = converter()
     out = {}
@@ -146,7 +146,7 @@ def classify_triage(path: str, pages: list, check_cancel=lambda: None, page_done
             check_cancel()
             page = doc[number - 1]
             tr = triage_pdf_page(page, reader.fitz)
-            out[number] = (tr.kind, tr.triage, (float(page.rect.width), float(page.rect.height)))
+            out[number] = (tr.kind, tr.triage, (float(page.rect.width), float(page.rect.height)), tr.reasons)
             page_done(number)
     return out
 
@@ -325,6 +325,15 @@ class FastPathEngine:
 
 # --- per-page path ------------------------------------------------------------------------
 
+def trusted_ocr(reader, page, number, warnings):
+    """Never fall back to suspect PDF text or tables, even on an OCR failure."""
+    text, error = reader._try_ocr(page)
+    if error or not text.strip():
+        warnings.append(f"Page {number}: local OCR failed ({error or 'empty result'}).")
+        return f"[Page {number} extraction failed. Review the original.]\n", "failed"
+    return text, "ok"
+
+
 class PerPageEngine:
     name = "pymupdf"
 
@@ -404,7 +413,9 @@ class PerPageEngine:
                     page = doc[number - 1]
                     kind = ctx.kinds.get(number, "text")
                     warnings, status, text = [], "ok", ""
-                    if kind == "blank":
+                    if number in ctx.untrusted:
+                        text, status = trusted_ocr(reader, page, number, warnings)
+                    elif kind == "blank":
                         status = "blank"
                     else:
                         preflight = ctx.preflight.get(number)
@@ -413,10 +424,12 @@ class PerPageEngine:
                             detect_headers=ctx.detect_headers, use_ai=False,
                             preflight=tuple(preflight) if preflight is not None else None,
                             warnings=warnings)
-                    text = reader._with_tables(text, tables.get(number - 1))
+                    raw_ocr = text if status == "ok" and (ctx.force_ocr or kind in ("scan", "faint")) else None
+                    if number not in ctx.untrusted:
+                        text = reader._with_tables(text, tables.get(number - 1))
                     triage = ctx.triages.get(number, BLANK if status == "blank" else kind)
                     results.append(PageResult(number=number, status=status, engine=self.name, text=text,
-                                              warnings=warnings, kind=kind, triage=triage, tier="legacy",
+                                              warnings=warnings, kind=kind, triage=triage, tier="legacy", raw_ocr=raw_ocr,
                                               bates=find_bates(text), retry=ocr_failed(warnings)))
                     page_done(number)
         return WindowOutput(pages=results, warnings=window_warnings)
@@ -430,4 +443,11 @@ ENGINES = {
 
 
 def run_window(engine: str, ctx: WindowContext, pages: list, check_cancel, page_done) -> WindowOutput:
-    return ENGINES[engine]().run_window(ctx, pages, check_cancel, page_done)
+    from .trust import audit_window
+    worker = ENGINES[engine]()
+    # FastPathEngine produces an entire window at once. Its progress is
+    # reported by the parent once the audit and checkpoint are complete.
+    notify = (lambda n: None) if engine == FastPathEngine.name else page_done
+    output = worker.run_window(ctx, pages, check_cancel, notify)
+    audit_window(ctx, output, getattr(worker, "ocr_lines", {}), check_cancel)
+    return output

@@ -150,7 +150,7 @@ def test_stdio_contract_pdf_ocr_resources_and_restart(tmp_path):
                 jsonschema.Draft202012Validator.check_schema(tool[key])
         caps = client.call("get_capabilities")
         assert caps["egress"].startswith("LOCAL ONLY")
-        assert caps["version"] == "3.2.0a2"
+        assert caps["version"] == "3.3.0a1"
         assert client.call("inspect_document", path="doc.pdf")["page_count"] == 2
         client.call("convert_document", path="doc.pdf", mode="cloud_vision", error="CLOUD_DISABLED")
         client.call("convert_document", path="doc.pdf", ai={"provider": "remote"}, error="INVALID_OPTIONS")
@@ -159,6 +159,9 @@ def test_stdio_contract_pdf_ocr_resources_and_restart(tmp_path):
         assert result["status"] == "done" and result["truncated"]
         assert client.progress and client.progress[0]["progressToken"] == 7
         assert result["files"][0]["method"] == "pymupdf4llm"
+        assert result["trust_summary"]["lost_chars"] == 0
+        assert len(result["files"][0]["page_details"]) == 2
+        assert client.call("get_job", job_id=result["job_id"])["trust_summary"] == result["trust_summary"]
         target = Path(result["output_path"])
         assert target.is_file()
         before = target.read_bytes()

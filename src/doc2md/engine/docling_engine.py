@@ -127,6 +127,7 @@ def _get_converter(artifacts_path: Path, ocr_backend: str, *, force_full_page_oc
         threads = 2 if os.environ.get("OMP_THREAD_LIMIT") != "1" else 1
         pipeline_options = PdfPipelineOptions(
             artifacts_path=artifacts_path,
+            generate_parsed_pages=do_ocr,
             do_ocr=do_ocr,
             do_table_structure=do_tables,
             do_code_enrichment=False,
@@ -179,8 +180,7 @@ def _export_page_markdown(doc, page_no: int) -> str:
     """Export one 1-based page from a DoclingDocument as clean Markdown.
 
     Includes both ``BODY`` and ``FURNITURE`` content layers so page headers,
-    page footers, and Bates labels are preserved (opt-in header/footer
-    stripping is deferred to Phase 3c).
+    page footers, and Bates labels are available for the document-wide review pass.
     """
     from docling_core.types.doc import ContentLayer
 
@@ -206,16 +206,22 @@ def _fallback_tesseract_page(reader, doc, number: int, kind: str, triage: str, c
             kind=kind, triage=triage, tier="tier1_fallback", fallback=True, retry=False,
         )
     preflight = ctx.preflight.get(number)
-    text, status = reader._page_text(
-        page, number, kind, "",
-        use_ocr=ctx.force_ocr, use_vision=False,
-        detect_headers=ctx.detect_headers, use_ai=False,
-        preflight=tuple(preflight) if preflight is not None else None,
-        warnings=warnings,
-    )
-    text = reader._with_tables(text, tables.get(number - 1))
+    if number in ctx.untrusted:
+        from .pdf_engines import trusted_ocr
+        text, status = trusted_ocr(reader, page, number, warnings)
+    else:
+        text, status = reader._page_text(
+            page, number, kind, "",
+            use_ocr=ctx.force_ocr, use_vision=False,
+            detect_headers=ctx.detect_headers, use_ai=False,
+            preflight=tuple(preflight) if preflight is not None else None,
+            warnings=warnings,
+        )
+    raw_ocr = text if status == "ok" and (ctx.force_ocr or kind in ("scan", "faint")) else None
+    if number not in ctx.untrusted:
+        text = reader._with_tables(text, tables.get(number - 1))
     return PageResult(
-        number=number, status=status, engine="pymupdf", text=text,
+        number=number, status=status, engine="pymupdf", text=text, raw_ocr=raw_ocr,
         warnings=warnings, kind=kind, triage=triage, tier="tier1_fallback",
         bates=find_bates(text), fallback=True, retry=True,
     )
@@ -361,6 +367,9 @@ class DoclingEngine:
 
     name = "docling"
 
+    def __init__(self):
+        self.ocr_lines = {}
+
     def _artifacts_path(self, ctx: WindowContext) -> Path:
         return models.models_dir(ctx.models_dir or None)
 
@@ -375,10 +384,13 @@ class DoclingEngine:
     def _run_scanned_batch(self, converter, prep_images: list, batch_pages: list[int]) -> dict[int, str]:
         """Run Docling on preprocessed scanned page images packed as a lossless in-memory PDF."""
         from docling.datamodel.base_models import DocumentStream
+        from .trust import ocr_lines
 
         pdf_bytes = _images_to_pdf_bytes(prep_images)
         stream = DocumentStream(name="window.pdf", stream=io.BytesIO(pdf_bytes))
         result = converter.convert(stream)
+        for page in result.pages:
+            self.ocr_lines[batch_pages[page.page_no - 1]] = list(ocr_lines(page))
         doc = result.document
         return {
             num: _export_page_markdown(doc, idx)

@@ -1,0 +1,286 @@
+"""Audit a page in its worker. Only small counts and review findings survive the window."""
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections import Counter
+from contextlib import nullcontext
+from dataclasses import dataclass
+
+
+LOSS_THRESHOLD = 0.02
+
+
+@dataclass(frozen=True)
+class Line:
+    text: str
+    left: float
+    right: float
+    y: float
+    size: int = 0
+
+
+def pdf_lines(page):
+    width, height = page.cropbox.width, page.cropbox.height
+    # Do not decode images for text geometry.
+    for block in page.get_text("dict", flags=0)["blocks"]:
+        for line in block.get("lines", ()):
+            spans = line["spans"]
+            text = "".join(s["text"] for s in spans).strip()
+            if text:
+                x0, y0, x1, y1 = line["bbox"]
+                yield Line(text, x0 / width, x1 / width, (y0 + y1) / (2 * height),
+                           int(max(s["size"] for s in spans)))
+
+
+def ocr_lines(page):
+    """Retain original recognition cells, before Docling layout / Markdown selection."""
+    if page.size is None:
+        return
+    width, height = page.size.width, page.size.height
+    for cell in page.cells:
+        box = cell.to_bounding_box().to_top_left_origin(page_height=height)
+        yield Line(cell.orig or cell.text, box.l / width, box.r / width, (box.t + box.b) / (2 * height))
+
+
+def normalize(text):
+    """Ignore formatting while retaining decimal points, dates, signs and units."""
+    text = unicodedata.normalize("NFKC", text)
+    text = re.sub(r"(?m)^[ \t]*\|(?:[ \t]*:?-{3,}:?[ \t]*\|)+[ \t]*$", "", text)
+    text = re.sub(r"<!--[^>]*-->|<br\s*/?>|(?m:^\s*#{1,6}\s+)", "", text)
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    return re.sub(r"[\s*_`|\\\u00ad]", "", text)
+
+
+def audit_window(ctx, output, ocr, check_cancel):
+    import pymupdf
+
+    digital = {p.number for p in output.pages if ctx.source_kind == "pdf"
+               and ctx.kinds.get(p.number) == "text" and not ctx.force_ocr
+               and p.number not in ocr}
+    with (pymupdf.open(ctx.path) if digital else nullcontext()) as pdf:
+        for p in output.pages:
+            check_cancel()
+            if p.number in digital:
+                page = pdf[p.number - 1]
+                lines = list(pdf_lines(page))
+                source = page.get_text()
+            else:
+                lines = ocr.get(p.number, [])
+                # Tesseract emits its plain text directly, with no layout pass.
+                source = "\n".join(line.text for line in lines)
+                if p.engine == "pymupdf" and p.status == "ok":
+                    source = p.raw_ocr if p.raw_ocr is not None else p.text
+                    p.raw_ocr = None
+                    lines = []
+            audit_page(p, source, lines, ctx)
+
+
+def audit_page(p, source, lines, ctx):
+    # Reading order can change across columns or table rows. Count multiplicity
+    # rather than charging a whole moved block as missing.
+    expected = Counter(normalize(source))
+    missing = expected - Counter(normalize(p.text))
+    p.audit = dict(source_chars=expected.total(), lost_chars=missing.total(), reasons=[],
+                   pleading_numbers_removed=0, running_lines_removed=0, bates=[])
+    p.audit["bates"] = labels(source, ctx.bates_prefix)
+    if p.status == "failed":
+        p.audit["reasons"].append("OCR or extraction failed")
+    if p.fallback:
+        p.audit["reasons"].append("Used fallback OCR")
+    if not ctx.keep_pleading_numbers:
+        remove_pleading(p, lines)
+    if ctx.strip_repeated_headers_footers:
+        p.audit["_bands"] = margin_candidates(p, lines, ctx.bates_prefix)
+    if p.engine == "docling":
+        if ctx.kinds.get(p.number) == "text" and not ctx.force_ocr:
+            if ctx.detect_headers:
+                p.audit["_headings"] = heading_sizes(p, lines)
+        else:
+            cells = noisy_cells(p.text)
+            if cells:
+                p.audit["reasons"].append("Unexpected OCR characters in numeric table cells: " + ", ".join(cells))
+    if p.number in ctx.untrusted:
+        p.audit["reason_codes"] = ["broken_font", "untrusted_digits"]
+        p.audit["reasons"].append("Unreliable PDF digit mapping. Check the OCR numbers against the original.")
+    if p.engine == "docling" and p.text and not source.strip():
+        p.audit["reasons"].append("Source text unavailable for comparison")
+
+
+def finish_audit(audit):
+    ratio = audit["lost_chars"] / max(1, audit["source_chars"])
+    audit["lost_ratio"] = ratio
+    if ratio >= LOSS_THRESHOLD:
+        audit["reasons"].append(f"About {ratio:.0%} of this page's text did not make it into the Markdown")
+    audit["needs_review"] = bool(audit["reasons"])
+    return audit
+
+
+def _plain(text):
+    return " ".join(re.sub(r"^#{1,6}\s+", "", text.strip()).replace("**", "").replace("\\_", "_").split())
+
+
+def labels(text, prefix=""):
+    """Use the volume index heuristic, preserving the stamp's separator here."""
+    from .pdf_engines import _BATES, _NOT_BATES
+
+    custom = re.compile(r"(?<![A-Za-z0-9])" + re.escape(prefix) + r"[ _-]?\d+(?!\d)") if prefix else None
+    found = {}
+    for line in text.splitlines():
+        line = _plain(line).replace("`", "")
+        matches = {m.start(): m.group() for m in _BATES.finditer(line)
+                   if not _NOT_BATES.intersection(re.split("[_-]", m.group(1)))
+                   and not re.search(r"\b(?:MRN|DOB|NPI|ACCT)[:# ]+\s*$", line[:m.start()])}
+        if custom:
+            matches.update({m.start(): m.group() for m in custom.finditer(line)})
+        for pos in sorted(matches):
+            found[matches[pos]] = None
+    return list(found)
+
+
+def _pleading(lines):
+    column = sorted((line for line in lines if line.left < .085 and line.right <= .105),
+                    key=lambda line: line.y)
+    if len(column) < 6 or column[0].y > .2 or column[-1].y < .8:
+        return set()
+    if any(line.text.strip() != str(n) for n, line in enumerate(column, 1)):
+        return set()
+    if all(max(coords) - min(coords) > .008 for coords in
+           ([line.left for line in column], [line.right for line in column])):
+        return set()
+    step = (column[-1].y - column[0].y) / (len(column) - 1)
+    if any(abs(b.y - a.y - step) > step * .2 for a, b in zip(column, column[1:])):
+        return set()
+    # Require a clear gutter, and reject possible row indices / ambiguous
+    # copies of the same number elsewhere on the sheet.
+    body = [line for line in lines if line.left >= .085]
+    numbers = {line.text for line in column}
+    gutter = max(c.right for c in column) + .035
+    if not body or any(line.left < gutter or line.text in numbers for line in body):
+        return set()
+    return numbers
+
+
+def _replace(page, edits):
+    """Edit disjoint ranges, keeping deferred Tier 0 heading offsets correct."""
+    pieces, last = [], 0
+    for start, end, replacement in sorted(edits):
+        pieces.extend((page.text[last:start], replacement))
+        last = end
+    pieces.append(page.text[last:])
+    page.text = "".join(pieces)
+    page.headers = [[offset + sum(len(s) - (b - a) for a, b, s in edits if b <= offset), size]
+                    for offset, size in page.headers if not any(a <= offset < b for a, b, _ in edits)]
+
+
+def _ranges(text):
+    offset = 0
+    for row in text.splitlines(keepends=True):
+        yield offset, offset + len(row), row
+        offset += len(row)
+
+
+def remove_pleading(page, lines):
+    numbers = _pleading(lines)
+    if not numbers or page.triage == "digital_complex" or any(
+            row.lstrip().startswith("|") for row in page.text.splitlines()):
+        return
+    matches = [(a, b, row.strip()) for a, b, row in _ranges(page.text) if row.strip() in numbers]
+    if len(matches) != len(numbers) or {v for _, _, v in matches} != numbers:
+        return
+    _replace(page, [(a, b, "") for a, b, _ in matches])
+    page.audit["pleading_numbers_removed"] = len(matches)
+    page.audit["source_chars"] -= sum(map(len, numbers))
+
+
+def margin_candidates(page, lines, prefix):
+    """Unique whole lines only, with source geometry. Never match by substring."""
+    source_counts = Counter(_plain(line.text) for line in lines)
+    emitted = Counter(_plain(row) for row in page.text.splitlines())
+    result = {}
+    for line in lines:
+        band = "top" if line.y <= .08 else "bottom" if line.y >= .92 else None
+        key = _plain(line.text)
+        if (band and key and source_counts[key] == emitted[key] == 1 and not key.startswith("|")
+                and not labels(key, prefix)):
+            result[key] = band
+    return result
+
+
+def repeated_lines(candidates):
+    """Intersect consecutive triples, including runs crossing a checkpoint boundary."""
+    remove = {}
+    for n, lines in candidates.items():
+        for key, band in lines.items():
+            if all(candidates.get(i, {}).get(key) == band for i in (n + 1, n + 2)):
+                for i in range(n, n + 3):
+                    remove.setdefault(i, set()).add(key)
+    return remove
+
+
+def noisy_cells(text):
+    found = []
+    for row_number, row in enumerate(text.splitlines(), 1):
+        if not row.strip().startswith("|") or row.count("|") < 2:
+            continue
+        for column, value in enumerate(row.strip().strip("|").split("|"), 1):
+            value = value.strip()
+            if not re.match(r"^[<>=~+()$€£−–\s-]*\d", value):
+                continue
+            if any(not ch.isascii() and not ch.isspace() and ch not in "€£¥°±×÷µμ²³≤≥–—−‰"
+                   for ch in value):
+                found.append(f"line {row_number}, column {column} ({value})")
+    return found
+
+
+def heading_sizes(page, lines):
+    sizes = {}
+    for line in lines:
+        if line.size:
+            sizes.setdefault(_plain(line.text), set()).add(line.size)
+    result = {}
+    for row in page.text.splitlines():
+        key = _plain(row)
+        if row.startswith("## ") and len(sizes.get(key, ())) == 1:
+            result[key] = next(iter(sizes[key]))
+    return result
+
+
+def finalize(run, windows, audits, sizes, check_cancel):
+    """Finish edits before PageSet assembly. Keep raw windows reusable on resume."""
+    from .pdf_engines import header_levels
+    from ..errors import ConversionFailed
+
+    remove = repeated_lines({n: a.pop("_bands", {}) for n, a in audits.items()})
+    headings = {n: a.pop("_headings", {}) for n, a in audits.items()}
+    sizes.update(size for mapping in headings.values() for size in mapping.values())
+    levels = header_levels(sizes)
+    # A single observed size gives no evidence of a hierarchy. Preserve ##.
+    changed = set(remove)
+    if len(sizes) > 1:
+        changed.update(n for n, mapping in headings.items() if mapping)
+    for start, stop in windows:
+        if changed.isdisjoint(range(start, stop + 1)):
+            continue
+        check_cancel()
+        name = run.window_name(start, stop)
+        loaded = run.load_window(name)
+        if loaded is None:
+            raise ConversionFailed("Page checkpoint unavailable during review")
+        for p in loaded[3]:
+            n = p.number
+            edits = []
+            for a, b, row in _ranges(p.text):
+                key = _plain(row)
+                if key in remove.get(n, ()):
+                    edits.append((a, b, ""))
+                    audits[n]["running_lines_removed"] += 1
+                    audits[n]["source_chars"] -= len(normalize(key))
+                elif len(sizes) > 1 and row.startswith("## ") and key in headings[n]:
+                    edits.append((a, a + 2, "#" * levels(headings[n][key])))
+            if edits:
+                _replace(p, edits)
+        run.save_final(name, loaded)
+    for audit in audits.values():
+        if audit:
+            finish_audit(audit)

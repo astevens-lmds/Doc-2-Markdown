@@ -46,7 +46,13 @@ class Pages(Model):
     end: int = Field(ge=1)
 
 
-class Convert(Document):
+class PageOptions(Model):
+    keep_pleading_numbers: bool = False
+    strip_repeated_headers_footers: bool = False
+    bates_prefix: str = Field(default="", pattern=r"^([A-Za-z][A-Za-z0-9_-]{0,31})?$")
+
+
+class Convert(Document, PageOptions):
     pages: Pages | None = None
     mode: Mode = "local_ocr"
     output: Output | None = None
@@ -55,7 +61,7 @@ class Convert(Document):
     wait_seconds: float = Field(default=45, ge=0, le=45)
 
 
-class Folder(Model):
+class Folder(PageOptions):
     folder: Name
     output_dir: Name | None = None
     mode: Mode = "local_ocr"
@@ -176,7 +182,34 @@ class Markdown(Model):
     volume_set: VolumeSet | None = None
 
 
+class TrustSummary(Model):
+    source_chars: int
+    lost_chars: int
+    lost_ratio: float
+    pages_with_loss: int
+    pleading_numbers_removed: int
+    running_lines_removed: int
+    first_bates: str | None = None
+    last_bates: str | None = None
+
+
+class PageDetail(Model):
+    number: int
+    status: str
+    source_chars: int
+    lost_chars: int
+    lost_ratio: float
+    pleading_numbers_removed: int
+    running_lines_removed: int
+    bates: list[str]
+    needs_review: bool
+    reasons: list[str]
+    reason_codes: list[str]
+
+
 class FileResult(Model):
+    trust_summary: TrustSummary | None = None
+    page_details: list[PageDetail] = []
     file_index: int
     source_id: str
     status: Literal["ok", "partial", "error", "skipped", "pending"]
@@ -215,6 +248,7 @@ class Summary(Handle):
 
 
 class Job(Summary):
+    trust_summary: TrustSummary | None = None
     files: list[FileResult] = []
     next_offset: int | None = None
     resource_uri: str | None = None

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.3.0a1] - 2027-01-01 — Page review and legal records
+
+- Compare each page with its source text or raw OCR. Report losses, intentional removals and Bates ranges in CLI JSON, MCP jobs and web review. Flag losses of at least 2%.
+- Route unreliable PDF digit mappings to local OCR. Flag unexpected characters in numeric OCR table cells without guessing corrections.
+- Remove verified pleading line numbers by default. Add controls to preserve them and to strip repeated headers and footers while protecting Bates labels. Run these edits before page assembly.
+- Rank digital Docling headings by font size when reliable. Retain existing scan and single-size headings.
+- Include concurrent model startup in estimates. Web preflight switches to the single-worker estimate with **Use less memory**. Calibrated on 40- and 300-page synthetic scans on Apple Silicon.
+
 ## [3.2.0a2] - 2026-12-31 — Phase 3b: per-page triage, preprocessing, Docling as default OCR (alpha)
 
 Clean digital pages (`digital_clean`) remain byte-identical to 3.2.0a1 / 3.1.0a1. Scanned and complex pages now use deterministic local preprocessing and Tier 1 Docling (Heron layout + TableFormer + Apple Vision `ocrmac` on macOS / Tesseract elsewhere).
