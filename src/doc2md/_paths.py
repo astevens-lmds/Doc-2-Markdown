@@ -30,7 +30,10 @@ def is_appledouble(name, dir_fd=None):
         return False
     try:
         import stat as _stat
-        if not _stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        # Checked on the open descriptor: a link added after any earlier path check
+        # still stops the read.
+        if not _stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             return False
         return os.read(fd, 4) == APPLEDOUBLE_MAGIC
     except OSError:

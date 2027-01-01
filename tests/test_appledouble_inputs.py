@@ -76,3 +76,9 @@ def test_mcp_never_reads_a_hard_linked_candidate(tmp_path, monkeypatch):
                                            max_files=100))
     assert "._record.pdf" not in seen
     assert sum(1 for i in spec["items"] if i.get("skip")) == 1
+
+
+def test_detector_never_reads_a_hard_linked_file(tmp_path):
+    inputs = _folder(tmp_path)
+    os.link(inputs / "._record.pdf", tmp_path / "other")
+    assert not is_appledouble(inputs / "._record.pdf")
