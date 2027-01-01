@@ -858,6 +858,9 @@ def _set_job(job_id, durable=False, unique_filename_stem=None, review_source=Non
         # Preserve the resumable input until commit, then move it before readers see done.
         if review_source is not None:
             state["has_source_preview"] = _keep_review_source(review_source, TEMP_DIR / job_id)
+            if not state["has_source_preview"]:
+                # Keep the completed conversion even when the optional preview failed.
+                _save_job(state)
         _JOBS[job_id] = state
 
 

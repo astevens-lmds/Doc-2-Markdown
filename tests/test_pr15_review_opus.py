@@ -4,6 +4,7 @@ Untrusted document text must stay inert in every web output, new endpoints must 
 inside their job or the allowlist, and a page re-run must keep output and record consistent.
 """
 import io
+import json
 import os
 import threading
 import zipfile
@@ -216,6 +217,23 @@ def test_folder_scan_skips_links_hardlinks_appledouble_and_hidden(web, tmp_path)
     assert zipped.status_code == 200
     with zipfile.ZipFile(io.BytesIO(zipped.data)) as bundle:
         assert sorted(bundle.namelist()) == ["a.md", "b.md"]
+
+
+def test_preview_move_failure_is_persisted(web, tmp_path, monkeypatch):
+    replace = os.replace
+
+    def fail_preview(source, dest):
+        if Path(dest).name == app.REVIEW_SOURCE_NAME:
+            raise OSError("preview unavailable")
+        return replace(source, dest)
+
+    monkeypatch.setattr(app.os, "replace", fail_preview)
+    allow(web, tmp_path)
+    job = by_path(web, hostile_pdf(tmp_path / "preview.pdf", pages=1)).json["job_id"]
+    assert settled(web, job)["status"] == "done"
+    assert app._get_job(job)["has_source_preview"] is False
+    saved = json.loads((app.TEMP_DIR / job / "job.json").read_text())
+    assert saved["status"] == "done" and saved["has_source_preview"] is False
 
 
 def test_page_image_and_pages_confined_to_job(web, tmp_path, monkeypatch):
