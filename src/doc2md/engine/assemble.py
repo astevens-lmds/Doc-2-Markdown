@@ -63,6 +63,8 @@ class Volume:
     last: int
     count: int
     bates: Optional[tuple] = None   # (first label, last label)
+    pages_with_bates: int = 0
+    bates_range_incomplete: bool = False
 
     @property
     def pages_label(self):
@@ -214,8 +216,10 @@ class PageSet:
         for index in range(0, len(pages), split_pages):
             chunk = pages[index:index + split_pages]
             labels = [self.bates[n] for n in chunk if n in self.bates]
+            incomplete = bool(labels and (chunk[0] not in self.bates or chunk[-1] not in self.bates))
             result.append(Volume(number=len(result) + 1, first=chunk[0], last=chunk[-1], count=len(chunk),
-                                 bates=(labels[0], labels[-1]) if labels else None))
+                                 bates=(labels[0], labels[-1]) if labels else None,
+                                 pages_with_bates=len(labels), bates_range_incomplete=incomplete))
         return result
 
     def counts(self) -> dict:
@@ -231,11 +235,14 @@ class PageSet:
         lines = [f"# Index: {self.source_name}", "",
                  f"Pages: {self.page_count}. Volumes: {len(volumes)} of up to {split_pages} pages each.",
                  "Each volume keeps the original page numbers in its `[[PAGE_START: n]]` markers.", "",
-                 "| Volume | File | Pages | Page count | Bates range (detected) |",
-                 "| --- | --- | --- | --- | --- |"]
+                 "| Volume | File | Pages | Page count | Bates range (detected) | Coverage |",
+                 "| --- | --- | --- | --- | --- | --- |"]
         for volume, name in zip(volumes, names):
             bates = f"{volume.bates[0]}–{volume.bates[1]}" if volume.bates else "—"
-            lines.append(f"| {volume.number} | {name} | {volume.pages_label} | {volume.count} | {bates} |")
+            if volume.bates_range_incomplete:
+                bates += " (incomplete)"
+            coverage = f"detected on {volume.pages_with_bates} of {volume.count} pages"
+            lines.append(f"| {volume.number} | {name} | {volume.pages_label} | {volume.count} | {bates} | {coverage} |")
         lines += ["", "## Page accounting", "",
                   f"ok {counts['ok']}, blank {counts['blank']}, failed {counts['failed']}, "
                   f"skipped {counts['skipped']} (total {sum(counts.values())})."]

@@ -190,6 +190,9 @@ class TrustSummary(Model):
     pages_with_loss: int
     pleading_numbers_removed: int
     running_lines_removed: int
+    pages_with_bates: int = 0
+    bates_total_pages: int = 0
+    bates_range_incomplete: bool = False
     first_bates: str | None = None
     last_bates: str | None = None
 

@@ -196,10 +196,14 @@ class ConversionResult:
     def trust_summary(self) -> dict:
         totals = {key: sum(getattr(p, key) for p in self.pages)
                   for key in ("source_chars", "lost_chars", "lost_digits", "pleading_numbers_removed", "running_lines_removed")}
-        labels = [label for page in self.pages for label in page.bates]
+        selected = [p for p in self.pages if p.status != "skipped"]
+        labeled = [p for p in selected if p.bates]
         return dict(**totals, lost_ratio=totals["lost_chars"] / max(1, totals["source_chars"]),
                     pages_with_loss=sum(bool(p.lost_chars) for p in self.pages),
-                    first_bates=labels[0] if labels else None, last_bates=labels[-1] if labels else None)
+                    pages_with_bates=len(labeled), bates_total_pages=len(selected),
+                    bates_range_incomplete=bool(labeled and (not selected[0].bates or not selected[-1].bates)),
+                    first_bates=labeled[0].bates[0] if labeled else None,
+                    last_bates=labeled[-1].bates[-1] if labeled else None)
 
     def to_dict(self, include_markdown: bool = True) -> dict:
         pages_data = []

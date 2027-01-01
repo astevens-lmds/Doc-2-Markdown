@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import re
 import threading
+from collections import Counter, defaultdict
 
 from .docling_engine import DoclingEngine
 from .model import PageResult, WindowContext, WindowOutput, ocr_failed
@@ -59,15 +60,23 @@ _NOT_BATES = {"MRN", "DOB", "PAGE", "PG", "ZIP", "FAX", "TEL", "PHONE", "ACCT", 
               "SSN", "CLAIM", "CASE", "INV", "INVOICE", "PO", "REF", "ICD", "CPT", "NDC", "RX", "LOT", "NO",
               "DATE", "TIME", "ORDER", "VISIT", "ENC", "FIN", "CSN", "HAR", "EXT", "ACCESSION", "SPECIMEN", "SPEC", "ACCN", "ACC", "SAMPLE"}
 _RECORD_PREFIX = re.compile(
-    r"\b(?:(?:accession|specimen|sample|accn)(?:\s+(?:no\.?|number|id))?|mrn|dob|npi|acct)[\s:#-]*$", re.I)
+    r"\b(?:accession|specimen|sample|accn|mrn|dob|npi|acct|lab\s+ref|encounter|report|(?<!protective )order)"
+    r"(?:\s+(?:no\.?|number|id))?[\s:#-]*$", re.I)
 _RANGE_JOIN = re.compile(r"\s*(?:through|to|[-–—])\s*", re.I)
-_CITATION = re.compile(r"\b(?:see|source|record at|exhibit|ex\.|cited at|refer to)\s*[:#]?\s*$", re.I)
+_CITATION = re.compile(
+    r"\b(?:see(?: .+ at)?|source|record at|exhibit|ex\.|cited at|refer to|enclosures?)\s*[:#]?\s*$", re.I)
 _STAMP_COMPANION = re.compile(
     r"page\s+\d+(?:\s+of\s+\d+)?|bates(?:\s+no\.?)?|(?:highly\s+)?confidential(?:ity)?"
     r"|attorneys?['’]?\s+eyes\s+only|subject\s+to\s+(?:a\s+)?protective\s+order|protective\s+order"
     r"|(?:produced|electronically\s+signed)\s+by\s+[\w.,'’& -]+|production"
-    r"|(?:printed\s+(?:on\s+)?)?\d{1,2}/\d{1,2}/\d{4}(?:\s+at\s+\d{1,2}:\d{2}(?:\s+[ap]m)?)?"
+    r"|(?:printed\s+(?:on\s+)?|print\s+date:\s*)?\d{1,2}/\d{1,2}/\d{2}(?:\d{2})?(?:\s+(?:at\s+)?\d{1,2}:\d{2}(?:\s+[ap]m)?)?"
     r"|[\w.-]+\.(?:pdf|tiff?|docx?)|[-–—|:#]", re.I)
+
+
+# Restrict extra run-final companions to recognizable facility or caption text.
+_FOOTER_TITLE = re.compile(
+    r"[\w.'’& -]+(?:hospital|clinic|medical (?:center|records))"
+    r"|[\w.'’& -]+ v\.? [\w.'’& -]+,? (?:case )?no\.? [\w-]+", re.I)
 
 
 def stamp_matches(line):
@@ -85,7 +94,10 @@ def stamp_matches(line):
         if _CITATION.search(before) or before.endswith(("(", "[", ",")) or after.startswith((")", "]", ",", ";")):
             continue
         period = after == "."
-        if _STAMP_COMPANION.sub("", before).strip() or (not period and _STAMP_COMPANION.sub("", after).strip()):
+        if not period and _STAMP_COMPANION.sub("", after).strip():
+            continue
+        if _STAMP_COMPANION.sub("", before).strip() and not (
+                not after and line[:match.start()].endswith("  ") and _FOOTER_TITLE.fullmatch(before)):
             continue
         yield match[0].replace(" ", ""), match.start(), period
 
@@ -105,39 +117,31 @@ def _bates_parts(label):
 
 
 def consistent_bates(labels: dict, pages: int) -> dict:
-    """Keep only one consistent Bates series: ``{page: label}`` -> the labels that share the
-    most common prefix and digit width and whose numbers rise with the page order.
-
-    A lone label in a multi-page selection is dropped: one match is more likely a
-    record number than a Bates stamp.
-    """
-    import bisect
-    series = {}
-    for number, label in labels.items():
+    """Require independent evidence for every reported offset, including endpoints."""
+    counts = Counter(labels.values())
+    series = defaultdict(list)
+    for number, label in sorted(labels.items()):
         parts = _bates_parts(label)
-        if parts is not None:
-            series.setdefault(parts[:2], []).append((number, parts[2]))
-    if not series:
+        if parts and counts[label] == 1:
+            series[parts[:2]].append((number, parts[2]))
+
+    runs = []
+    for items in series.values():
+        offsets = Counter(value - n for n, value in items)
+        supported = [(n, value) for n, value in items if pages == 1 or offsets[value - n] >= 2]
+        # A slip sheet can shift the offset. Keep both corroborated sections if
+        # they still advance in order. For conflicting runs require a clear winner.
+        if any(not 1 <= b - a <= m - n for (n, a), (m, b) in zip(supported, supported[1:])):
+            best, second = offsets.most_common(2)
+            if best[1] == second[1]:
+                continue
+            supported = [(n, v) for n, v in supported if v - n == best[0]]
+        if supported:
+            runs.append(supported)
+    runs.sort(key=len, reverse=True)
+    if not runs or (len(runs) > 1 and len(runs[0]) == len(runs[1])):
         return {}
-    best = max(series.values(), key=lambda items: (len(items), -min(n for n, _ in items)))
-    best.sort()
-    # Longest strictly increasing run of Bates numbers in page order.
-    tails, tail_index, previous = [], [], [None] * len(best)
-    for i, (_, value) in enumerate(best):
-        at = bisect.bisect_left(tails, value)
-        if at == len(tails):
-            tails.append(value)
-            tail_index.append(i)
-        else:
-            tails[at], tail_index[at] = value, i
-        previous[i] = tail_index[at - 1] if at else None
-    keep, i = [], tail_index[-1]
-    while i is not None:
-        keep.append(best[i][0])
-        i = previous[i]
-    if len(keep) < 2 and pages > 1:
-        return {}
-    return {number: labels[number] for number in sorted(keep)}
+    return {n: labels[n] for n, _ in runs[0]}
 
 
 # --- triage -------------------------------------------------------------------------------

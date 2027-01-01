@@ -50,19 +50,27 @@ def _position(parts, offset):
     raise ValueError("Offset outside source line")
 
 
-def pdf_lines(page):
-    width, height = page.cropbox.width, page.cropbox.height
+def pdf_lines(page, *, display=False):
+    import pymupdf
+
+    box = page.rect if display else page.cropbox
+    width, height = box.width, box.height
+    matrix = page.rotation_matrix if display else None
+
+    def bounds(item):
+        return pymupdf.Rect(item["bbox"]) * matrix if display else item["bbox"]
+
     # Do not decode images for text geometry.
     for block in page.get_text("dict", flags=0)["blocks"]:
         for line in block.get("lines", ()):
             spans = line["spans"]
             text = "".join(s["text"] for s in spans)
             if text.strip():
-                x0, y0, x1, y1 = line["bbox"]
+                x0, y0, x1, y1 = bounds(line)
                 parts = []
                 if len(spans) > 1:
                     for span in spans:
-                        left, top, right, bottom = span["bbox"]
+                        left, top, right, bottom = bounds(span)
                         parts.append(Line(span["text"], left / width, right / width, (top + bottom) / (2 * height)))
                 yield Line(text.strip(), x0 / width, x1 / width, (y0 + y1) / (2 * height),
                            int(max(s["size"] for s in spans)), tuple(parts))
@@ -82,40 +90,65 @@ def _band(y):
     return "top" if y <= .08 else "bottom" if y >= .92 else None
 
 
+def _stamp_band(y):
+    # Text is measured at its centre, a few points above the printed baseline.
+    return "top" if y <= .12 else "bottom" if y >= .875 else None
+
+
 def _margin_rows(lines):
-    """Keep nearby OCR words together so a separate 'Specimen No.' or 'See' still qualifies the ID."""
-    margin = sorted((line for line in lines if any(_band(s.y) for s in line.spans or (line,))),
+    """Group nearby words, retaining context across column gaps and wrapped lines."""
+    margin = sorted((line for line in lines if any(_stamp_band(s.y) for s in line.spans or (line,))),
                     key=lambda line: line.y)
     i = 0
+    recent = []
     while i < len(margin):
         start = i
         while i < len(margin) and margin[i].y - margin[start].y <= .005:
             i += 1
-        parts = []
+        row = []
         for line in sorted(margin[start:i], key=lambda line: line.left):
-            if parts and line.left - parts[-1].right > .025:
-                yield parts
-                parts = []
+            if not row or line.left - row[-1][-1].right > .025:
+                row.append([])
+            parts = row[-1]
             if parts:
                 parts.append(Line(" ", parts[-1].right, line.left, line.y))
             parts.extend(line.spans or (line,))
-        yield parts
+        # Forms often have staggered baselines in adjacent columns. Look for
+        # the nearest row above this field, even if another column intervenes.
+        recent = [cell for cell in recent if margin[start].y - cell.y <= .035]
+        left = []
+        for parts in row:
+            x = parts[0].left
+            above = next((cell.text for cell in reversed(recent)
+                          if cell.left - .02 <= x <= cell.right + .02), "")
+            source = "".join(s.text for s in parts)
+            yield parts, source, (*left, above), above
+            left.append(source)
+        recent.extend(Line(text, parts[0].left, parts[-1].right, parts[0].y)
+                      for parts, text in zip(row, left))
 
 
 def _stamps(text, lines):
-    from .pdf_engines import find_bates, stamp_matches
+    from .pdf_engines import _BATES, _CITATION, _RECORD_PREFIX, find_bates, stamp_matches
 
     if not lines:
         label = find_bates(text)
         return [(label, None, None, False)] if label else []
     found = []
-    for parts in _margin_rows(lines):
-        source = "".join(s.text for s in parts)
+    for parts, source, context, above in _margin_rows(lines):
+        if any(_RECORD_PREFIX.search(t) or _CITATION.search(t) for t in context):
+            continue
+        # A list can wrap a range onto a single final reference. A lone
+        # identifier above may instead be a record field next to a real stamp.
+        if len(_BATES.findall(above)) > 1:
+            continue
         for label, offset, period in stamp_matches(source):
             x, y = _position(parts, offset)
-            band = _band(y)
-            if band:
-                found.append((label, band, x, period))
+            band = _stamp_band(y)
+            # In the wider band only isolated, independently corroborated stamps qualify.
+            inner = not _band(y)
+            if band and (not inner or source.strip().replace(" ", "") == label):
+                found.append((label, band, x, period or inner))
     return found
 
 
@@ -124,27 +157,34 @@ def validated_bates(audits, pages):
     from .pdf_engines import _bates_parts, consistent_bates
 
     candidates = {n: audit.pop("_stamps") for n, audit in audits.items() if "_stamps" in audit}
+    occurrences = Counter(label for stamps in candidates.values() for label in {s[0] for s in stamps})
+
+    def placement(n, label, band):
+        prefix, width, value = _bates_parts(label)
+        return prefix, width, value - n, band
+
     placements = defaultdict(list)
-    for stamps in candidates.values():
+    for n, stamps in candidates.items():
         for label, band, x, _ in stamps:
-            if band:
-                placements[_bates_parts(label)[:2], band].append(x)
+            if band and occurrences[label] == 1:
+                placements[placement(n, label, band)].append(x)
     for positions in placements.values():
         positions.sort()
 
     labels = {}
     for n, stamps in candidates.items():
         scores = {}
-        for label, band, x, period in stamps:
-            if not period and len(stamps) == 1:
+        stamps = [stamp for stamp in stamps if occurrences[stamp[0]] == 1]
+        for label, band, x, needs_support in stamps:
+            if not needs_support and len(stamps) == 1:
                 labels[n] = label
                 continue
-            # Require the same series in the same margin on another page.
-            series = _bates_parts(label)[:2]
-            positions = placements[series, band]
+            # Compare against other pages in the same column, margin and numbering sequence.
+            key = placement(n, label, band)
+            positions = placements[key]
             left, right = x - _STAMP_X_TOLERANCE, x + _STAMP_X_TOLERANCE
             same_page = sum(1 for other, side, pos, _ in stamps
-                            if side == band and left <= pos <= right and _bates_parts(other)[:2] == series)
+                            if side == band and left <= pos <= right and placement(n, other, side) == key)
             support = bisect_right(positions, right) - bisect_left(positions, left) - same_page
             if support > 0:
                 scores[label] = max(scores.get(label, 0), support)
@@ -153,7 +193,13 @@ def validated_bates(audits, pages):
             winners = [label for label, score in scores.items() if score == best]
             if len(winners) == 1:
                 labels[n] = winners[0]
-    return consistent_bates(labels, pages)
+    validated = consistent_bates(labels, pages)
+    for n in candidates.keys() - validated.keys():
+        audit = audits[n]
+        audit.setdefault("reason_codes", []).append("unconfirmed_bates")
+        audit.setdefault("reasons", []).append("Possible Bates stamp could not be confirmed. Check the original.")
+        audit["needs_review"] = True
+    return validated
 
 
 def normalize(text):
@@ -190,7 +236,11 @@ def audit_window(ctx, output, ocr, check_cancel):
             if p.status == "ok":
                 # Even after a layout fallback, prefer available recognition
                 # geometry. It must never drive edits to the fallback text.
-                stamps = _stamps(p.text, ocr.get(p.number) or lines)
+                stamp_lines = ocr.get(p.number) or lines
+                if p.number in digital and page.rotation:
+                    # Only stamps use display coordinates. Layout edits use the original PDF axes.
+                    stamp_lines = list(pdf_lines(page, display=True))
+                stamps = _stamps(p.text, stamp_lines)
                 if stamps:
                     p.audit["_stamps"] = stamps
 

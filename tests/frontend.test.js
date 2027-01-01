@@ -260,17 +260,19 @@ test('review header matches queue status and zoom has a single Fit control', asy
             json: async () => [{
                 job_id: jobId, status: 'done', input_name: 'redacted.pdf', filename: 'redacted.md',
                 needs_review_count: 1, screen_findings: { warning_count: 1, summary: { POSSIBLE_FAILED_REDACTION: [1] }, warnings: [{ code: 'POSSIBLE_FAILED_REDACTION', page: 1 }] },
-                accounting: '1 pages: ok 1, blank 0, failed 0, skipped 0',
+                accounting: '2 pages: ok 1, blank 1, failed 0, skipped 0',
             }],
         };
         if (url === `/api/jobs/${jobId}/pages`) return {
             ok: true,
             json: async () => ({
-                job_id: jobId, filename: 'redacted.pdf', status: 'done', total_pages: 1,
-                trust_summary: { lost_chars: 12, first_bates: 'LMDS-000123', last_bates: 'LMDS-000123' },
-                has_source_preview: true, accounting: '1 pages: ok 1, blank 0, failed 0, skipped 0',
+                job_id: jobId, filename: 'redacted.pdf', status: 'done', total_pages: 2,
+                trust_summary: { lost_chars: 12, first_bates: 'LMDS-000123', last_bates: 'LMDS-000123',
+                    pages_with_bates: 1, bates_total_pages: 2, bates_range_incomplete: true },
+                has_source_preview: true, accounting: '2 pages: ok 1, blank 1, failed 0, skipped 0',
                 screen_findings: { warning_count: 1, summary: { POSSIBLE_FAILED_REDACTION: [1] }, warnings: [{ code: 'POSSIBLE_FAILED_REDACTION', page: 1 }] },
-                page_details: [{ number: 1, status: 'ok', needs_review: true, reasons: ['Possible failed redaction'], reason_codes: ['ocr_numeric_cells'] }],
+                page_details: [{ number: 1, status: 'ok', needs_review: true, reasons: ['Possible failed redaction'], reason_codes: ['ocr_numeric_cells'] },
+                    { number: 2, status: 'blank' }],
             }),
         };
         if (url.startsWith(`/api/jobs/${jobId}/pages?page=1`)) return {
@@ -289,8 +291,8 @@ test('review header matches queue status and zoom has a single Fit control', asy
                     job: {
                         job_id: jobId, status: 'partial', input_name: 'redacted.pdf', filename: 'redacted.md',
                         failed_pages: [1], needs_review_count: 1,
-                        accounting: '1 pages: ok 0, blank 0, failed 1, skipped 0 (failed: 1)',
-                        page_details: [{ number: 1, status: 'failed', needs_review: true }],
+                        accounting: '2 pages: ok 0, blank 1, failed 1, skipped 0 (failed: 1)',
+                        page_details: [{ number: 1, status: 'failed', needs_review: true }, { number: 2, status: 'blank' }],
                     },
                 }),
             };
@@ -323,6 +325,7 @@ test('review header matches queue status and zoom has a single Fit control', asy
 
     assert.match(get('review-accounting').textContent, /12 missing characters/);
     assert.match(get('review-accounting').textContent, /Bates LMDS-000123/);
+    assert.match(get('review-accounting').textContent, /\(incomplete\), detected on 1 of 2 pages/);
     assert.deepEqual(get('review-page-badges').children.map(el => el.textContent), ['LMDS-000123']);
     assert.match(get('review-ocr-banner').textContent, /unreliable on 1 page\./);
     assert.ok(!get('review-ocr-banner').classList.contains('hidden'));

@@ -10,8 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [3.3.0a1] - 2027-01-01 — Page review and legal records
 
 - Compare each page with its source text or raw OCR, accounting for list bullets and HTML entities. Report missing characters and digits in CLI JSON, MCP jobs and web review. Flag losses of at least 2%, two missing digits, or a missing digit next to `$`, `/`, `.` or `%`.
-- Use PDF spans and OCR cells in the top and bottom 8% of each page to identify Bates stamps, including stamps merged with a footer in Markdown. Require consistent placement across pages for ambiguous labels. Exclude citations and accession, specimen and sample identifiers. Page labels, document ranges and volume indexes share one validated series.
-- Make the PDF preview available before the web app reports a job as done or partial.
+- Detect Bates stamps in displayed page margins, including rotated text layers and stamps sharing a line with a print date, facility name or case caption. For isolated stamps between 8% and about 12% from the page edge, require matching placement and numbering on another page.
+- Exclude repeated identifiers, record fields split across columns or rows, and margin citations. Flag unconfirmed stamps for review and report how many selected pages have a validated label. Mark ranges incomplete in web review, job summaries and volume indexes when either endpoint is missing.
+- Make the PDF preview available before the web app reports a job as done or partial. Keep the saved preview status accurate if the file move fails.
 - Flag a page when 15 or more characters, or 8 or more including a digit, are lost even below the 2% ratio, so a short dropped dose or allergy line on a dense page is caught.
 - Route unreliable PDF digit mappings to local OCR. Flag unexpected characters in numeric OCR table cells and show the number of affected pages in web review. Cells are never auto-corrected.
 - Remove verified pleading line numbers by default with an option to retain them. Opt-in margin cleanup keeps the first copy in each run and protects dates, patient identifiers, confidentiality and protective order legends, and possible stamps. Flag each affected page with its removal count before assembly.

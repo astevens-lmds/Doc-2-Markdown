@@ -1274,8 +1274,11 @@ function initDoc2MdApp() {
         if (summary?.running_lines_removed) accounting.push(`${summary.running_lines_removed} margin lines removed`);
         if (summary?.first_bates) {
             const last = summary.last_bates;
-            accounting.push(last && last !== summary.first_bates
-                ? `Bates ${summary.first_bates} – ${last}` : `Bates ${summary.first_bates}`);
+            const range = last && last !== summary.first_bates
+                ? `Bates ${summary.first_bates} – ${last}` : `Bates ${summary.first_bates}`;
+            const coverage = summary.bates_total_pages
+                ? `, detected on ${summary.pages_with_bates} of ${summary.bates_total_pages} pages` : '';
+            accounting.push(range + (summary.bates_range_incomplete ? ' (incomplete)' : '') + coverage);
         }
         $('review-accounting').textContent = accounting.filter(Boolean).join(' · ');
         $('btn-review-volumes').classList.toggle('hidden', !(job.volumes && job.volumes.length));

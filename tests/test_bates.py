@@ -188,3 +188,133 @@ def test_competing_labels_in_one_cell_use_individual_positions():
         cell = trust.Line(text, .1, .1 + len(text) * .01, .96)
         audits[n] = {"_stamps": trust._stamps(text, [cell])}
     assert trust.validated_bates(audits, 3) == {n: f"DEF-{n:06d}" for n in range(1, 4)}
+
+
+def test_display_stamps_on_rotated_cropped_text_layers(tmp_path):
+    def draw(page, n):
+        page.set_cropbox(pymupdf.Rect(21, 17, 589, 761))
+        rotation = (90, 0, 180, 270)[n - 1]
+        page.set_rotation(rotation)
+        origin = (page.rect.br - pymupdf.Point(128, 24)) * page.derotation_matrix
+        page.insert_text(origin, f"PROD-{n:06d}", rotate=rotation, fontsize=11)
+
+    _check(_document(tmp_path / "mixed.pdf", 4, draw), [f"PROD-{n:06d}" for n in range(1, 5)])
+
+
+@pytest.mark.parametrize("kind", ["digital", "scan"])
+@pytest.mark.parametrize("stamped", [True, False])
+def test_separate_record_fields(tmp_path, monkeypatch, kind, stamped):
+    if kind == "scan":
+        _require_docling_models(monkeypatch)
+
+    def draw(page, n):
+        # Labels and values are independent text objects, as in a form or lab grid.
+        page.insert_text((45, 27), "MRN:", fontsize=10)
+        page.insert_text((130, 27), "E00123456", fontsize=10)
+        page.insert_text((45, 50), "Order", fontsize=10)
+        page.insert_text((130, 50), f"ORD{8000 + n:07d}", fontsize=10)
+        page.insert_text((263, 30), "Accession #:", fontsize=10)
+        page.insert_text((359, 30), f"S2025{n:06d}", fontsize=10)
+        page.insert_text((480, 25), "Accession", fontsize=9)
+        page.insert_text((480, 42), f"SP{2025000 + n}", fontsize=10)
+        if stamped:
+            page.insert_text((445, 765), f"LMDS-{n:06d}", fontsize=12)
+
+    expected = [f"LMDS-{n:06d}" if stamped else None for n in range(1, 5)]
+    _check(_document(tmp_path / "fields.pdf", 4, draw, kind), expected, docling=kind == "scan")
+
+
+@pytest.mark.parametrize("qualifier", ["MRN:", "Accession #:", "Order", "Lab Ref", "Report ID:",
+                                       "Specimen:", "Encounter", "See", "Source:"])
+@pytest.mark.parametrize("below", [False, True])
+def test_qualifier_excludes_even_a_unique_rising_series(tmp_path, qualifier, below):
+    def draw(page, n):
+        page.insert_text((430 if below else 320, 26), qualifier, fontsize=10)
+        page.insert_text((430, 43 if below else 26), f"S2025{n:06d}", fontsize=10)
+
+    _check(_document(tmp_path / "unstamped.pdf", 3, draw), [None] * 3)
+
+
+def test_run_final_stamps(tmp_path):
+    titles = ["Print Date: 02/03/2026", "Printed on 2/3/26 14:50", "North Hospital Medical Records",
+              "Parker v. Smith, No. 26-012"]
+
+    def draw(page, n):
+        page.insert_text((118, 766), f"{titles[n - 1]}  MED-{700 + n:06d}", fontsize=10)
+
+    _check(_document(tmp_path / "titles.pdf", 4, draw), [f"MED-{701 + i:06d}" for i in range(4)])
+    assert find_bates("See  LMDS-000441") is None
+
+
+def test_wider_band_requires_isolation_and_cross_page_support(tmp_path):
+    def draw(page, n):
+        page.insert_text((418, 792 * (.88 + .015 * (n - 1))), f"ABC{n:07d}", fontsize=10)
+        page.insert_text((60, 773), "Printed by County Clinic", fontsize=10)
+
+    _check(_document(tmp_path / "inset.pdf", 3, draw), [f"ABC{n:07d}" for n in range(1, 4)])
+    _check(_document(tmp_path / "inset-single.pdf", 1, draw), [None])
+
+
+@pytest.mark.parametrize("text", ["See Exhibit B at", "Enclosures:", "Records show the event. See record at"])
+def test_wrapped_margin_citations_even_if_consecutive(tmp_path, text):
+    def draw(page, n):
+        page.insert_text((44, 734), text, fontsize=9)
+        page.insert_text((44, 747), f"LMDS-{500 + n:06d}", fontsize=9)
+
+    _check(_document(tmp_path / "citations.pdf", 4, draw), [None] * 4)
+
+
+def test_repeated_ids_and_nonunit_steps_cannot_displace_stamps(tmp_path):
+    def draw(page, n):
+        page.insert_text((386, 28), "E00123456")
+        page.insert_text((386, 49), f"REFX{10000 + 17 * n}")
+        page.insert_text((386, 761), f"LMDS-{n:06d}")
+
+    _check(_document(tmp_path / "ids.pdf", 4, draw), [f"LMDS-{n:06d}" for n in range(1, 5)])
+    _check(_document(tmp_path / "duplicates.pdf", 4,
+                     lambda p, n: p.insert_text((386, 28), f"LMDS-{[1, 2, 2, 4][n - 1]:06d}")),
+           ["LMDS-000001", None, None, "LMDS-000004"])
+
+
+def test_increasing_digit_errors_drop_and_flag_both_ends_of_selection(tmp_path):
+    def draw(page, n):
+        number = {2: 12, 6: 806}.get(n, 100 + n)
+        page.insert_text((380, 760), f"LMDS-{number:06d}")
+
+    path = _document(tmp_path / "misread.pdf", 7, draw)
+    result = doc2md.convert(path, doc2md.ConvertOptions(page_range=(2, 6)))
+    try:
+        assert result.body.bates == {n: f"LMDS-{100 + n:06d}" for n in (3, 4, 5)}
+        for page in (result.pages[1], result.pages[5]):
+            assert page.needs_review and "unconfirmed_bates" in page.reason_codes
+            assert not page.bates
+        summary = result.trust_summary()
+        assert (summary["pages_with_bates"], summary["bates_total_pages"]) == (3, 5)
+        assert summary["bates_range_incomplete"] is True
+        assert (summary["first_bates"], summary["last_bates"]) == ("LMDS-000103", "LMDS-000105")
+        index = result.body.index_markdown(result.body.volumes(5), ["records.md"], 5)
+        assert "LMDS-000103–LMDS-000105 (incomplete)" in index
+        assert "detected on 3 of 5 pages" in index
+    finally:
+        result.release()
+    result = doc2md.convert(path, doc2md.ConvertOptions(page_range=(3, 5)))
+    try:
+        assert result.trust_summary()["bates_total_pages"] == 3
+        assert not result.trust_summary()["bates_range_incomplete"]
+    finally:
+        result.release()
+
+
+def test_identifiers_stacked_above_true_footer(tmp_path):
+    def draw(page, n):
+        page.insert_text((405, 746), "MRN: E00123456", fontsize=10)
+        page.insert_text((405, 761), f"LMDS-{n:06d}", fontsize=10)
+
+    _check(_document(tmp_path / "stacked.pdf", 3, draw), [f"LMDS-{n:06d}" for n in range(1, 4)])
+
+
+def test_competing_offsets_need_a_clear_winner(tmp_path):
+    def draw(page, n):
+        page.insert_text((405, 761), f"LMDS-{n if n <= 2 else 7000 + n:06d}")
+
+    _check(_document(tmp_path / "conflict.pdf", 4, draw), [None] * 4)
