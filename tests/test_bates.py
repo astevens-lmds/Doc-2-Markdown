@@ -5,7 +5,7 @@ from PIL import Image
 
 import doc2md
 from doc2md.engine import trust
-from doc2md.engine.pdf_engines import find_bates
+from doc2md.engine.pdf_engines import consistent_bates, find_bates
 from .test_phase3b import _require_docling_models
 
 
@@ -251,7 +251,13 @@ def test_wider_band_requires_isolation_and_cross_page_support(tmp_path):
         page.insert_text((418, 792 * (.88 + .015 * (n - 1))), f"ABC{n:07d}", fontsize=10)
         page.insert_text((60, 773), "Printed by County Clinic", fontsize=10)
 
-    _check(_document(tmp_path / "inset.pdf", 3, draw), [f"ABC{n:07d}" for n in range(1, 4)])
+    _check(_document(tmp_path / "inset.pdf", 3, draw), [None] * 3)
+
+    def outermost(page, n):
+        page.insert_text((418, 792 * (.88 + .015 * (n - 1))), f"ABC{n:07d}", fontsize=10)
+
+    _check(_document(tmp_path / "outer.pdf", 3, outermost), [f"ABC{n:07d}" for n in range(1, 4)])
+    _check(_document(tmp_path / "outer-single.pdf", 1, outermost), [None])
     _check(_document(tmp_path / "inset-single.pdf", 1, draw), [None])
 
 
@@ -313,8 +319,138 @@ def test_identifiers_stacked_above_true_footer(tmp_path):
     _check(_document(tmp_path / "stacked.pdf", 3, draw), [f"LMDS-{n:06d}" for n in range(1, 4)])
 
 
-def test_competing_offsets_need_a_clear_winner(tmp_path):
+def test_equal_length_forward_sections(tmp_path):
     def draw(page, n):
         page.insert_text((405, 761), f"LMDS-{n if n <= 2 else 7000 + n:06d}")
 
-    _check(_document(tmp_path / "conflict.pdf", 4, draw), [None] * 4)
+    _check(_document(tmp_path / "excerpts.pdf", 4, draw),
+           ["LMDS-000001", "LMDS-000002", "LMDS-007003", "LMDS-007004"])
+
+
+@pytest.mark.parametrize("kind", ["digital", "scan"])
+def test_medical_titles_and_demographics_beside_stamps(tmp_path, monkeypatch, kind):
+    if kind == "scan":
+        _require_docling_models(monkeypatch)
+    footers = ["Operative Report", "Radiology Report", "FINAL REPORT", "Standing Order",
+               "Produced Pursuant to Court Order", "Subject to Confidentiality Order", "Encounter", "Exhibit"]
+    stacked = ["Pathology Report", "EXHIBIT",
+               "Patient: A. Sample     MRN: E00123456     Acct: A00998877     Printed 07/04/2025",
+               "Nursing note completed after the physician entered a telephone order"]
+
+    def draw(page, n):
+        def right(text, y, size):
+            page.insert_text((570 - pymupdf.get_text_length(text, fontsize=size), y), text, fontsize=size)
+
+        if n <= len(footers):
+            page.insert_text((40, 766), footers[n - 1], fontsize=10)
+        elif n <= len(footers) + len(stacked):
+            right(stacked[n - len(footers) - 1], 746, 10)
+        elif n % 2:
+            right("FINAL REPORT", 26, 11)
+        else:
+            page.insert_text((40, 46), "EMERGENCY DEPARTMENT ENCOUNTER", fontsize=10)
+        right(f"LMDS-{n:06d}", 766 if n <= len(footers) + len(stacked) else 46, 12)
+
+    count = len(footers) + len(stacked) + 4
+    path = _document(tmp_path / "titles.pdf", count, draw, kind)
+    _check(path, [f"LMDS-{n:06d}" for n in range(1, count + 1)], docling=kind == "scan")
+
+
+@pytest.mark.parametrize("label", ["MRN:", "Order #", "Order No.", "Encounter #", "Acct", "Accession #",
+                                   "Tracking", "Receipt No."])
+def test_rejected_field_is_visible_even_with_a_stamp(label):
+    for stamped in (False, True):
+        audits = {}
+        for n in range(1, 4):
+            cells = [trust.Line(label, .5, .62, .1), trust.Line(f"R{90000 + n}", .7, .8, .1)]
+            if stamped:
+                cells.append(trust.Line(f"ABC{n:06d}", .6, .75, .95))
+            audit = audits[n] = {}
+            audit["_stamps"] = trust._stamps("", cells, audit)
+        assert trust.validated_bates(audits, 3) == ({n: f"ABC{n:06d}" for n in audits} if stamped else {})
+        for audit in audits.values():
+            assert audit["needs_review"] and audit["reason_codes"] == ["unconfirmed_bates"]
+            assert "record field" in audit["reasons"][0]
+
+
+@pytest.mark.parametrize("y, outer", [(.1, .04), (.88, .97)])
+def test_inset_reference_inside_another_line_is_flagged(y, outer):
+    audit = {}
+    lines = [trust.Line("ABC000123", .5, .6, y), trust.Line("1", .1, .12, outer)]
+    assert not trust._stamps("", lines, audit)
+    assert audit["needs_review"] and "outermost" in audit["reasons"][0]
+
+
+def test_chronology_column_does_not_flag_each_page(tmp_path):
+    def draw(page, n):
+        page.insert_text((420, 28), "Source", fontsize=9)
+        for i, y in enumerate((47, 70, 245, 440, 720, 744)):
+            page.insert_text((45, y), "Follow-up examination, plan unchanged", fontsize=9)
+            page.insert_text((420, y), f"LMDS-{100 * n + i:06d}", fontsize=9)
+        if n >= 3:
+            page.insert_text((420, 775), f"LMDS-{n:06d}", fontsize=10)
+
+    result = doc2md.convert(_document(tmp_path / "timeline.pdf", 4, draw))
+    try:
+        assert result.body.bates == {3: "LMDS-000003", 4: "LMDS-000004"}
+        assert all("unconfirmed_bates" not in page.reason_codes for page in result.pages)
+        assert sum("table columns" in warning for warning in result.warnings) == 1
+    finally:
+        result.release()
+
+
+@pytest.mark.parametrize("numbers, retained", [
+    ([45, 46, 47, 112, 113, 114, 115, 300, 301, 302], 10),
+    ([1, 2, 3, 4, 5, 101, 102, 103, 104, 105], 10),
+    ([101, 102, 103, 104, 320], 5),
+    ([101, 102, 103, 104, 108], 4),
+    ([101, 102, 103, 104, 105, 106, 107, 108, 179, 180], 8),
+    ([201, 202, 203, 110, 111], 3),
+    ([1, 102, 3, 104, 5, 106], 0),
+    ([1, 2, 3, 1, 2, 3], 0),
+])
+def test_ordered_excerpts_and_outliers(numbers, retained):
+    labels = {n: f"PROD-{value:06d}" for n, value in enumerate(numbers, 1)}
+    assert consistent_bates(labels, len(numbers)) == {n: labels[n] for n in range(1, retained + 1)}
+
+
+def test_separate_productions_report_ranges_and_coverage_across_windows(tmp_path):
+    labels = [f"DEF_{i:06d}" for i in range(101, 106)] + [f"PLTF{i:06d}" for i in range(1, 6)]
+
+    def draw(page, n):
+        page.insert_text((434, 762), labels[n - 1], fontsize=11)
+
+    result = doc2md.convert(_document(tmp_path / "combined.pdf", 10, draw),
+                             execution=doc2md.Execution(window_pages=3, workers=1))
+    try:
+        assert [p.bates for p in result.pages] == [[s] for s in labels]
+        summary = result.trust_summary()
+        assert summary["pages_with_bates"] == summary["bates_total_pages"] == 10
+        assert summary["bates_ranges"] == [
+            dict(prefix="DEF", first_bates="DEF_000101", last_bates="DEF_000105", pages_with_bates=5),
+            dict(prefix="PLTF", first_bates="PLTF000001", last_bates="PLTF000005", pages_with_bates=5)]
+        index = result.body.index_markdown(result.body.volumes(8), ["a.md", "b.md"], 8)
+        assert "DEF_000101–DEF_000105 (5 pages), PLTF000001–PLTF000003 (3 pages)" in index
+        assert "PLTF000004–PLTF000005 | detected on 2 of 2 pages" in index
+    finally:
+        result.release()
+
+
+@pytest.mark.parametrize("text", ["DEF_0000004ł", "LMDS-00000ęąîŚ", "00000-SW7"])
+def test_damaged_margin_cells_are_flagged_without_repair(text):
+    audit = {}
+    assert not trust._stamps("", [trust.Line(text, .77, .9, .96)], audit)
+    assert audit["needs_review"] and "unconfirmed_bates" in audit["reason_codes"]
+    assert "unreadable" in audit["reasons"][0]
+
+
+def test_only_a_field_label_or_weak_signal_needs_corroboration():
+    stamp = trust.Line("DOC000471", .75, .9, .96)
+    for title in ("FINAL REPORT", "Pathology Report", "Standing Order"):
+        assert trust._stamps("", [trust.Line(title, .65, .9, .94), stamp]) == [
+            ("DOC000471", "bottom", .75, False)]
+    audits = {}
+    for n in range(1, 4):
+        lines = [trust.Line("EXHIBIT", .78, .9, .94), trust.Line(f"DOC{n:06d}", .75, .9, .96)]
+        audits[n] = {"_stamps": trust._stamps("", lines)}
+    assert trust.validated_bates(audits, 3) == {n: f"DOC{n:06d}" for n in audits}

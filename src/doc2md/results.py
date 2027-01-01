@@ -194,12 +194,15 @@ class ConversionResult:
         return line
 
     def trust_summary(self) -> dict:
+        from .engine.pdf_engines import bates_ranges
+
         totals = {key: sum(getattr(p, key) for p in self.pages)
                   for key in ("source_chars", "lost_chars", "lost_digits", "pleading_numbers_removed", "running_lines_removed")}
         selected = [p for p in self.pages if p.status != "skipped"]
         labeled = [p for p in selected if p.bates]
         return dict(**totals, lost_ratio=totals["lost_chars"] / max(1, totals["source_chars"]),
                     pages_with_loss=sum(bool(p.lost_chars) for p in self.pages),
+                    bates_ranges=bates_ranges(p.bates[0] for p in labeled),
                     pages_with_bates=len(labeled), bates_total_pages=len(selected),
                     bates_range_incomplete=bool(labeled and (not selected[0].bates or not selected[-1].bates)),
                     first_bates=labeled[0].bates[0] if labeled else None,

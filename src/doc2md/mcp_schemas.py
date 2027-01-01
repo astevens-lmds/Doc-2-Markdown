@@ -182,6 +182,13 @@ class Markdown(Model):
     volume_set: VolumeSet | None = None
 
 
+class BatesRange(Model):
+    prefix: str
+    first_bates: str
+    last_bates: str
+    pages_with_bates: int
+
+
 class TrustSummary(Model):
     source_chars: int
     lost_chars: int
@@ -190,6 +197,7 @@ class TrustSummary(Model):
     pages_with_loss: int
     pleading_numbers_removed: int
     running_lines_removed: int
+    bates_ranges: list[BatesRange] = Field(default_factory=list)
     pages_with_bates: int = 0
     bates_total_pages: int = 0
     bates_range_incomplete: bool = False

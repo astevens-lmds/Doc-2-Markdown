@@ -11,7 +11,8 @@ from __future__ import annotations
 import contextlib
 import re
 import threading
-from collections import Counter, defaultdict
+from collections import Counter
+from itertools import groupby
 
 from .docling_engine import DoclingEngine
 from .model import PageResult, WindowContext, WindowOutput, ocr_failed
@@ -60,7 +61,7 @@ _NOT_BATES = {"MRN", "DOB", "PAGE", "PG", "ZIP", "FAX", "TEL", "PHONE", "ACCT", 
               "SSN", "CLAIM", "CASE", "INV", "INVOICE", "PO", "REF", "ICD", "CPT", "NDC", "RX", "LOT", "NO",
               "DATE", "TIME", "ORDER", "VISIT", "ENC", "FIN", "CSN", "HAR", "EXT", "ACCESSION", "SPECIMEN", "SPEC", "ACCN", "ACC", "SAMPLE"}
 _RECORD_PREFIX = re.compile(
-    r"\b(?:accession|specimen|sample|accn|mrn|dob|npi|acct|lab\s+ref|encounter|report|(?<!protective )order)"
+    r"\b(?:accession|specimen|sample|accn|mrn|dob|npi|acct|lab\s+ref|receipt|tracking|encounter|report|(?<!protective )order)"
     r"(?:\s+(?:no\.?|number|id))?[\s:#-]*$", re.I)
 _RANGE_JOIN = re.compile(r"\s*(?:through|to|[-–—])\s*", re.I)
 _CITATION = re.compile(
@@ -116,32 +117,69 @@ def _bates_parts(label):
     return (match[1], len(match[2]), int(match[2])) if match else None
 
 
+def bates_ranges(labels):
+    """Summarize validated labels in page order without spanning two productions."""
+    ranges = {}
+    for label in labels:
+        prefix = _bates_parts(label)[0]
+        item = ranges.setdefault(prefix, dict(prefix=prefix, first_bates=label, pages_with_bates=0))
+        item["last_bates"] = label
+        item["pages_with_bates"] += 1
+    return list(ranges.values())
+
+
+def _suspect_tail(previous, tail):
+    """A short tail can be a digit misread repeated at the same position."""
+    if len(tail) > 2 or len(tail) >= len(previous):
+        return False
+    _, width, offset = previous[-1][2]
+    # Compare with the preceding run without ever substituting predicted labels.
+    changes = set()
+    for n, value, _ in tail:
+        expected = str(n + offset).zfill(width)
+        changed = [i for i, (a, b) in enumerate(zip(expected, str(value).zfill(width))) if a != b]
+        if len(changed) != 1:
+            return False
+        changes.add(changed[0])
+    return len(changes) == 1
+
+
 def consistent_bates(labels: dict, pages: int) -> dict:
-    """Require independent evidence for every reported offset, including endpoints."""
+    """Accept ordered, independently numbered excerpts and productions."""
     counts = Counter(labels.values())
-    series = defaultdict(list)
-    for number, label in sorted(labels.items()):
+    observations = []
+    for n, label in sorted(labels.items()):
         parts = _bates_parts(label)
         if parts and counts[label] == 1:
-            series[parts[:2]].append((number, parts[2]))
-
-    runs = []
-    for items in series.values():
-        offsets = Counter(value - n for n, value in items)
-        supported = [(n, value) for n, value in items if pages == 1 or offsets[value - n] >= 2]
-        # A slip sheet can shift the offset. Keep both corroborated sections if
-        # they still advance in order. For conflicting runs require a clear winner.
-        if any(not 1 <= b - a <= m - n for (n, a), (m, b) in zip(supported, supported[1:])):
-            best, second = offsets.most_common(2)
-            if best[1] == second[1]:
+            prefix, width, value = parts
+            observations.append((n, value, (prefix, width, value - n)))
+    # Ignore isolated noise in the middle before grouping. An offset appearing
+    # on alternating pages is not a consecutive section.
+    offsets = Counter(key for _, _, key in observations)
+    supported = [item for item in observations if offsets[item[2]] >= 2 or item == observations[-1]]
+    runs = [list(group) for _, group in groupby(supported, key=lambda item: item[2])]
+    accepted = {}
+    seen = set()
+    previous = []
+    for run in runs:
+        _, value, key = run[0]
+        prefix, width, _ = key
+        final = run is runs[-1]
+        if len(run) == 1 and pages != 1 and not (final and previous):
+            continue
+        if previous:
+            _, last, prior = previous[-1]
+            if prefix == prior[0]:
+                if width != prior[1] or value <= last:
+                    continue
+                if final and _suspect_tail(previous, run):
+                    continue
+            elif prefix in seen or len(run) == 1:
                 continue
-            supported = [(n, v) for n, v in supported if v - n == best[0]]
-        if supported:
-            runs.append(supported)
-    runs.sort(key=len, reverse=True)
-    if not runs or (len(runs) > 1 and len(runs[0]) == len(runs[1])):
-        return {}
-    return {n: labels[n] for n, _ in runs[0]}
+        seen.add(prefix)
+        accepted.update((number, labels[number]) for number, _, _ in run)
+        previous = run
+    return accepted
 
 
 # --- triage -------------------------------------------------------------------------------

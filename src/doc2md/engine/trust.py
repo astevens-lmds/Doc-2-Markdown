@@ -17,6 +17,9 @@ MIN_LOST_CHARS = 15
 MIN_LOST_CHARS_WITH_DIGIT = 8
 # Allow modest OCR drift and different character widths on a shared footer.
 _STAMP_X_TOLERANCE = .04
+# Vision can garble trailing digits or read a stamp upside down. Never
+# reverse or substitute characters to obtain a label from these cells.
+_DAMAGED_STAMP = re.compile(r"[A-Z]{1,12}[-_]\d{4,10}[^\W\d_]{1,4}|\d{5,10}[-_][A-Z][A-Z0-9]{1,11}")
 # Base-14 PDF fonts can map a bullet to a middle dot. Keep decimal middle dots.
 _BULLET = re.compile(r"(?m)^[ \t]*(?:[•●○◦▪▫■□‣⁃∙]|·(?=\s))")
 _NUMERIC_PAIR = re.compile(r"(?=(\d[$/.%]|[$/.%]\d))")
@@ -116,39 +119,85 @@ def _margin_rows(lines):
         # Forms often have staggered baselines in adjacent columns. Look for
         # the nearest row above this field, even if another column intervenes.
         recent = [cell for cell in recent if margin[start].y - cell.y <= .035]
-        left = []
-        for parts in row:
-            x = parts[0].left
-            above = next((cell.text for cell in reversed(recent)
-                          if cell.left - .02 <= x <= cell.right + .02), "")
-            source = "".join(s.text for s in parts)
-            yield parts, source, (*left, above), above
-            left.append(source)
-        recent.extend(Line(text, parts[0].left, parts[-1].right, parts[0].y)
-                      for parts, text in zip(row, left))
+        cells = [Line("".join(s.text for s in parts).strip(), parts[0].left, parts[-1].right,
+                      parts[0].y, spans=tuple(parts)) for parts in row]
+        for j, cell in enumerate(cells):
+            left = cells[j - 1] if j else None
+            above = next((c for c in reversed(recent)
+                          if abs(c.left - cell.left) <= .02 or abs(c.right - cell.right) <= .02), None)
+            yield cell, left, above
+        recent.extend(cells)
 
 
-def _stamps(text, lines):
+def _citation_cells(rows):
+    """A column of references has another aligned column on the same rows."""
+    from .pdf_engines import _BATES
+
+    columns = defaultdict(list)
+    for cell, left, _ in rows:
+        match = _BATES.fullmatch(cell.text)
+        if left and match:
+            columns[round(left.left, 2), round(cell.left, 2), match[1]].append(cell)
+    return {cell for column in columns.values() if len(column) >= 3 for cell in column}
+
+
+def _flag_stamp(audit, reason):
+    if audit is not None and "unconfirmed_bates" not in audit.setdefault("reason_codes", []):
+        audit["reason_codes"].append("unconfirmed_bates")
+        audit.setdefault("reasons", []).append(reason + " Check the original.")
+        audit["needs_review"] = True
+
+
+def _stamps(text, lines, audit=None, warnings=None):
     from .pdf_engines import _BATES, _CITATION, _RECORD_PREFIX, find_bates, stamp_matches
 
     if not lines:
         label = find_bates(text)
         return [(label, None, None, False)] if label else []
     found = []
-    for parts, source, context, above in _margin_rows(lines):
-        if any(_RECORD_PREFIX.search(t) or _CITATION.search(t) for t in context):
+    rows = list(_margin_rows(lines))
+    citations = _citation_cells(rows)
+    if citations and warnings is not None:
+        warnings.append("Bates references in table columns were excluded from stamp detection.")
+    top = min(line.y for line in lines)
+    bottom = max(line.y for line in lines)
+    for cell, left, above in rows:
+        if cell in citations:
             continue
-        # A list can wrap a range onto a single final reference. A lone
-        # identifier above may instead be a record field next to a real stamp.
-        if len(_BATES.findall(above)) > 1:
-            continue
+        source = "".join(s.text for s in cell.spans)
+        # A title across the page is not a field label. Only the adjacent
+        # cell or a label directly above the value can qualify it.
+        adjacent = left if left and cell.left - left.right <= .17 else None
+        context = [c.text for c in (adjacent, above) if c]
+        field = any(t.lower() not in {"exhibit", "report"}
+                    and (_RECORD_PREFIX.fullmatch(t) or _CITATION.search(t)) for t in context)
+        # Wrapped enclosure ranges, unlike patient demographics, contain
+        # only references and separators.
+        if above and len(_BATES.findall(above.text)) >= 2:
+            field = field or not _BATES.sub("", above.text).strip(" ,;–—-")
+        weak = any(t.lower() in {"report", "exhibit"} for t in context)
+        if _DAMAGED_STAMP.fullmatch(cell.text):
+            _flag_stamp(audit, "Possible Bates stamp has unreadable digits.")
+        # Closely spaced OCR cells can be joined into a single field.
+        inline = _BATES.search(cell.text)
+        if inline:
+            before = cell.text[:inline.start()].strip()
+            if _RECORD_PREFIX.search(before) or _CITATION.fullmatch(before):
+                _flag_stamp(audit, "Possible Bates stamp appears to be a record field or citation.")
         for label, offset, period in stamp_matches(source):
-            x, y = _position(parts, offset)
+            x, y = _position(cell.spans, offset)
             band = _stamp_band(y)
-            # In the wider band only isolated, independently corroborated stamps qualify.
+            if not band:
+                continue
+            if field:
+                _flag_stamp(audit, "Possible Bates stamp appears to be a record field or citation.")
+                continue
             inner = not _band(y)
-            if band and (not inner or source.strip().replace(" ", "") == label):
-                found.append((label, band, x, period or inner))
+            outermost = y <= top + .005 if band == "top" else y >= bottom - .005
+            if inner and (cell.text.replace(" ", "") != label or not outermost):
+                _flag_stamp(audit, "Possible inset Bates stamp is not isolated on the outermost line.")
+                continue
+            found.append((label, band, x, period or inner or weak))
     return found
 
 
@@ -195,10 +244,7 @@ def validated_bates(audits, pages):
                 labels[n] = winners[0]
     validated = consistent_bates(labels, pages)
     for n in candidates.keys() - validated.keys():
-        audit = audits[n]
-        audit.setdefault("reason_codes", []).append("unconfirmed_bates")
-        audit.setdefault("reasons", []).append("Possible Bates stamp could not be confirmed. Check the original.")
-        audit["needs_review"] = True
+        _flag_stamp(audits[n], "Possible Bates stamp could not be confirmed.")
     return validated
 
 
@@ -240,7 +286,7 @@ def audit_window(ctx, output, ocr, check_cancel):
                 if p.number in digital and page.rotation:
                     # Only stamps use display coordinates. Layout edits use the original PDF axes.
                     stamp_lines = list(pdf_lines(page, display=True))
-                stamps = _stamps(p.text, stamp_lines)
+                stamps = _stamps(p.text, stamp_lines, p.audit, output.warnings)
                 if stamps:
                     p.audit["_stamps"] = stamps
 

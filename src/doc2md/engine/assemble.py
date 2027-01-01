@@ -16,7 +16,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Iterator, Optional
 
-from .pdf_engines import apply_headers, header_levels
+from .pdf_engines import apply_headers, bates_ranges, header_levels
 
 _MULTI = re.compile(r"\n{3,}")
 SEPARATOR = "\n\n---\n\n"
@@ -65,6 +65,7 @@ class Volume:
     bates: Optional[tuple] = None   # (first label, last label)
     pages_with_bates: int = 0
     bates_range_incomplete: bool = False
+    bates_ranges: list = field(default_factory=list)
 
     @property
     def pages_label(self):
@@ -219,6 +220,7 @@ class PageSet:
             incomplete = bool(labels and (chunk[0] not in self.bates or chunk[-1] not in self.bates))
             result.append(Volume(number=len(result) + 1, first=chunk[0], last=chunk[-1], count=len(chunk),
                                  bates=(labels[0], labels[-1]) if labels else None,
+                                 bates_ranges=bates_ranges(labels),
                                  pages_with_bates=len(labels), bates_range_incomplete=incomplete))
         return result
 
@@ -239,6 +241,9 @@ class PageSet:
                  "| --- | --- | --- | --- | --- | --- |"]
         for volume, name in zip(volumes, names):
             bates = f"{volume.bates[0]}–{volume.bates[1]}" if volume.bates else "—"
+            if len(volume.bates_ranges) > 1:
+                bates = ", ".join(f"{r['first_bates']}–{r['last_bates']} ({r['pages_with_bates']} pages)"
+                                  for r in volume.bates_ranges)
             if volume.bates_range_incomplete:
                 bates += " (incomplete)"
             coverage = f"detected on {volume.pages_with_bates} of {volume.count} pages"

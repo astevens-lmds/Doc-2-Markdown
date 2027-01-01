@@ -8,7 +8,7 @@ from .. import __version__
 
 # Bump the suffix whenever a page engine's output for the same input changes:
 # checkpoints from another engine version are never reused.
-ENGINE_FORMAT = 6
+ENGINE_FORMAT = 7
 ENGINE_VERSION = f"{__version__}/pw{ENGINE_FORMAT}"
 PAGE_STATUSES = ("ok", "blank", "failed", "skipped")
 # The page warning every failed OCR attempt leaves (readers/pdf.py ``_page_text``).
