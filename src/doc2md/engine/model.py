@@ -11,6 +11,12 @@ from .. import __version__
 ENGINE_FORMAT = 1
 ENGINE_VERSION = f"{__version__}/pw{ENGINE_FORMAT}"
 PAGE_STATUSES = ("ok", "blank", "failed", "skipped")
+# The page warning every failed OCR attempt leaves (readers/pdf.py ``_page_text``).
+OCR_FAILED = ": local OCR failed ("
+
+
+def ocr_failed(warnings) -> bool:
+    return any(OCR_FAILED in warning for warning in warnings)
 
 
 @dataclass
@@ -32,6 +38,8 @@ class PageResult:
     warnings: list = field(default_factory=list)
     kind: str = ""                   # triage: text | scan | faint | blank
     bates: Optional[str] = None
+    retry: bool = False              # OCR was attempted and failed: redo on resume, even if
+                                     # fallback text made the page usable
 
     def to_json(self) -> dict:
         data = {"n": self.number, "s": self.status, "e": self.engine, "t": self.text, "k": self.kind}
@@ -43,6 +51,8 @@ class PageResult:
             data["w"] = self.warnings
         if self.bates:
             data["b"] = self.bates
+        if self.retry:
+            data["r"] = True
         return data
 
     @classmethod
@@ -65,7 +75,9 @@ class PageResult:
         bates = data.get("b")
         return cls(number=number, status=status, engine=engine, text=text, headers=clean,
                    nonempty=data.get("ne", True) is not False, warnings=list(warnings),
-                   kind=str(data.get("k", "")), bates=bates if isinstance(bates, str) else None)
+                   kind=str(data.get("k", "")), bates=bates if isinstance(bates, str) else None,
+                   # Checkpoints written before the flag existed still record the OCR error.
+                   retry=data.get("r") is True or ocr_failed(warnings))
 
 
 @dataclass

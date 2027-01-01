@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 import threading
 
-from .model import PageResult, WindowContext, WindowOutput
+from .model import PageResult, WindowContext, WindowOutput, ocr_failed
 
 _converter = None
 _SENTINEL = 10_000             # a heading of size s is rendered as '#' * (_SENTINEL + s)
@@ -295,7 +295,8 @@ class PerPageEngine:
                             warnings=warnings)
                     text = reader._with_tables(text, tables.get(number - 1))
                     results.append(PageResult(number=number, status=status, engine=self.name, text=text,
-                                              warnings=warnings, kind=kind, bates=find_bates(text)))
+                                              warnings=warnings, kind=kind, bates=find_bates(text),
+                                              retry=ocr_failed(warnings)))
                     page_done(number)
         return WindowOutput(pages=results, warnings=window_warnings)
 
