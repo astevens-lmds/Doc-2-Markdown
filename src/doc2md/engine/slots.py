@@ -34,6 +34,7 @@ _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _LOGGER = logging.getLogger(__name__)
 _MIN_MEMORY_GB = 0.5
 _MAX_MEMORY_GB = 4096.0
+_CLIP_LOGGED: set[tuple[str, int, int]] = set()
 
 
 # Docling memory budgeting constants (CPU mode: Heron layout + TableFormer + page buffers):
@@ -45,8 +46,27 @@ DOCLING_PER_WORKER_GB = 6
 DOCLING_MAX_DEFAULT_WORKERS = 4
 
 
+def clip_docling_workers(requested: int, *, source: str = "DOC2MD_PAGE_WORKERS") -> int:
+    """Cap a requested worker count to the RAM-safe Docling worker limit; log once if clipped."""
+    requested = max(1, int(requested))
+    cap = _docling_memory_workers()
+    if requested > cap:
+        key = (source, requested, cap)
+        if key not in _CLIP_LOGGED:
+            _CLIP_LOGGED.add(key)
+            gb = detected_memory_gb()
+            mem_note = f" on {gb:.0f} GiB RAM" if gb is not None else ""
+            _LOGGER.warning(
+                "Clipping %s=%d to %d Docling worker%s%s (~4 GB per Docling worker)",
+                source, requested, cap, "s" if cap != 1 else "", mem_note,
+            )
+        return cap
+    return requested
+
+
 def default_workers(reserve: int = 2, *, docling: bool = False) -> int:
-    """Page workers by default. ``DOC2MD_PAGE_WORKERS`` always overrides. At least 1.
+    """Page workers by default. ``DOC2MD_PAGE_WORKERS`` overrides, clipped to the RAM-safe
+    Docling cap when ``docling=True``. At least 1.
 
     Without Docling (``docling=False``):
         ``max(1, min(cores - reserve, total_ram // 4 GiB))`` (4 on a 16 GB Mac).
@@ -58,9 +78,11 @@ def default_workers(reserve: int = 2, *, docling: bool = False) -> int:
     value = os.environ.get("DOC2MD_PAGE_WORKERS")
     if value:
         try:
-            return max(1, int(value))
+            requested = max(1, int(value))
         except ValueError:
-            pass
+            requested = None
+        if requested is not None:
+            return clip_docling_workers(requested, source="DOC2MD_PAGE_WORKERS") if docling else requested
     cores = os.cpu_count() or 2
     if docling:
         cpu_cap = max(1, cores - reserve)

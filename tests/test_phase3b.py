@@ -902,3 +902,177 @@ def test_docling_conversion_under_sandbox_exec_zero_network_and_no_telemetry(tmp
     assert telemetry == [], f"Unexpected telemetry files: {telemetry}"
     assert not (home / "Library" / "Application Support" / "Microsoft").exists()
     assert not (home / ".cache" / "huggingface").exists()
+
+
+# --- 8. N1, N2, N3, F2 regressions (Opus re-review fixes) ---
+
+def test_n2_and_n3_docling_worker_clipping_and_memory_validation(monkeypatch, caplog):
+    import logging
+    from doc2md import cli
+    from doc2md.engine import slots
+
+    monkeypatch.setattr(slots.os, "cpu_count", lambda: 10)
+    slots._CLIP_LOGGED.clear()
+
+    # N3: non-finite or out-of-range DOC2MD_MEMORY_GB never crashes
+    for bad in ("inf", "-inf", "nan", "0.25", "999999", "not-a-number"):
+        monkeypatch.setenv("DOC2MD_MEMORY_GB", bad)
+        assert slots._docling_memory_workers() >= 1
+        assert slots.default_workers(docling=True) >= 1
+
+    # N2: DOC2MD_PAGE_WORKERS=4 on 16 GB clips to 2 for Docling, logs once, leaves digital at 4
+    monkeypatch.setenv("DOC2MD_MEMORY_GB", "16")
+    monkeypatch.setenv("DOC2MD_PAGE_WORKERS", "4")
+    slots._CLIP_LOGGED.clear()
+    with caplog.at_level(logging.WARNING, logger="doc2md.engine.slots"):
+        assert slots.default_workers(docling=False) == 4
+        assert slots.default_workers(docling=True) == 2
+        assert slots.default_workers(docling=True) == 2  # second call does not duplicate warning
+    clip_logs = [r.message for r in caplog.records if "Clipping DOC2MD_PAGE_WORKERS=4" in r.message]
+    assert len(clip_logs) == 1
+
+    # N2: CLI --workers 4 clips Docling workers and docling_count to 2 on 16 GB, keeps digital at 4
+    monkeypatch.delenv("DOC2MD_PAGE_WORKERS", raising=False)
+    slots._CLIP_LOGGED.clear()
+    caplog.clear()
+    import argparse
+    args = argparse.Namespace(window_pages=32, workers=4, no_checkpoint=True, file="scan.pdf", resume=True)
+    ex = cli._execution(args)
+    assert ex.slots.count == 4
+    assert ex.slots.docling_count == 2
+    with caplog.at_level(logging.WARNING, logger="doc2md.engine.slots"):
+        assert ex.worker_count(10, docling=False) == 4
+        assert ex.worker_count(10, docling=True) == 2
+        assert ex.worker_count(10, docling=True) == 2
+    cli_clip_logs = [r.message for r in caplog.records if "Clipping --workers=4" in r.message]
+    assert len(cli_clip_logs) == 1
+
+
+def test_f2_docling_isolates_in_child_when_min_parallel_windows_is_1(tmp_path):
+    """min_parallel_windows=1 runs Docling windows in a child pool even for 1 worker / 1 window."""
+    from doc2md.engine.model import WindowContext
+    from doc2md.engine.route import DOCLING, FAST
+    from doc2md.engine.run import Execution, _Runner
+    from doc2md.engine.slots import SlotPool
+
+    pool = SlotPool(tmp_path / "page", 4, docling_folder=tmp_path / "docling", docling_count=1)
+    ex = Execution(max_workers=1, min_parallel_windows=1, slots=pool)
+    runner = _Runner(ex, None, tasks=1, docling=True)
+    called = []
+    runner._run_pool = lambda kind, jobs, on_res, on_pg: (called.append("pool"), True)[1]
+    runner._run_here = lambda kind, jobs, on_res, on_pg: (called.append("here"), True)[1]
+
+    # Single Docling window with max_workers=1 -> must use _run_pool (child process)
+    runner.run("window", [(DOCLING, WindowContext(path="x.pdf"), [1])], lambda j, o: True, lambda n: None)
+    assert called == ["pool"]
+
+    # Non-Docling window (or non-window phase) with workers=1 -> still runs in-process
+    called.clear()
+    runner.run("window", [(FAST, WindowContext(path="x.pdf"), [1])], lambda j, o: True, lambda n: None)
+    assert called == ["here"]
+    called.clear()
+    runner.run("preflight", [(None, WindowContext(path="x.pdf"), [1])], lambda j, o: True, lambda n: None)
+    assert called == ["here"]
+
+    # Default min_parallel_windows=3 keeps single-worker CLI in-process
+    runner_cli = _Runner(Execution(max_workers=1, slots=pool), None, tasks=1, docling=True)
+    called.clear()
+    runner_cli._run_pool = lambda kind, jobs, on_res, on_pg: (called.append("pool"), True)[1]
+    runner_cli._run_here = lambda kind, jobs, on_res, on_pg: (called.append("here"), True)[1]
+    runner_cli.run("window", [(DOCLING, WindowContext(path="x.pdf"), [1])], lambda j, o: True, lambda n: None)
+    assert called == ["here"]
+
+
+def test_n1_cross_process_batch_and_convert_share_docling_slots(tmp_path):
+    """N1: batch.run and doc2md.convert() without Execution both enforce the machine-wide docling-slots cap."""
+    data_dir = tmp_path / "data"
+    probe_dir = tmp_path / "probe"
+    active_dir = tmp_path / "active"
+    batch_in = tmp_path / "batch_in"
+    batch_out = tmp_path / "batch_out"
+    single_dir = tmp_path / "single"
+    for d in (data_dir, probe_dir, active_dir, batch_in, batch_out, single_dir):
+        d.mkdir(mode=0o700)
+
+    # Create 4 scanned PDFs for batch (2 pages each) and 1 scanned PDF for convert (6 pages)
+    def make_scan_pdf(dest: Path, n_pages: int):
+        with pymupdf.open() as doc:
+            for i in range(n_pages):
+                p = doc.new_page(width=400, height=300)
+                buf = io.BytesIO()
+                _render_text_image([f"SYNTHETIC SCAN PAGE {i + 1}"]).save(buf, format="PNG")
+                p.insert_image(p.rect, stream=buf.getvalue())
+            doc.save(dest)
+
+    for idx in range(4):
+        make_scan_pdf(batch_in / f"scan_{idx}.pdf", 2)
+    single_pdf = single_dir / "record.pdf"
+    make_scan_pdf(single_pdf, 6)
+
+    # sitecustomize patches models_ready=True and DoclingEngine.run_window in every process
+    # (parent + spawned page workers) to measure true cross-process concurrent Docling holders.
+    events_log = tmp_path / "events.jsonl"
+    (probe_dir / "sitecustomize.py").write_text(f"""
+import json, os, threading, time
+from pathlib import Path
+from doc2md import models
+from doc2md.engine import docling_engine
+from doc2md.engine.model import PageResult, WindowOutput
+
+ACTIVE = Path({str(active_dir)!r})
+EVENTS = Path({str(events_log)!r})
+models.models_ready = lambda *a, **kw: True
+models.active_model_revision = lambda *a, **kw: "test-rev"
+
+def fake_run_window(self, ctx, pages, check_cancel, page_done):
+    marker = ACTIVE / f"{{os.getpid()}}-{{threading.get_ident()}}-{{time.monotonic_ns()}}"
+    marker.write_text("1")
+    try:
+        peak = len(list(ACTIVE.iterdir()))
+        with open(EVENTS, "a") as f:
+            f.write(json.dumps({{"pid": os.getpid(), "concurrent": peak, "pages": pages}}) + "\\n")
+        time.sleep(0.18)
+        out = []
+        for n in pages:
+            page_done(n)
+            out.append(PageResult(number=n, status="ok", engine="docling", text=f"Page {{n}} synthetic",
+                                  kind="scan", triage="scan_standard", tier="tier1"))
+        return WindowOutput(pages=out, warnings=[])
+    finally:
+        marker.unlink(missing_ok=True)
+
+docling_engine.DoclingEngine.run_window = fake_run_window
+""", encoding="utf-8")
+
+    # Test with DOC2MD_MEMORY_GB=16 -> docling_count == 2
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "TMPDIR": str(tmp_path),
+        "DOC2MD_DATA_DIR": str(data_dir),
+        "DOC2MD_MEMORY_GB": "16",
+        "PYTHONPATH": f"{probe_dir}{os.pathsep}{ROOT / 'src'}",
+    }
+    p_batch = subprocess.Popen(
+        [sys.executable, "-c",
+         f"from doc2md import batch; import sys; "
+         f"sys.exit(batch.run({str(batch_in)!r}, {str(batch_out)!r}, workers=4))"],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    p_conv = subprocess.Popen(
+        [sys.executable, "-c",
+         f"import doc2md; from doc2md.engine import Execution; "
+         f"r = doc2md.convert({str(single_pdf)!r}, execution=Execution(window_pages=2)); "
+         f"assert r.status == 'ok' and len(r.pages) == 6; r.release()"],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    out_b, err_b = p_batch.communicate(timeout=60)
+    out_c, err_c = p_conv.communicate(timeout=60)
+    assert p_batch.returncode == 0, f"batch failed: {out_b}\n{err_b}"
+    assert p_conv.returncode == 0, f"convert failed: {out_c}\n{err_c}"
+    assert len(list(batch_out.glob("*.md"))) == 4
+
+    records = [json.loads(line) for line in events_log.read_text().splitlines() if line.strip()]
+    assert len(records) >= 7  # 4 batch files + 3 windows in convert
+    assert len({r["pid"] for r in records}) >= 2  # distinct OS processes exercised Docling
+    assert max(r["concurrent"] for r in records) <= 2, f"Exceeded docling_count=2: {records}"

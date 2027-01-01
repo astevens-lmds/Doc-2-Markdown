@@ -25,7 +25,7 @@ from ..progress import ProgressEvent
 from .assemble import PageSet, collapse_ranges
 from .model import WindowContext
 from .route import DOCLING, FAST, PER_PAGE, Router, plan_windows
-from .slots import SlotPool, default_workers
+from .slots import SlotPool, clip_docling_workers, default_workers, shared_slots
 from .store import (
     PageCheckpointStore,
     StaleCheckpoint,
@@ -88,9 +88,14 @@ class Execution:
     def worker_count(self, tasks: int, *, docling: bool = False) -> int:
         if tasks < self.min_parallel_windows:
             return 1   # spawning workers costs more than it saves on short documents
-        count = self.workers if self.workers else default_workers(self.reserve, docling=docling)
+        if self.workers:
+            count = clip_docling_workers(self.workers, source="--workers") if docling else int(self.workers)
+        else:
+            count = default_workers(self.reserve, docling=docling)
         if self.max_workers is not None:
             count = min(int(count), max(1, int(self.max_workers)))
+        if docling and self.slots is not None and self.slots.docling_folder is not None:
+            count = min(int(count), self.slots.docling_count)
         return max(1, min(int(count), tasks))
 
 
@@ -231,12 +236,18 @@ class _Runner:
             from ..errors import Cancelled
             raise Cancelled("Conversion cancelled")
 
+    def _effective_slots(self):
+        """Always enforce the machine-wide Docling slot pool whenever Docling runs."""
+        if self.execution.slots is not None:
+            return self.execution.slots
+        return shared_slots() if self.docling else None
+
     def _start_pool(self):
         import multiprocessing
         from concurrent.futures import ProcessPoolExecutor
         context = multiprocessing.get_context("spawn")
         self.cancel_event, self.queue = context.Event(), context.Queue()
-        slots = self.execution.slots
+        slots = self._effective_slots()
         if slots is not None and not self.held:
             self.held = slots.reserve(self.workers, self.cancelled, docling=self.docling)
             if not self.held:
@@ -250,13 +261,19 @@ class _Runner:
                       str(self.scratch[0]) if self.scratch else None))
 
     def run(self, kind, jobs, on_result, on_page):
-        if self.pool is None and (self.workers <= 1 or len(jobs) <= 1):
+        isolate_docling = (
+            self.docling
+            and kind == "window"
+            and self.execution.min_parallel_windows <= 1
+            and any(engine == DOCLING for engine, _, _ in jobs)
+        )
+        if self.pool is None and not isolate_docling and (self.workers <= 1 or len(jobs) <= 1):
             return self._run_here(kind, jobs, on_result, on_page)
         return self._run_pool(kind, jobs, on_result, on_page)
 
     def _run_here(self, kind, jobs, on_result, on_page):
         from .pdf_engines import classify_triage, preflight_ocr, run_window
-        slots = self.execution.slots if not self.held else None
+        slots = self._effective_slots() if not self.held else None
         for job in jobs:
             self._raise_if_cancelled()
             engine, ctx, pages = job

@@ -377,6 +377,7 @@ def convert_one(policy, egress, spec, item, token, progress, checkpoint):
         quiet_workers=True,
         max_workers=limits.max_page_workers,
         slots=shared_slots(limits.max_page_workers, docling_count=docling_cap),
+        min_parallel_windows=1,
     )
     try:
         with policy.snapshot(source) as copy:

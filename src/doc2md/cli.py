@@ -65,7 +65,7 @@ def _ranges(numbers):
 def _add_execution_options(parser):
     group = parser.add_argument_group("large PDFs (never change the output)")
     group.add_argument("--workers", type=int, metavar="N",
-                       help="Page-worker processes (default: CPU cores minus 2; 1 = no workers)")
+                       help="Page-worker processes (default: RAM/CPU budget; Docling workers are capped by RAM at ~4 GB each; 1 = no workers)")
     group.add_argument("--window-pages", type=int, default=32, metavar="N",
                        help="Pages per window and checkpoint (default 32)")
     group.add_argument("--resume", dest="resume", action="store_true", default=True,
@@ -93,9 +93,14 @@ def _execution(args):
     ext = Path(args.file).suffix.lower()
     if not args.no_checkpoint and (ext == ".pdf" or ext in IMAGE_EXTENSIONS):
         store = page_store()
-    from .engine.slots import shared_slots
-    # One machine-wide worker budget with MCP and the web app (--workers explicitly overrides).
-    slots = shared_slots(args.workers, docling_count=args.workers) if args.workers else shared_slots()
+    from .engine.slots import _docling_memory_workers, shared_slots
+    # One machine-wide worker budget with MCP and the web app.
+    # Docling workers never exceed the RAM-safe memory cap (~4 GB each).
+    if args.workers:
+        docling_budget = min(args.workers, _docling_memory_workers())
+        slots = shared_slots(args.workers, docling_count=docling_budget)
+    else:
+        slots = shared_slots()
     return Execution(workers=args.workers, window_pages=args.window_pages, page_store=store,
                      resume=args.resume, slots=slots)
 
