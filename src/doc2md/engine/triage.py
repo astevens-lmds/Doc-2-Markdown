@@ -2,8 +2,8 @@
 
 Every page is assigned one of five deterministic classes:
 
-* ``digital_clean``   born-digital, single-column prose with intact fonts (Tier 0: pymupdf4llm)
-* ``digital_complex`` born-digital with tables, multi-column layout, or broken font encodings (Tier 1: Docling)
+* ``digital_clean``   born-digital prose (including clean multi-column layouts) with intact fonts (Tier 0: pymupdf4llm)
+* ``digital_complex`` born-digital with tables (ruled or borderless) or broken font encodings (Tier 1: Docling)
 * ``scan_standard``   scanned raster page with normal contrast and alignment (Tier 1: Docling)
 * ``scan_hard``       faint, low-contrast, skewed, noisy fax, or handwriting-heavy scan (Tier 1 now; Tier 2 hook for 3c)
 * ``blank``           truly empty or uniformly white page
@@ -410,25 +410,31 @@ def triage_pdf_page(page, fitz_mod=None) -> PageTriage:
         return _triage_raster_pdf_page(page, fitz_mod, orientation)
 
     # Born-digital page: fast structural checks without rendering a pixmap.
+    # Clean multi-column pages stay on Tier 0 (pymupdf4llm) because main already
+    # preserves their reading order; only tables and broken fonts escalate to Tier 1.
     reasons = []
+    complex_reasons = []
     if _has_broken_fonts(text):
         reasons.append("broken_font")
+        complex_reasons.append("broken_font")
     if _has_table_grid(page):
         reasons.append("table_grid")
+        complex_reasons.append("table_grid")
     multi_col, borderless_table, _ = _analyze_blocks_fast(page, blocks)
     if multi_col:
         reasons.append("multi_column")
     if borderless_table:
         reasons.append("borderless_table")
+        complex_reasons.append("borderless_table")
 
-    if reasons:
+    if complex_reasons:
         return PageTriage(
             kind="text",
             triage=DIGITAL_COMPLEX,
             reasons=tuple(reasons),
             orientation=orientation,
         )
-    return PageTriage(kind="text", triage=DIGITAL_CLEAN, orientation=orientation)
+    return PageTriage(kind="text", triage=DIGITAL_CLEAN, reasons=tuple(reasons), orientation=orientation)
 
 
 def _triage_raster_pdf_page(page, fitz_mod, orientation: str) -> PageTriage:

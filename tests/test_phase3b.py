@@ -81,32 +81,39 @@ def test_triage_classes_on_synthetic_pages(tmp_path):
         p2.insert_text((80, 140), "2026-01-01 Clinic Alpha   100.00", fontsize=10)
         p2.insert_text((80, 164), "2026-01-02 Clinic Beta    250.00", fontsize=10)
 
-        # Page 3: digital_complex (multi-column)
+        # Page 3: multi-column only -> stays digital_clean (Tier 0 pymupdf4llm preserves reading order)
         p3 = doc.new_page(width=612, height=792)
         for i in range(6):
             p3.insert_text((50, 100 + i * 18), f"Left column body line number {i} prose.", fontsize=10)
             p3.insert_text((340, 100 + i * 18), f"Right column body line number {i} prose.", fontsize=10)
 
-        # Page 4: scan_standard (crisp black-on-white scan)
+        # Page 4: digital_complex (borderless 3-column table)
+        p4t = doc.new_page(width=612, height=792)
+        for i in range(5):
+            p4t.insert_text((60, 100 + i * 18), f"Item{i}", fontsize=10)
+            p4t.insert_text((240, 100 + i * 18), f"Code{i}", fontsize=10)
+            p4t.insert_text((420, 100 + i * 18), f"Amount{i}", fontsize=10)
+
+        # Page 5: scan_standard (crisp black-on-white scan)
         p4 = doc.new_page(width=612, height=792)
         buf = io.BytesIO()
         _render_text_image(["SCANNED EXHIBIT ONE", "Clear typed record page."]).save(buf, format="PNG")
         p4.insert_image(p4.rect, stream=buf.getvalue())
 
-        # Page 5: scan_hard (skewed scan)
+        # Page 6: scan_hard (skewed scan)
         p5 = doc.new_page(width=612, height=792)
         buf = io.BytesIO()
         _render_text_image(["SKEWED FAX PAGE", "Line two of skewed text", "Line three here",
                             "Line four tilted text"], skew_deg=6.0).save(buf, format="PNG")
         p5.insert_image(p5.rect, stream=buf.getvalue())
 
-        # Page 6: scan_hard (low contrast faint fax)
+        # Page 7: scan_hard (low contrast faint fax)
         p6 = doc.new_page(width=612, height=792)
         buf = io.BytesIO()
         _render_text_image(["FAINT FAX HEADER", "Low contrast text line"], bg=240, fg=190).save(buf, format="PNG")
         p6.insert_image(p6.rect, stream=buf.getvalue())
 
-        # Page 7: blank
+        # Page 8: blank
         doc.new_page(width=612, height=792)
         doc.save(pdf_path)
 
@@ -115,6 +122,7 @@ def test_triage_classes_on_synthetic_pages(tmp_path):
     assert classes == [
         triage.DIGITAL_CLEAN,
         triage.DIGITAL_COMPLEX,
+        triage.DIGITAL_CLEAN,
         triage.DIGITAL_COMPLEX,
         triage.SCAN_STANDARD,
         triage.SCAN_HARD,
@@ -123,7 +131,7 @@ def test_triage_classes_on_synthetic_pages(tmp_path):
     ]
     d = report.to_dict()
     assert d["triage_counts"] == {
-        "digital_clean": 1, "digital_complex": 2, "scan_standard": 1, "scan_hard": 2, "blank": 1,
+        "digital_clean": 2, "digital_complex": 2, "scan_standard": 1, "scan_hard": 2, "blank": 1,
     }
 
 
@@ -443,6 +451,48 @@ def test_docling_preserves_headers_footers_and_bates_across_scan_table_and_tiff(
             assert find_bates(md) == bates_label, name
         finally:
             res.release()
+
+
+def test_digital_multi_column_stays_on_tier0_and_preserves_reading_order(tmp_path):
+    """B2 regression: multi-column-only digital pages stay on Tier 0 pymupdf4llm (order 1.00)."""
+    from doc2md.lab import score as scoring
+
+    src = synthetic.build(synthetic.BY_NAME["multi_col_pdf"], tmp_path)
+    res = doc2md.convert(src, execution=Execution(workers=1))
+    try:
+        assert res.method == "pymupdf4llm"
+        assert res.pages[0].triage == triage.DIGITAL_CLEAN
+        assert res.pages[0].engine == "pymupdf4llm"
+        sc = scoring.score(res.markdown, synthetic.MULTI_COL_REFERENCE)
+        assert sc["recall"] == 1.0 and sc["order"] == 1.0 and sc["dup"] == 0.0
+        # Left column completes before right column starts
+        assert res.markdown.index("neurologic deficit") < res.markdown.index("DISCHARGE PLAN")
+    finally:
+        res.release()
+
+
+def test_scanned_two_column_consult_reading_order_and_title(tmp_path, monkeypatch):
+    """B2 regression: scanned two-column consult keeps centered title before left column before right column."""
+    from doc2md.lab import score as scoring
+
+    _require_docling_models(monkeypatch)
+    src = tmp_path / "scan_consult.pdf"
+    lab_compare.build_scan_twocol_consult_pdf(src)
+    res = doc2md.convert(src, execution=Execution(workers=1))
+    try:
+        assert res.method == "docling"
+        assert res.pages[0].triage in (triage.SCAN_STANDARD, triage.SCAN_HARD)
+        md = res.markdown
+        sc = scoring.score(md, lab_compare.SCAN_CONSULT_REF)
+        assert sc["recall"] >= 0.95 and sc["order"] >= 0.95 and sc["dup"] <= 0.02, sc
+        # Title must appear before left column, and left column before right column, plus header & Bates
+        assert "MERCY GENERAL HOSPITAL" in md and "LMDS-004567" in md
+        pos_title = md.index("NEUROLOGY CONSULTATION REPORT")
+        pos_left = md.index("HISTORY OF PRESENT ILLNESS")
+        pos_right = md.index("IMPRESSION AND PLAN")
+        assert pos_title < pos_left < pos_right
+    finally:
+        res.release()
 
 
 # --- 7. Network-denied sandbox-exec Docling conversion (including workers) ---

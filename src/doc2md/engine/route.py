@@ -20,9 +20,9 @@ class Router:
         self.options = options
         self.has_fast_path = bool(has_fast_path)
         self.ocr_engine = getattr(options, "ocr_engine", "auto")
+        self.legacy_ocr = self.ocr_engine == "tesseract"
         self.legacy_only = (
-            self.ocr_engine == "tesseract"
-            or not options.fast_path
+            not options.fast_path
             or options.tables == "tabula"
             or options.use_tika
         )
@@ -45,6 +45,10 @@ class Router:
         """Return ``(tier, engine)`` for a single page's triage class."""
         if self.legacy_only:
             return (LEGACY, PER_PAGE)
+        if self.legacy_ocr:
+            if self.options.force_ocr or triage in (SCAN_STANDARD, SCAN_HARD):
+                return (LEGACY, PER_PAGE)
+            return (TIER0, FAST) if self.has_fast_path else (LEGACY, PER_PAGE)
         if self.options.force_ocr:
             if triage == BLANK:
                 return (TIER0, FAST) if self.has_fast_path else (TIER1, DOCLING)
@@ -73,6 +77,13 @@ class Router:
         stay with Docling so they don't split a Docling window unnecessarily.
         """
         if self.legacy_only:
+            return {n: (LEGACY, PER_PAGE) for n in triages}
+        if self.legacy_ocr:
+            # Match main's exact whole-document rule: pymupdf4llm when every page
+            # is digital/blank, otherwise per-page pymupdf + Tesseract for the whole doc.
+            has_scan = any(tc in (SCAN_STANDARD, SCAN_HARD) for tc in triages.values())
+            if self.automatic and not has_scan:
+                return {n: (TIER0, FAST) for n in triages}
             return {n: (LEGACY, PER_PAGE) for n in triages}
 
         routes = {n: self.route_page(tc) for n, tc in triages.items()}

@@ -175,11 +175,62 @@ def build_multipage_tiff(path: Path):
     im1.save(path, format="TIFF", save_all=True, append_images=[im2])
 
 
+SCAN_CONSULT_HEADER = "MERCY GENERAL HOSPITAL | Patient: Jordan Placeholder | DOB: 01/01/1970 | MRN: SYN-004120"
+SCAN_CONSULT_TITLE = "NEUROLOGY CONSULTATION REPORT"
+SCAN_CONSULT_LEFT = [
+    "HISTORY OF PRESENT ILLNESS",
+    "Patient Jordan Placeholder is a fifty-six year old individual presenting with chronic",
+    "intermittent lumbar radiculopathy radiating into the left posterior thigh after lifting",
+    "heavy archive boxes at the office last fall. Symptoms worsen with prolonged sitting",
+    "and improve slightly with rest and gentle daily walking exercises at home.",
+]
+SCAN_CONSULT_RIGHT = [
+    "IMPRESSION AND PLAN",
+    "Clinical examination reveals mild paraspinal tenderness without focal motor weakness",
+    "or sensory loss in either lower extremity. Recommend conservative outpatient physical",
+    "therapy twice weekly for six weeks along with anti-inflammatory medication as needed",
+    "and routine follow-up evaluation in thirty days to reassess functional recovery.",
+]
+SCAN_CONSULT_FOOTER = "Page 1 of 1    LMDS-004567"
+SCAN_CONSULT_REF = " ".join([
+    SCAN_CONSULT_HEADER, SCAN_CONSULT_TITLE, *SCAN_CONSULT_LEFT, *SCAN_CONSULT_RIGHT, SCAN_CONSULT_FOOTER,
+])
+
+
+def build_scan_twocol_consult_pdf(path: Path):
+    """Build a synthetic scanned two-column neurology consult with centered title, header, and Bates footer."""
+    import pymupdf
+
+    with pymupdf.open() as src:
+        pg = src.new_page(width=PAGE_W, height=PAGE_H)
+        pg.insert_text((54, 40), SCAN_CONSULT_HEADER, fontsize=8, fontname="helv")
+        pg.insert_text((170, 82), SCAN_CONSULT_TITLE, fontsize=15, fontname="hebo")
+        pg.insert_text((54, 120), SCAN_CONSULT_LEFT[0], fontsize=10, fontname="hebo")
+        pg.insert_textbox(
+            pymupdf.Rect(54, 134, 286, 420),
+            " ".join(SCAN_CONSULT_LEFT[1:]),
+            fontsize=10, fontname="helv", align=pymupdf.TEXT_ALIGN_JUSTIFY,
+        )
+        pg.insert_text((324, 120), SCAN_CONSULT_RIGHT[0], fontsize=10, fontname="hebo")
+        pg.insert_textbox(
+            pymupdf.Rect(324, 134, 558, 420),
+            " ".join(SCAN_CONSULT_RIGHT[1:]),
+            fontsize=10, fontname="helv", align=pymupdf.TEXT_ALIGN_JUSTIFY,
+        )
+        pg.insert_text((54, 756), SCAN_CONSULT_FOOTER, fontsize=9, fontname="helv")
+        pix = pg.get_pixmap(dpi=200, colorspace=pymupdf.csRGB)
+    with pymupdf.open() as scan:
+        sp = scan.new_page(width=PAGE_W, height=PAGE_H)
+        sp.insert_image(sp.rect, stream=pix.tobytes("png"))
+        scan.save(path)
+
+
 QUALITY_CASES: list[QualityCase] = [
     QualityCase("table_pdf", "billing.pdf", synthetic.build_table_pdf,
                 synthetic.TABLE_REFERENCE, expected_table=list(synthetic.TABLE_ROWS)),
     QualityCase("multi_col_pdf", "multicol.pdf", build_multi_col_pdf, MULTI_COL_REF),
     QualityCase("scan_standard_pdf", "scan_std.pdf", build_scan_standard_pdf, SCAN_STD_REF),
+    QualityCase("scan_twocol_consult_pdf", "scan_consult.pdf", build_scan_twocol_consult_pdf, SCAN_CONSULT_REF),
     QualityCase("scan_rotated_90_pdf", "scan_rot90.pdf", build_scan_rotated_pdf, ROTATED_REF),
     QualityCase("scan_skewed_pdf", "scan_skew.pdf", build_scan_skewed_pdf, SKEWED_REF),
     QualityCase("scan_fax_pdf", "scan_fax.pdf", build_scan_fax_pdf, FAX_REF),
@@ -209,8 +260,10 @@ def compare_tiers(cases=None, *, models_dir: Optional[str] = None) -> list[dict]
                 case.build(src)
 
                 entry = {"case": case.name, "format": src.suffix.lstrip(".")}
+                # "legacy" runs main's actual path: fast_path=True (pymupdf4llm) on all-digital
+                # PDFs and per-page pymupdf + Tesseract on scanned/mixed PDFs and images.
                 for label, opts in (
-                    ("legacy", ConvertOptions(fast_path=False, ocr_engine="tesseract")),
+                    ("legacy", ConvertOptions(fast_path=True, ocr_engine="tesseract")),
                     ("docling", ConvertOptions(fast_path=True, ocr_engine="auto")),
                 ):
                     t0 = time.monotonic()

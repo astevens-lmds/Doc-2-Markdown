@@ -105,6 +105,40 @@ def build_table_pdf(path):
         doc.save(path)
 
 
+MULTI_COL_LEFT = [
+    "CLINICAL SUMMARY",
+    "Patient Jordan Placeholder presented",
+    "with acute lumbar discomfort after",
+    "lifting a heavy file box at work.",
+    "Physical examination revealed mild",
+    "tenderness without neurologic deficit.",
+]
+MULTI_COL_RIGHT = [
+    "DISCHARGE PLAN",
+    "Continue ibuprofen four hundred mg",
+    "every eight hours with food as needed.",
+    "Attend outpatient physical therapy",
+    "twice weekly for six consecutive weeks.",
+    "Return immediately for worsening pain.",
+]
+MULTI_COL_REFERENCE = " ".join([*MULTI_COL_LEFT, *MULTI_COL_RIGHT])
+
+
+def build_multi_col_pdf(path):
+    fitz = _fitz()
+    with fitz.open() as doc:
+        page = doc.new_page(width=PAGE_W, height=PAGE_H)
+        y = 90
+        for line in MULTI_COL_LEFT:
+            page.insert_text((54, y), line, fontsize=11, fontname="helv")
+            y += 18
+        y = 90
+        for line in MULTI_COL_RIGHT:
+            page.insert_text((330, y), line, fontsize=11, fontname="helv")
+            y += 18
+        doc.save(path)
+
+
 SCAN_TEXT = "SCANNED RECORD\nExhibit page one"
 
 
@@ -364,6 +398,7 @@ FIXTURES = [
     Fixture("table_pdf", "billing.pdf", build_table_pdf, TABLE_REFERENCE),
     Fixture("table_pdf_legacy", "billing.pdf", build_table_pdf, TABLE_REFERENCE,
             options={"use_pymupdf4llm": False}),
+    Fixture("multi_col_pdf", "multicol.pdf", build_multi_col_pdf, MULTI_COL_REFERENCE),
     Fixture("scan_pdf", "scan.pdf", build_scan_pdf, SCAN_TEXT.replace("\n", " "),
             ocr={1: SCAN_TEXT + "\n"}),
     Fixture("scan_bates_pdf", "scan_bates.pdf", build_scan_bates_pdf, SCAN_BATES_REFERENCE,
