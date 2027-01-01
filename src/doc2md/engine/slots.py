@@ -12,11 +12,16 @@ OS releases a slot when its holder exits, even on SIGKILL.
 """
 from __future__ import annotations
 
+import logging
+import math
 import os
 import time
 from pathlib import Path
 
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_LOGGER = logging.getLogger(__name__)
+_MIN_MEMORY_GB = 0.5
+_MAX_MEMORY_GB = 4096.0
 
 
 def default_workers(reserve: int = 2) -> int:
@@ -34,23 +39,28 @@ def default_workers(reserve: int = 2) -> int:
 def detected_memory_gb() -> float | None:
     """Detected physical RAM in GiB, or ``DOC2MD_MEMORY_GB`` when overridden (e.g. testing 16 GiB Macs)."""
     override = os.environ.get("DOC2MD_MEMORY_GB")
-    if override:
+    if override is not None and override.strip() != "":
         try:
             gb = float(override)
-            if gb > 0:
-                return gb
         except ValueError:
-            pass
+            gb = None
+        if gb is not None and math.isfinite(gb) and _MIN_MEMORY_GB <= gb <= _MAX_MEMORY_GB:
+            return gb
+        _LOGGER.warning(
+            "Ignoring invalid DOC2MD_MEMORY_GB=%r (expected finite number between %.1f and %.0f)",
+            override, _MIN_MEMORY_GB, _MAX_MEMORY_GB,
+        )
     try:
         import psutil
-        return round(psutil.virtual_memory().total / (1 << 30), 2)
+        total = round(psutil.virtual_memory().total / (1 << 30), 2)
+        return total if math.isfinite(total) and total > 0 else None
     except Exception:
         return None
 
 
 def _memory_workers() -> int:
     gb = detected_memory_gb()
-    if gb is None:
+    if gb is None or not math.isfinite(gb) or gb <= 0:
         return 1 << 16   # unknown: cores decide
     return max(1, int(gb // 4))
 
