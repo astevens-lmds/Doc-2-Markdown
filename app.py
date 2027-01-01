@@ -415,13 +415,14 @@ JOB_FIELDS = {"status", "filename", "input_name", "updated_at", "started_at", "e
               "provider", "percent", "current", "total", "message", "cost_info", "warnings",
               "failed_pages", "error", "resumable", "pages", "accounting", "page_counts", "volumes",
               "estimate", "artifacts", "download_name", "volumes_name", "unverified", "output_format",
-              "page_range", "page_details", "screen_findings", "has_source_preview",
+              "page_range", "page_details", "page_map", "screen_findings", "has_source_preview",
               "needs_review_count", "trust_summary", "preset", "low_memory"}
 # Cancel tokens of running/queued jobs. A page job ("pages" in its state) keeps its
 # input copy and page checkpoints until it succeeds, so it can be resumed.
 _CANCELS = {}
-# Job IDs currently executing a single-page re-run (protected by _JOBS_LOCK).
+# Job IDs currently executing a single-page re-run and their cancel tokens (protected by _JOBS_LOCK).
 _RERUN_ACTIVE = set()
+_RERUN_CANCELS = {}
 # Bounded FIFO dispatcher: at most one web conversion runs at a time, and its
 # PDF page workers draw on the shared machine-wide slot pool (CLI, MCP, web).
 _JOB_QUEUE = deque()
@@ -433,33 +434,6 @@ _OCR_DOWNLOAD_LOCK = threading.Lock()
 
 def _valid_job_id(job_id):
     return isinstance(job_id, str) and bool(re.fullmatch(r"[a-f0-9]{32}", job_id))
-
-
-def _page_body(block):
-    """A page slice's text without its marker, separators and whitespace."""
-    text = PAGE_MARKER_RE.sub("", block or "")
-    return re.sub(r"(?m)^\s*-{3,}\s*$", "", text).strip()
-
-
-def _page_spans(markdown_text, page_num):
-    """``(start, end)`` of every block that starts with a marker for ``page_num``."""
-    matches = list(PAGE_MARKER_RE.finditer(markdown_text or ""))
-    return [(m.start(), matches[i + 1].start() if i + 1 < len(matches) else len(markdown_text))
-            for i, m in enumerate(matches) if int(m.group(1)) == page_num]
-
-
-def _parse_page_slices(markdown_text):
-    """Split Markdown by ``[[PAGE_START: N]]`` markers into ``{page_num: slice_text}``."""
-    matches = list(PAGE_MARKER_RE.finditer(markdown_text))
-    if not matches:
-        return {}
-    slices = {}
-    for idx, match in enumerate(matches):
-        page_num = int(match.group(1))
-        start = match.start()
-        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(markdown_text)
-        slices[page_num] = markdown_text[start:end]
-    return slices
 
 
 def _screen_pdf(path, source_id, cancel=None):
@@ -490,8 +464,27 @@ def _screen_pdf(path, source_id, cancel=None):
     }
 
 
+def _count_page_chars_from_map(output_md_path, page_map):
+    """Compute per-page non-whitespace line char counts directly from ``page_map`` byte spans."""
+    from doc2md.engine.assemble import validate_page_map
+    entries = validate_page_map(page_map)
+    if not entries:
+        return None
+    counts = {}
+    try:
+        with open(output_md_path, "rb") as stream:
+            for entry in entries:
+                stream.seek(entry["start"])
+                raw = stream.read(entry["end"] - entry["start"])
+                text = raw.decode("utf-8", errors="replace")
+                counts[entry["page"]] = sum(len(line.strip()) for line in text.splitlines())
+    except OSError:
+        return None
+    return counts
+
+
 def _count_page_chars(output_md_path):
-    """Stream ``output.md`` line-by-line to compute per-page body char counts without loading the whole file."""
+    """Fallback char counter for legacy whole-document conversions without a page map."""
     counts = {}
     current_page = None
     try:
@@ -527,7 +520,7 @@ def _expected_text_blank_pages(pdf_path, blank_page_nums):
 
 
 def _build_page_details(pages, output_md_path, screen_findings=None, *,
-                        source_pdf_path=None, expected_text_pages=None):
+                        source_pdf_path=None, expected_text_pages=None, page_map=None):
     """Compact per-page metadata for side-by-side review and 3b triage/fallback display.
 
     Engine audit findings are combined with the following review checks:
@@ -544,7 +537,11 @@ def _build_page_details(pages, output_md_path, screen_findings=None, *,
     screen_by_page = {}
     for w in (screen_findings or {}).get("warnings", []):
         screen_by_page.setdefault(w["page"], []).append(w["code"])
-    char_counts = _count_page_chars(output_md_path) if output_md_path.is_file() else {}
+    char_counts = None
+    if page_map is not None and output_md_path.is_file():
+        char_counts = _count_page_chars_from_map(output_md_path, page_map)
+    if char_counts is None:
+        char_counts = _count_page_chars(output_md_path) if output_md_path.is_file() else {}
     ok_chars = sorted(
         char_counts.get(p.number, 0)
         for p in pages
@@ -704,6 +701,7 @@ def _save_job(state):
     with tempfile.TemporaryDirectory(dir=directory) as stage:
         index = Path(stage) / "job.json"
         index.write_text(json.dumps(record), encoding="utf-8")
+        os.chmod(index, 0o600, follow_symlinks=False)
         os.replace(index, directory / "job.json")
 
 
@@ -1133,8 +1131,18 @@ def _run_pages(job_id, job_dir):
                      trust_summary=result.trust_summary(), page_counts=result.page_counts(), volumes=[])
             return
         # A partial result is named .partial everywhere: download, archive, index and volumes.
+        from doc2md.engine.assemble import build_page_map
         stem = Path(state["filename"]).stem + (".partial" if failed else "")
-        artifacts = {"output.md": _stage_file(job_dir, "output.md", result.write_markdown)}
+        page_map_entries = []
+
+        def _write_md_and_map(stream):
+            _, entries = result.write_markdown_with_map(stream)
+            if entries:
+                page_map_entries.extend(entries)
+
+        md_digest = _stage_file(job_dir, "output.md", _write_md_and_map)
+        artifacts = {"output.md": md_digest}
+        page_map = build_page_map(md_digest, page_map_entries) if page_map_entries else None
         volumes = []
         if spec.get("split_pages"):
             volumes, artifacts["volumes.zip"] = _volume_zip(job_dir, input_path, result, spec["split_pages"], stem)
@@ -1143,12 +1151,14 @@ def _run_pages(job_id, job_dir):
         page_details = _build_page_details(
             result.pages, job_dir / "output.md", screen_findings,
             source_pdf_path=input_path if is_pdf else None,
+            page_map=page_map,
         )
         cost_info = {"cost": 0, "input_tokens": 0, "output_tokens": result.usage.output_tokens,
                      "estimated_tokens": True, "method": result.method, "page_count": len(result.pages),
                      "failed_pages": failed, "blank_pages": result.blank_pages, "warnings": warnings}
-        # Commit: the job record, with every artifact's digest, is written atomically after
-        # all artifacts exist. Only then are the input copy and page checkpoints removed.
+        # Commit: the job record, with every artifact's digest and the out-of-band page map,
+        # is written atomically after all artifacts exist. Only then are the input copy and
+        # page checkpoints removed.
         _set_job(job_id, durable=True, status="partial" if failed else "done", percent=100,
                  current=len(result.pages), total=len(result.pages),
                  elapsed_s=round(time.monotonic() - started, 2),
@@ -1157,7 +1167,7 @@ def _run_pages(job_id, job_dir):
                  trust_summary=result.trust_summary(), page_counts=result.page_counts(), volumes=volumes, resumable=False, error=None,
                  artifacts=artifacts, download_name=stem + ".md",
                  volumes_name=stem + ".volumes.zip" if volumes else None,
-                 page_details=page_details, screen_findings=screen_findings,
+                 page_details=page_details, page_map=page_map, screen_findings=screen_findings,
                  needs_review_count=sum(1 for p in page_details if p.get("needs_review")),
                  has_source_preview=is_pdf, review_source=input_path if is_pdf else None)
         result.release()
@@ -1388,6 +1398,11 @@ def convert():
 def cancel_job(job_id):
     token = _CANCELS.get(job_id)
     if token is None:
+        with _JOBS_LOCK:
+            rerun_token = _RERUN_CANCELS.get(job_id)
+        if rerun_token is not None:
+            rerun_token.cancel()
+            return jsonify(status="cancelling", job_id=job_id)
         return jsonify(error="Job is not running"), 409
     token.cancel()
     # If the job is still waiting in the FIFO queue (not yet active), remove and finalize it immediately.
@@ -1693,34 +1708,231 @@ def convert_folder():
                    truncated=truncated, folder=folder.name)
 
 
-def _verified_markdown_text(job_id, state):
-    """Return verified UTF-8 text of ``output.md`` for a done/partial job, or None."""
-    artifacts = state.get("artifacts")
-    expected = artifacts.get("output.md") if isinstance(artifacts, dict) else None
-    if not isinstance(expected, str):
+def _valid_page_details(details):
+    """Validate a job's ``page_details`` list and return it sorted by page number, or None."""
+    if not isinstance(details, list) or not details:
         return None
-    stream = _open_artifact(TEMP_DIR / job_id, "output.md")
+    valid_statuses = {"ok", "blank", "failed", "skipped"}
+    seen = set()
+    normalized = []
+    for item in details:
+        if not isinstance(item, dict):
+            return None
+        num = item.get("number")
+        status = item.get("status")
+        if type(num) is not int or num < 1 or num in seen or status not in valid_statuses:
+            return None
+        seen.add(num)
+        normalized.append(item)
+    if seen != set(range(1, len(normalized) + 1)):
+        return None
+    normalized.sort(key=lambda d: d["number"])
+    return normalized
+
+
+def _load_disk_job_record(job_dir):
+    """Read and parse ``job.json`` safely (regular single-link file, no symlink)."""
+    stream = _open_artifact(job_dir, "job.json")
     if stream is None:
         return None
-    copied = _snapshot(stream, expected)
-    if copied is None:
+    try:
+        with stream:
+            data = json.loads(stream.read().decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
         return None
-    snap, _ = copied
-    with snap:
-        return snap.read().decode("utf-8", errors="replace")
+    return data if isinstance(data, dict) else None
+
+
+def _check_rerun_eligibility(job_id, state, page_num=None, *, verify_disk=True):
+    """Check whether single-page re-run is allowed for ``job_id`` (and optional ``page_num``).
+
+    Returns ``(ok, status_code, reason, verified)``. Never parses Markdown text.
+    """
+    from doc2md.engine.assemble import validate_page_map, verify_page_map_stream
+
+    if not RERUN_ENABLED:
+        return False, 404, "Re-running a single page is not available in this version.", None
+    if not state or state.get("status") not in {"done", "partial"}:
+        return False, 409, "Only finished jobs can re-run a page.", None
+
+    fmt = (state.get("output_format") or "markdown").strip().lower()
+    if fmt != "markdown":
+        return (
+            False,
+            409,
+            f"Single-page re-run is only available for Markdown output, not {fmt.upper()}.",
+            None,
+        )
+
+    artifacts = state.get("artifacts")
+    is_split = bool(
+        state.get("volumes")
+        or (state.get("pages") or {}).get("split_pages")
+        or (isinstance(artifacts, dict) and "volumes.zip" in artifacts)
+    )
+    if is_split:
+        return (
+            False,
+            409,
+            "Single-page re-run is not available for split-volume jobs. Convert the file again to update a page.",
+            None,
+        )
+
+    input_name = (state.get("input_name") or "").lower()
+    if not input_name.endswith(".pdf"):
+        return (
+            False,
+            409,
+            "Single-page re-run is only available for PDF files converted to Markdown.",
+            None,
+        )
+
+    details = _valid_page_details(state.get("page_details"))
+    if details is None:
+        return (
+            False,
+            409,
+            "This job's page record is missing or damaged. Convert the file again to re-run pages.",
+            None,
+        )
+
+    if page_num is not None:
+        entry = next((d for d in details if d["number"] == page_num), None)
+        if entry is None:
+            return False, 404, "Page out of range", None
+        if entry.get("status") == "skipped":
+            return (
+                False,
+                409,
+                f"Page {page_num} was skipped (outside the converted page range).",
+                None,
+            )
+
+    page_map = state.get("page_map")
+    if page_map is None:
+        return (
+            False,
+            409,
+            "This job has no page map (older conversion). Convert the file again to re-run pages.",
+            None,
+        )
+
+    job_dir = TEMP_DIR / job_id
+    if verify_disk:
+        disk_record = _load_disk_job_record(job_dir)
+        if disk_record is None or any(
+            disk_record.get(k) != state.get(k)
+            for k in ("status", "artifacts", "page_map", "page_details", "output_format", "volumes")
+        ):
+            return (
+                False,
+                409,
+                "This job's record was changed outside Doc-2-Markdown. Convert the file again.",
+                None,
+            )
+
+    expected_digest = artifacts.get("output.md") if isinstance(artifacts, dict) else None
+    if not isinstance(expected_digest, str):
+        return (
+            False,
+            409,
+            "This job's output digest is missing or changed. Convert the file again.",
+            None,
+        )
+
+    expected_pages = [d["number"] for d in details if d["status"] != "skipped"]
+    if validate_page_map(page_map, expected_digest=expected_digest, expected_pages=expected_pages) is None:
+        return (
+            False,
+            409,
+            "This job's page map is damaged or was changed outside Doc-2-Markdown. Convert the file again.",
+            None,
+        )
+
+    preview_stream = _open_artifact(job_dir, REVIEW_SOURCE_NAME)
+    if preview_stream is None:
+        return (
+            False,
+            409,
+            "The original PDF for this job is missing or was changed outside Doc-2-Markdown. Convert the file again.",
+            None,
+        )
+    preview_stream.close()
+
+    if not verify_disk:
+        return True, 200, None, None
+
+    md_stream = _open_artifact(job_dir, "output.md")
+    if md_stream is None:
+        return (
+            False,
+            409,
+            "The saved output is missing or was changed outside Doc-2-Markdown. Convert the file again.",
+            None,
+        )
+    with md_stream:
+        verified = verify_page_map_stream(
+            md_stream,
+            page_map,
+            expected_digest=expected_digest,
+            expected_pages=expected_pages,
+            extract_page=page_num,
+        )
+    if verified is None:
+        return (
+            False,
+            409,
+            "The saved output or page map was changed outside Doc-2-Markdown. Convert the file again.",
+            None,
+        )
+    return True, 200, None, verified
 
 
 def _stream_verified_markdown_page(job_id, state, page_num=None, offset=0, limit=60_000):
     """Stream-verify ``output.md`` without holding the whole document in memory.
 
-    When ``page_num`` is given and markers exist, returns only that page's text.
-    Otherwise returns a paginated slice ``[offset:offset+limit]``.
+    Uses the out-of-band ``page_map`` whenever present and valid so fake markers
+    in document text never split or misattribute pages. Falls back to paginated
+    streaming for unpaginated formats (DOCX/TXT/etc.) or legacy jobs without a
+    page map.
     """
+    from doc2md.engine.assemble import verify_page_map_stream
+
     artifacts = state.get("artifacts")
     expected = artifacts.get("output.md") if isinstance(artifacts, dict) else None
     if not isinstance(expected, str):
         return None
-    stream = _open_artifact(TEMP_DIR / job_id, "output.md")
+    job_dir = TEMP_DIR / job_id
+
+    page_map = state.get("page_map")
+    if page_map is not None:
+        stream = _open_artifact(job_dir, "output.md")
+        if stream is None:
+            return None
+        with stream:
+            verified = verify_page_map_stream(
+                stream,
+                page_map,
+                expected_digest=expected,
+                extract_page=page_num,
+            )
+        if verified is not None:
+            pages = [entry["page"] for entry in verified["entries"]]
+            found = page_num is None or page_num in pages
+            text = (
+                verified["extracted"].decode("utf-8", errors="replace")
+                if (page_num is not None and page_num in pages and verified["extracted"] is not None)
+                else None
+            )
+            return {
+                "has_markers": True,
+                "found": found,
+                "text": text,
+                "pages": pages,
+                "truncated": bool(verified["extracted_truncated"]),
+            }
+
+    stream = _open_artifact(job_dir, "output.md")
     if stream is None:
         return None
     digest = hashlib.sha256()
@@ -1806,9 +2018,32 @@ def job_pages(job_id):
         has_preview.close()
 
     if page_num is not None:
+        detail = next((d for d in details if d.get("number") == page_num), None)
+        if detail is not None and detail.get("status") == "skipped":
+            rerun_ok, _, rerun_reason, _ = _check_rerun_eligibility(
+                job_id, state, page_num=page_num, verify_disk=True
+            )
+            return jsonify(
+                job_id=job_id,
+                page=page_num,
+                detail=detail,
+                markdown="",
+                skipped=True,
+                offset=0,
+                next_offset=None,
+                total_chars=0,
+                truncated=False,
+                has_source_preview=has_preview is not None,
+                rerun_available=rerun_ok,
+                rerun_unavailable_reason=rerun_reason,
+            )
         if not streamed["found"] or streamed["text"] is None:
             return jsonify(error="Page not found"), 404
-        detail = next((d for d in details if d.get("number") == page_num), {"number": page_num, "status": "ok"})
+        if detail is None:
+            detail = {"number": page_num, "status": "ok"}
+        rerun_ok, _, rerun_reason, _ = _check_rerun_eligibility(
+            job_id, state, page_num=page_num, verify_disk=True
+        )
         return jsonify(
             job_id=job_id,
             page=page_num,
@@ -1819,8 +2054,13 @@ def job_pages(job_id):
             total_chars=streamed.get("total_chars", len(streamed["text"])),
             truncated=bool(streamed.get("truncated")),
             has_source_preview=has_preview is not None,
+            rerun_available=rerun_ok,
+            rerun_unavailable_reason=rerun_reason,
         )
 
+    rerun_ok, _, rerun_reason, _ = _check_rerun_eligibility(
+        job_id, state, page_num=None, verify_disk=True
+    )
     return jsonify(
         job_id=job_id,
         filename=state.get("input_name") or state.get("filename"),
@@ -1832,6 +2072,8 @@ def job_pages(job_id):
         screen_findings=state.get("screen_findings"),
         is_pdf=is_pdf,
         has_source_preview=has_preview is not None,
+        rerun_available=rerun_ok,
+        rerun_unavailable_reason=rerun_reason,
         total_pages=len(details) if details else (len(streamed["pages"]) if streamed["pages"] else 1),
         page_details=details,
         trust_summary=state.get("trust_summary"),
@@ -1901,51 +2143,66 @@ def _backup_output_file(job_dir):
         raise
 
 
-# Single-page re-run is off in this release. Page boundaries live inside the Markdown as
-# [[PAGE_START]] lines, and document text can imitate them; reviews kept finding splices that
-# lost text. It returns once page boundaries are stored outside the text (see CHANGELOG).
-RERUN_ENABLED = False
+# Single-page re-run uses out-of-band byte-offset page maps bound to the output
+# file's SHA-256 digest and never parses [[PAGE_START]] markers from Markdown.
+RERUN_ENABLED = True
+
+
+class _SpliceMismatch(Exception):
+    """Raised when on-disk output or page map fails verification during splice."""
 
 
 @app.post("/api/jobs/<job_id>/page/<int:page_num>/rerun")
 def rerun_job_page(job_id, page_num):
-    """Re-run OCR/conversion on a single PDF page and splice it atomically into the verified output."""
+    """Re-run OCR/conversion on a single PDF page and splice its exact byte span atomically."""
     if not RERUN_ENABLED:
         return jsonify(error="Re-running a single page is not available in this version."), 404
-    from doc2md import ConvertOptions, convert as convert_document
+    from doc2md import CancelToken, ConvertOptions, convert as convert_document
     from doc2md.engine import Execution
+    from doc2md.engine.assemble import page_marker_bytes, splice_page_stream
     from doc2md.engine.docling_engine import clear_converter_cache
     from doc2md.engine.slots import default_workers, shared_slots
+    from doc2md.errors import Cancelled
     from doc2md.results import PageReport
+
     if not _valid_job_id(job_id) or page_num < 1:
         return jsonify(error="Unknown page"), 404
+
     with _JOBS_LOCK:
         cur = _JOBS.get(job_id)
-        if not cur or cur["status"] not in {"done", "partial"}:
-            return jsonify(error="Only finished jobs can re-run a page"), 409
-        details = [d for d in (cur.get("page_details") or []) if isinstance(d, dict) and "number" in d]
-        if not details:
-            return jsonify(error="This job has no page record. Convert the file again to re-run pages."), 409
-        entry = next((d for d in details if d["number"] == page_num), None)
-        if entry is None:
-            return jsonify(error="Page out of range"), 404
-        if entry.get("status") == "skipped":
-            return jsonify(error="This page was not part of the conversion."), 409
+        if cur is None:
+            return jsonify(error="Unknown job"), 404
+        if cur["status"] not in {"done", "partial"}:
+            return jsonify(error="Only finished jobs can re-run a page."), 409
         if job_id in _CANCELS:
-            return jsonify(error="Job is currently active"), 409
+            return jsonify(error="Job is currently active."), 409
         if job_id in _RERUN_ACTIVE:
             return jsonify(error="A page re-run is already running for this job."), 409
+        ok, code, reason, _ = _check_rerun_eligibility(
+            job_id, cur, page_num=page_num, verify_disk=False
+        )
+        if not ok:
+            return jsonify(error=reason), code
+        cancel_token = CancelToken()
         _RERUN_ACTIVE.add(job_id)
+        _RERUN_CANCELS[job_id] = cancel_token
         state = dict(cur)
+
     try:
         job_dir = TEMP_DIR / job_id
+        # Verify on-disk record, output.md digest, and every page span SHA-256 before doing work.
+        ok, code, reason, verified = _check_rerun_eligibility(
+            job_id, state, page_num=page_num, verify_disk=True
+        )
+        if not ok:
+            return jsonify(error=reason), code
+
         opened = _open_artifact(job_dir, REVIEW_SOURCE_NAME)
         if opened is None:
-            return jsonify(error="Original PDF is not available to re-run this page"), 404
-        existing_md = _verified_markdown_text(job_id, state)
-        if existing_md is None:
-            opened.close()
-            return jsonify(error="The saved output changed. Convert the file again."), 409
+            return jsonify(
+                error="The original PDF for this job is missing or was changed outside Doc-2-Markdown. Convert the file again."
+            ), 409
+
         payload = request.get_json(silent=True) or {}
         orig_force_ocr = bool(
             (state.get("pages") or {}).get("use_ocr")
@@ -1960,6 +2217,17 @@ def rerun_job_page(job_id, page_num):
         else:
             force_ocr = orig_force_ocr
 
+        old_details = _valid_page_details(state.get("page_details"))
+        prev_entry = next(d for d in old_details if d["number"] == page_num)
+        prev_status = prev_entry["status"]
+        expected_pages = [d["number"] for d in old_details if d["status"] != "skipped"]
+        expected_digest = state["artifacts"]["output.md"]
+
+        old_marker = page_marker_bytes(page_num)
+        old_extracted = verified.get("extracted") or b""
+        old_body_bytes = old_extracted[len(old_marker):] if old_extracted.startswith(old_marker) else old_extracted
+        old_has_text = bool(old_body_bytes.decode("utf-8", errors="replace").strip())
+
         limits = _limits()
         budget = min(limits.max_page_workers, default_workers())
         docling_cap = min(limits.max_page_workers, default_workers(docling=True))
@@ -1968,9 +2236,15 @@ def rerun_job_page(job_id, page_num):
                 copy_path = Path(stage_dir) / (state.get("input_name") or "document.pdf")
                 with opened, open(copy_path, "wb") as out:
                     shutil.copyfileobj(opened, out, 1 << 20)
+                if cancel_token.cancelled:
+                    return jsonify(
+                        error="Page re-run cancelled. Previous verified output was kept.",
+                        cancelled=True,
+                    ), 409
                 result = convert_document(
                     copy_path,
                     ConvertOptions(force_ocr=force_ocr, page_range=(page_num, page_num)),
+                    cancel=cancel_token,
                     execution=Execution(
                         max_workers=1,
                         min_parallel_windows=1,
@@ -1979,6 +2253,11 @@ def rerun_job_page(job_id, page_num):
                     ),
                 )
                 try:
+                    if cancel_token.cancelled:
+                        return jsonify(
+                            error="Page re-run cancelled. Previous verified output was kept.",
+                            cancelled=True,
+                        ), 409
                     page_report = next((p for p in result.pages if p.number == page_num), None)
                     if page_report is None:
                         return jsonify(error="Page out of range"), 404
@@ -1987,63 +2266,107 @@ def rerun_job_page(job_id, page_num):
                             error=f"Re-run failed on page {page_num}. Previous verified output was kept.",
                             page_status="failed",
                         ), 422
-                    # The saved Markdown must carry exactly the converted pages' markers, in
-                    # order, and the re-run exactly one marker: document text can contain lines
-                    # that read like markers, and any surplus makes page boundaries untrustworthy.
-                    expected = [d["number"] for d in state["page_details"]
-                                if isinstance(d, dict) and d.get("status") != "skipped"]
-                    saved = [int(m.group(1)) for m in PAGE_MARKER_RE.finditer(existing_md)]
-                    rerun = [int(m.group(1)) for m in PAGE_MARKER_RE.finditer(result.markdown)]
-                    new_spans = _page_spans(result.markdown, page_num)
-                    old_spans = _page_spans(existing_md, page_num)
-                    if saved != expected or rerun != [page_num] or len(new_spans) != 1 or len(old_spans) != 1:
-                        # Document text can contain a line that looks like a page marker.
-                        # Never guess which block is the page: refuse and keep the output.
-                        return jsonify(error=("This page's boundaries are ambiguous in the saved Markdown; "
-                                              "previous output was kept."), page_status="ambiguous"), 409
-                    new_block = result.markdown[slice(*new_spans[0])]
-                    old_start, old_end = old_spans[0]
-                    old_block = existing_md[old_start:old_end]
-                    if _page_body(old_block) and not _page_body(new_block):
-                        # Compared on the verified text itself, not the recorded status: an
-                        # empty re-run (blank, or "ok" with no content) never erases a page.
+                    body_obj = getattr(result, "body", None)
+                    if body_obj is None or not hasattr(body_obj, "iter_pages"):
                         return jsonify(
-                            error=(f"Re-run found no text on page {page_num}, which had text before. "
-                                   "Previous verified output was kept."),
-                            page_status=page_report.status,
-                        ), 422
+                            error="Re-run did not produce structured page output. Previous verified output was kept."
+                        ), 409
+                    emitted = list(body_obj.iter_pages())
+                    if len(emitted) != 1 or emitted[0][0] != page_num or not isinstance(emitted[0][1], str):
+                        return jsonify(
+                            error="Re-run did not return a single page body. Previous verified output was kept."
+                        ), 409
+                    new_body_text = emitted[0][1]
+                    new_has_text = bool(new_body_text.strip())
+                    text_expected = (
+                        page_num in _expected_text_blank_pages(copy_path, {page_num})
+                        or getattr(page_report, "triage", None) not in (None, "", "blank", "empty")
+                    )
+                    if not new_has_text:
+                        if prev_status == "ok" and old_has_text:
+                            return jsonify(
+                                error=(f"Re-run found no text on page {page_num}, which had text before. "
+                                       "Previous verified output was kept."),
+                                page_status=page_report.status,
+                            ), 422
+                        if text_expected or prev_status == "failed":
+                            return jsonify(
+                                error=(f"Re-run found no text on page {page_num}, where text was expected. "
+                                       "Previous verified output was kept."),
+                                page_status=page_report.status,
+                            ), 422
                 finally:
                     result.release()
+        except Cancelled:
+            return jsonify(
+                error="Page re-run cancelled. Previous verified output was kept.",
+                cancelled=True,
+            ), 409
         except Exception:
             app.logger.warning("Single-page rerun failed (job=%s, page=%d)", job_id, page_num)
             return jsonify(error="Could not re-run this page. Previous verified output was kept."), 500
 
-        # Splice the single page back into existing_md at exactly the span compared above.
-        start, end = old_start, old_end
-        updated_md = existing_md[:start] + new_block.rstrip("\n") + ("\n\n" if end < len(existing_md) else "\n") + existing_md[end:]
+        if cancel_token.cancelled:
+            return jsonify(
+                error="Page re-run cancelled. Previous verified output was kept.",
+                cancelled=True,
+            ), 409
 
-        # Write to staged output.next.md while keeping verified output.md untouched.
-        new_digest = _stage_file(job_dir, "output.next.md", lambda s: s.write(updated_md.encode("utf-8")))
-        old_details = list(state.get("page_details") or [])
-        by_num = {d["number"]: d for d in old_details if isinstance(d, dict) and "number" in d}
-        total_pages = len(old_details)   # trusted page record, never counted from markers
+        # Stream-verify output.md again while splicing only page_num's byte span into output.next.md.
+        splice_info = {}
+
+        def _write_spliced(out_stream):
+            in_stream = _open_artifact(job_dir, "output.md")
+            if in_stream is None:
+                raise _SpliceMismatch()
+            with in_stream:
+                res = splice_page_stream(
+                    in_stream,
+                    out_stream,
+                    state["page_map"],
+                    expected_digest=expected_digest,
+                    expected_pages=expected_pages,
+                    page_num=page_num,
+                    new_body_text=new_body_text,
+                )
+            if res is None:
+                raise _SpliceMismatch()
+            splice_info.update(res)
+
+        try:
+            new_digest = _stage_file(job_dir, "output.next.md", _write_spliced)
+        except _SpliceMismatch:
+            return jsonify(
+                error="The saved output or page map was changed outside Doc-2-Markdown. Convert the file again."
+            ), 409
+
+        new_page_map = splice_info["page_map"]
+        if new_digest != new_page_map["sha256"]:
+            (job_dir / "output.next.md").unlink(missing_ok=True)
+            return jsonify(error="Staged output verification failed. Previous verified output was kept."), 500
+
+        by_num = {d["number"]: d for d in old_details}
+        total_pages = len(old_details)
         reports = []
         for n in range(1, total_pages + 1):
             if n == page_num:
                 reports.append(page_report)
             else:
-                prev = by_num.get(n, {})
-                reports.append(PageReport(n, prev.get("status", "ok")))
+                prev = by_num[n]
+                reports.append(PageReport(
+                    n,
+                    prev["status"],
+                    triage=prev.get("triage"),
+                    engine=prev.get("engine"),
+                    fallback=bool(prev.get("fallback")),
+                ))
         new_details = _build_page_details(
-            reports, job_dir / "output.next.md", state.get("screen_findings"),
+            reports,
+            job_dir / "output.next.md",
+            state.get("screen_findings"),
             source_pdf_path=job_dir / REVIEW_SOURCE_NAME,
+            page_map=new_page_map,
         )
-        # Preserve any prior 3b triage/engine/fallback metadata on untouched pages.
-        for entry in new_details:
-            if entry["number"] != page_num and entry["number"] in by_num:
-                for extra_key in ("triage", "engine", "fallback"):
-                    if extra_key in by_num[entry["number"]]:
-                        entry[extra_key] = by_num[entry["number"]][extra_key]
         failed = [d["number"] for d in new_details if d["status"] == "failed"]
         blank = [d["number"] for d in new_details if d["status"] == "blank"]
         counts = {"ok": 0, "blank": 0, "failed": 0, "skipped": 0}
@@ -2068,8 +2391,7 @@ def rerun_job_page(job_id, page_num):
             accounting=accounting,
             cost_info=cost_info,
             artifacts=artifacts,
-            volumes=[],
-            volumes_name=None,
+            page_map=new_page_map,
             download_name=stem + ".md",
             page_details=new_details,
             needs_review_count=sum(1 for p in new_details if p.get("needs_review")),
@@ -2083,6 +2405,13 @@ def rerun_job_page(job_id, page_num):
 
         # Commit record and swap output.md atomically under _JOBS_LOCK.
         with _JOBS_LOCK:
+            if cancel_token.cancelled:
+                (job_dir / "output.next.md").unlink(missing_ok=True)
+                (job_dir / "output.prev.md").unlink(missing_ok=True)
+                return jsonify(
+                    error="Page re-run cancelled. Previous verified output was kept.",
+                    cancelled=True,
+                ), 409
             try:
                 _save_job(next_state)
             except OSError:
@@ -2102,15 +2431,16 @@ def rerun_job_page(job_id, page_num):
                 return jsonify(error="Could not replace output file. Previous verified output was kept."), 500
             _JOBS[job_id] = next_state
 
-        # Post-commit cleanup: remove stale volumes.zip and backup file.
-        (job_dir / "volumes.zip").unlink(missing_ok=True)
+        # Post-commit cleanup: remove backup file.
         (job_dir / "output.prev.md").unlink(missing_ok=True)
         updated_detail = next(d for d in new_details if d["number"] == page_num)
-        return jsonify(job=_get_job(job_id), page=updated_detail, markdown=new_block, force_ocr=force_ocr)
+        new_page_md = (old_marker + splice_info["new_body"]).decode("utf-8", errors="replace")
+        return jsonify(job=_get_job(job_id), page=updated_detail, markdown=new_page_md, force_ocr=force_ocr)
     finally:
         clear_converter_cache()
         with _JOBS_LOCK:
             _RERUN_ACTIVE.discard(job_id)
+            _RERUN_CANCELS.pop(job_id, None)
 
 
 @app.post("/api/jobs/download-zip")

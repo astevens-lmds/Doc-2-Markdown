@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.3.0a2] - 2027-01-01 — Single-page re-run
+
+- **Rebuilt single-page re-run with out-of-band byte-offset page maps (`RERUN_ENABLED = True`).**
+  - `doc2md.engine.assemble` (`write_assembled_markdown`, `PageSet.write_with_page_map`) now records a `page_map` alongside the assembled UTF-8 bytes directly from the final per-page texts handed to assembly (never by searching the Markdown text). Each non-skipped page stores its page number, exact `[start, end)` byte offsets in `output.md`, and the SHA-256 of its body bytes, bound in `job.json` to `artifacts["output.md"]`. Conversion output stays byte-identical.
+  - `POST /api/jobs/<id>/page/<n>/rerun` verifies the full output file SHA-256, `job.json` record integrity, every page marker, and every page span SHA-256 before splicing only the target page's body span by byte offset (keeping its `[[PAGE_START: N]]` marker line and every other page byte-identical), recomputing later offsets and hashes, and committing output and record atomically with crash recovery, per-job locking, cooperative cancellation (`POST /api/jobs/<id>/cancel`), and consistent page accounting (`.partial` naming and status).
+  - Removed marker-parsing re-run helpers (`_page_spans`, `_page_body`, `_parse_page_slices`). Re-run returns `409` and hides the UI button with a plain-English tooltip reason for older jobs without a page map, split-volume jobs, non-Markdown output formats (DOCX, TXT) and non-PDF inputs, skipped pages in page-range jobs, and jobs whose record or output changed outside Doc-2-Markdown.
+
 ## [3.3.0a1] - 2027-01-01 — Page review and legal records
 
 - Compare each page with its source text or raw OCR, accounting for list bullets and HTML entities. Report missing characters and digits in CLI JSON, MCP jobs and web review. Flag losses of at least 2%, two missing digits, or a missing digit next to `$`, `/`, `.` or `%`.

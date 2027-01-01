@@ -71,6 +71,9 @@ class TextBody:
         stream.write(self._text.encode("utf-8"))
         return len(self._text)
 
+    def write_with_page_map(self, stream, volume=None, volumes=0):
+        return self.write(stream, volume, volumes), None
+
     def segments(self, pages_per_segment: int = 100):
         yield 0, 0, self._text
 
@@ -137,6 +140,12 @@ class ConversionResult:
     def write_markdown(self, stream) -> int:
         """Write the Markdown as UTF-8 to a binary stream; return characters written."""
         return self.body.write(stream)
+
+    def write_markdown_with_map(self, stream):
+        """Write UTF-8 Markdown and return ``(chars, page_map_entries or None)``."""
+        if hasattr(self.body, "write_with_page_map"):
+            return self.body.write_with_page_map(stream)
+        return self.body.write(stream), None
 
     def release(self) -> None:
         """Delete page checkpoints behind this result (after publishing it)."""

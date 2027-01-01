@@ -431,3 +431,103 @@ test('upload preflight switches estimates without uploading a second time', asyn
     assert.ok(meta.textContent.includes(frontend.formatDuration(134)));
     assert.equal(requests, 1);
 });
+
+test('unavailable re-run hides button, sets tooltip reason, and ignores clicks', async () => {
+    const cases = [
+        {
+            name: 'older job without page map',
+            metaReason: 'This job has no page map (older conversion). Convert the file again to re-run pages.',
+            pageStatus: 'ok',
+            pageAvailable: false,
+            pageReason: 'This job has no page map (older conversion). Convert the file again to re-run pages.',
+        },
+        {
+            name: 'split-volume job',
+            metaReason: 'Single-page re-run is not available for split-volume jobs. Convert the file again to update a page.',
+            pageStatus: 'ok',
+            pageAvailable: false,
+            pageReason: 'Single-page re-run is not available for split-volume jobs. Convert the file again to update a page.',
+        },
+        {
+            name: 'DOCX output format',
+            metaReason: 'Single-page re-run is only available for Markdown output, not DOCX.',
+            pageStatus: 'ok',
+            pageAvailable: false,
+            pageReason: 'Single-page re-run is only available for Markdown output, not DOCX.',
+        },
+        {
+            name: 'skipped page in range job',
+            metaAvailable: true,
+            metaReason: null,
+            pageStatus: 'skipped',
+            pageAvailable: false,
+            pageReason: 'Page 1 was skipped (outside the converted page range).',
+        },
+        {
+            name: 'record changed outside doc2md',
+            metaReason: "This job's record was changed outside Doc-2-Markdown. Convert the file again.",
+            pageStatus: 'ok',
+            pageAvailable: false,
+            pageReason: "This job's record was changed outside Doc-2-Markdown. Convert the file again.",
+        },
+    ];
+
+    for (const tc of cases) {
+        const jobId = 'd'.repeat(32);
+        let rerunCalled = 0;
+        const { get } = makeMockEnv(async (url) => {
+            if (url === '/api/status') return { ok: true, json: async () => ({ status: 'online', supported_extensions: ['.pdf'], features: { rerun_page: true, reveal_in_finder: true, ocr_models: false } }) };
+            if (url === '/api/config') return { ok: true, json: async () => ({ local_base_url: 'http://127.0.0.1:11434/v1', local_model: '', local_acknowledged: false, retention_days: 7, input_roots: [] }) };
+            if (url === '/api/about') return { ok: true, json: async () => ({ version: '3.2.0a2', licences: [] }) };
+            if (url === '/api/jobs') return { ok: true, json: async () => [{ job_id: jobId, status: 'done', input_name: 'a.pdf', filename: 'a.md', needs_review_count: 0, accounting: '1 pages: ok 1, blank 0, failed 0, skipped 0' }] };
+            if (url === `/api/jobs/${jobId}/pages`) return {
+                ok: true,
+                json: async () => ({
+                    job_id: jobId, filename: 'a.pdf', status: 'done', total_pages: 1,
+                    has_source_preview: true,
+                    rerun_available: Boolean(tc.metaAvailable),
+                    rerun_unavailable_reason: tc.metaReason,
+                    accounting: '1 pages',
+                    page_details: [{ number: 1, status: tc.pageStatus }],
+                }),
+            };
+            if (url.startsWith(`/api/jobs/${jobId}/pages?page=1`)) return {
+                ok: true,
+                json: async () => ({
+                    markdown: tc.pageStatus === 'skipped' ? '' : '[[PAGE_START: 1]]\n\nSynthetic text',
+                    skipped: tc.pageStatus === 'skipped',
+                    detail: { number: 1, status: tc.pageStatus },
+                    rerun_available: tc.pageAvailable,
+                    rerun_unavailable_reason: tc.pageReason,
+                }),
+            };
+            if (url.startsWith(`/api/jobs/${jobId}/page/1/image`)) return { ok: true, blob: async () => ({}) };
+            if (url.includes('/rerun')) { rerunCalled++; return { ok: false, json: async () => ({}) }; }
+            return { ok: true, json: async () => [] };
+        });
+
+        frontend.initDoc2MdApp();
+        await new Promise(setImmediate);
+        await new Promise(setImmediate);
+
+        const findBtn = (node, label) => {
+            if (node.tagName === 'BUTTON' && node.textContent && node.textContent.startsWith(label)) return node;
+            for (const c of node.children || []) { const f = findBtn(c, label); if (f) return f; }
+            return null;
+        };
+        await findBtn(get('history-list').children[0], 'Review').click();
+        await new Promise(setImmediate);
+        await new Promise(setImmediate);
+        await new Promise(setImmediate);
+
+        assert.ok(get('btn-rerun-page').classList.contains('hidden'), `${tc.name}: button should be hidden`);
+        assert.ok(get('rerun-mode').classList.contains('hidden'), `${tc.name}: mode select should be hidden`);
+        assert.equal(get('btn-rerun-page').getAttribute('title'), tc.pageReason, `${tc.name}: button title`);
+        assert.ok(!get('rerun-unavailable').classList.contains('hidden'), `${tc.name}: unavailable hint visible`);
+        assert.equal(get('rerun-unavailable').getAttribute('title'), tc.pageReason, `${tc.name}: tooltip reason`);
+
+        await get('btn-rerun-page').click();
+        await new Promise(setImmediate);
+        assert.equal(rerunCalled, 0, `${tc.name}: forced click must not call rerun`);
+    }
+});

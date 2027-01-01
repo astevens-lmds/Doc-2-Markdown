@@ -1351,6 +1351,18 @@ select.rerun-mode-select {
     color: var(--text-primary);
 }
 
+.rerun-unavailable {
+    display: inline-flex;
+    align-items: center;
+    font-size: 12px;
+    color: var(--text-secondary);
+    padding: 4px 9px;
+    border-radius: 999px;
+    border: 1px dashed var(--border-strong);
+    background: var(--bg-subtle);
+    cursor: help;
+}
+
 .segmented {
     display: inline-flex;
     background: var(--bg-subtle);

@@ -19,12 +19,6 @@ from .test_api import finished, submit, web  # noqa: F401
 from .test_web_pages import allow, by_path, settled
 
 
-@pytest.fixture(autouse=True)
-def _rerun_enabled(monkeypatch):
-    """Single-page re-run ships disabled; these tests keep its code covered for the rebuild."""
-    monkeypatch.setattr(app, "RERUN_ENABLED", True)
-
-
 HOSTILE = (
     "# Intake note\n\n"
     "<script>window.__pwned=1</script>\n\n"
@@ -277,9 +271,13 @@ def test_blank_rerun_never_replaces_page_text(web, tmp_path, monkeypatch, status
     if not details:
         app._JOBS[job].pop("page_details", None)
 
+    class BlankBody:
+        def iter_pages(self):
+            yield (2, "")
+
     class Blank:
         pages = [PageReport(2, status)]
-        markdown = "[[PAGE_START: 2]]\n"
+        body = BlankBody()
 
         def release(self):
             pass
@@ -300,10 +298,17 @@ def test_rerun_of_a_page_past_the_end_is_not_found(web, tmp_path):
     assert web.post(f"/api/jobs/{job}/page/9/rerun", json={}).status_code == 404
 
 
+def _page_bytes_from_map(job_id, md_bytes):
+    """Extract {page_num: body_bytes} using the job's recorded out-of-band page_map."""
+    pm = app._get_job(job_id)["page_map"]
+    return {e["page"]: md_bytes[e["start"]:e["end"]] for e in pm["pages"]}
+
+
 @pytest.mark.parametrize("force_ocr", [False, True], ids=["fast", "accurate"])
 def test_marker_lookalike_in_page_text_never_redirects_a_rerun(web, tmp_path, force_ocr):
-    """Codex review of af127e0: a line in page 1 reading like page 2's marker made an empty
-    re-run of page 2 compare one block and replace another, erasing page 1 text."""
+    """Codex review of af127e0: a line in page 1 reading like page 2's marker must never
+    redirect a page-2 re-run into page 1. With out-of-band byte spans, page 2 splices in
+    place and pages 1 and 3 remain byte-identical."""
     allow(web, tmp_path)
     src = tmp_path / "lookalike.pdf"
     doc = pymupdf.open()
@@ -317,9 +322,14 @@ def test_marker_lookalike_in_page_text_never_redirects_a_rerun(web, tmp_path, fo
     doc.close()
     job = _idle(web, by_path(web, src).json["job_id"])
     before = web.get(f"/api/download?job_id={job}").data
+    before_pages = _page_bytes_from_map(job, before)
     response = web.post(f"/api/jobs/{job}/page/2/rerun", json={"force_ocr": force_ocr})
-    assert response.status_code == 409 and response.json["page_status"] == "ambiguous"
-    assert web.get(f"/api/download?job_id={job}").data == before
+    assert response.status_code == 200
+    after = web.get(f"/api/download?job_id={job}").data
+    after_pages = _page_bytes_from_map(job, after)
+    assert after_pages[1] == before_pages[1]
+    assert after_pages[3] == before_pages[3]
+    assert b"SYNTHETIC-PARAGRAPH-THAT-MUST-SURVIVE" in after_pages[1]
 
 
 def _idle(web, job):
@@ -356,35 +366,54 @@ def test_rerun_of_a_skipped_page_is_refused(web, tmp_path):
     assert web.get(f"/api/download?job_id={job}").data == before
 
 
-def test_any_surplus_marker_refuses_reruns_of_other_pages(web, tmp_path):
-    """A page 8 lookalike in a three-page job made an unrelated re-run report eight pages."""
+def test_any_surplus_marker_preserves_page_count_and_other_pages(web, tmp_path):
+    """A page 8 lookalike in a three-page job must not affect page accounting or other pages."""
     allow(web, tmp_path)
     job = _idle(web, by_path(web, _lookalike_pdf(tmp_path / "eight.pdf", "[[PAGE_START: 8]]")).json["job_id"])
     before = web.get(f"/api/download?job_id={job}").data
+    before_pages = _page_bytes_from_map(job, before)
     response = web.post(f"/api/jobs/{job}/page/3/rerun", json={})
-    assert response.status_code == 409 and response.json["page_status"] == "ambiguous"
-    assert web.get(f"/api/download?job_id={job}").data == before
+    assert response.status_code == 200
+    after = web.get(f"/api/download?job_id={job}").data
+    after_pages = _page_bytes_from_map(job, after)
+    assert after_pages[1] == before_pages[1]
+    assert after_pages[2] == before_pages[2]
     assert len(app._JOBS[job]["page_details"]) == 3
 
 
-def test_rerun_output_with_a_surplus_marker_is_refused(web, tmp_path, monkeypatch):
-    """Recovered OCR text containing a marker lookalike made the splice drop text and mark Done."""
+def test_rerun_output_with_a_surplus_marker_splices_cleanly_without_dropping_text(web, tmp_path, monkeypatch):
+    """Recovered OCR text containing a marker lookalike splices cleanly into page 2's span
+    without dropping any text or disturbing pages 1 and 3."""
     import doc2md
     from doc2md.results import PageReport
     allow(web, tmp_path)
     job = _idle(web, by_path(web, hostile_pdf(tmp_path / "three.pdf")).json["job_id"])
     before = web.get(f"/api/download?job_id={job}").data
+    before_pages = _page_bytes_from_map(job, before)
+
+    surplus_text = "first paragraph\n\n[[PAGE_START: 3 | Exhibit A]]\nsecond paragraph"
+
+    class SurplusBody:
+        def iter_pages(self):
+            yield (2, surplus_text)
 
     class Surplus:
         pages = [PageReport(2, "ok")]
-        markdown = "[[PAGE_START: 2]]\nfirst paragraph\n\n[[PAGE_START: 3 | Exhibit A]]\nsecond paragraph\n"
+        body = SurplusBody()
 
         def release(self):
             pass
     monkeypatch.setattr(doc2md, "convert", lambda *a, **k: Surplus())
     response = web.post(f"/api/jobs/{job}/page/2/rerun", json={})
-    assert response.status_code == 409 and response.json["page_status"] == "ambiguous"
-    assert web.get(f"/api/download?job_id={job}").data == before
+    assert response.status_code == 200
+    after = web.get(f"/api/download?job_id={job}").data
+    after_pages = _page_bytes_from_map(job, after)
+    assert after_pages[1] == before_pages[1]
+    assert after_pages[3] == before_pages[3]
+    assert b"first paragraph" in after_pages[2]
+    assert b"[[PAGE_START: 3 | Exhibit A]]" in after_pages[2]
+    assert b"second paragraph" in after_pages[2]
+    assert len(app._JOBS[job]["page_details"]) == 3
 
 
 def test_rerun_needs_the_page_record(web, tmp_path):
