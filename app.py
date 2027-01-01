@@ -428,6 +428,12 @@ def _valid_job_id(job_id):
     return isinstance(job_id, str) and bool(re.fullmatch(r"[a-f0-9]{32}", job_id))
 
 
+def _page_body(block):
+    """A page slice's text without its marker, separators and whitespace."""
+    text = PAGE_MARKER_RE.sub("", block or "")
+    return re.sub(r"(?m)^\s*-{3,}\s*$", "", text).strip()
+
+
 def _parse_page_slices(markdown_text):
     """Split Markdown by ``[[PAGE_START: N]]`` markers into ``{page_num: slice_text}``."""
     matches = list(PAGE_MARKER_RE.finditer(markdown_text))
@@ -1903,19 +1909,19 @@ def rerun_job_page(job_id, page_num):
                             error=f"Re-run failed on page {page_num}. Previous verified output was kept.",
                             page_status="failed",
                         ), 422
-                    previous = next((d for d in (state.get("page_details") or [])
-                                     if isinstance(d, dict) and d.get("number") == page_num), {})
-                    if page_report.status == "blank" and previous.get("status") not in (None, "blank", "failed"):
-                        # A page that had text came back empty: never trade good text for nothing.
-                        return jsonify(
-                            error=(f"Re-run found no text on page {page_num}, which had text before. "
-                                   "Previous verified output was kept."),
-                            page_status="blank",
-                        ), 422
                     new_slices = _parse_page_slices(result.markdown)
                     new_block = new_slices.get(page_num)
                     if new_block is None:
                         return jsonify(error="Could not isolate re-run page output; previous output was kept."), 500
+                    old_block = _parse_page_slices(existing_md).get(page_num, "")
+                    if _page_body(old_block) and not _page_body(new_block):
+                        # Compared on the verified text itself, not the recorded status: an
+                        # empty re-run (blank, or "ok" with no content) never erases a page.
+                        return jsonify(
+                            error=(f"Re-run found no text on page {page_num}, which had text before. "
+                                   "Previous verified output was kept."),
+                            page_status=page_report.status,
+                        ), 422
                 finally:
                     result.release()
         except Exception:

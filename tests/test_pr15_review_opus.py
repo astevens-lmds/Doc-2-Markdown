@@ -229,7 +229,9 @@ def test_page_image_and_pages_confined_to_job(web, tmp_path):
 
 
 
-def test_blank_rerun_never_replaces_page_text(web, tmp_path, monkeypatch):
+@pytest.mark.parametrize("status,details", [("blank", True), ("ok", True), ("blank", False)],
+                         ids=["blank", "ok-but-empty", "no-page-details"])
+def test_blank_rerun_never_replaces_page_text(web, tmp_path, monkeypatch, status, details):
     """Re-review N1: a re-run that comes back blank kept replacing good text with nothing."""
     import doc2md
     from doc2md.results import PageReport
@@ -238,15 +240,18 @@ def test_blank_rerun_never_replaces_page_text(web, tmp_path, monkeypatch):
     assert settled(web, job)["status"] == "done"
     before = web.get(f"/api/download?job_id={job}").data
 
+    if not details:
+        app._JOBS[job].pop("page_details", None)
+
     class Blank:
-        pages = [PageReport(2, "blank")]
+        pages = [PageReport(2, status)]
         markdown = "[[PAGE_START: 2]]\n"
 
         def release(self):
             pass
     monkeypatch.setattr(doc2md, "convert", lambda *a, **k: Blank())
     response = web.post(f"/api/jobs/{job}/page/2/rerun", json={})
-    assert response.status_code == 422 and response.json["page_status"] == "blank"
+    assert response.status_code == 422 and response.json["page_status"] == status
     assert web.get(f"/api/download?job_id={job}").data == before
 
 
