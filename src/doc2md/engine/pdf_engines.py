@@ -328,7 +328,59 @@ class FastPathEngine:
 class PerPageEngine:
     name = "pymupdf"
 
+    def _run_image_window(self, ctx: WindowContext, pages: list, check_cancel, page_done) -> WindowOutput:
+        from PIL import Image
+        from .docling_engine import _load_image_frame, _ocr_pil_tesseract
+        from .preprocess import preprocess_image
+        from .triage import SCAN_STANDARD
+
+        results = []
+        with Image.open(ctx.path) as img:
+            for number in pages:
+                check_cancel()
+                kind = ctx.kinds.get(number, "scan")
+                triage = ctx.triages.get(number, SCAN_STANDARD)
+                if kind == "blank" or triage == BLANK:
+                    results.append(PageResult(
+                        number=number, status="blank", engine=self.name, text="",
+                        kind="blank", triage=BLANK, tier="legacy",
+                    ))
+                    page_done(number)
+                    continue
+                frame = _load_image_frame(img, number)
+                try:
+                    prep = preprocess_image(
+                        frame, triage=triage, mixed_orientation=(number in ctx.mixed_orientations),
+                    )
+                finally:
+                    frame.close()
+                warnings = list(prep.warnings)
+                text, err = _ocr_pil_tesseract(prep.image)
+                prep.image.close()
+                if err:
+                    warnings.append(f"Page {number}: local OCR failed ({err}).")
+                    status = "failed"
+                    text = f"[Page {number} extraction failed. Review the original.]\n"
+                elif not text:
+                    if kind == "faint":
+                        status = "blank"
+                    else:
+                        status = "ok"
+                        warnings.append(f"Page {number}: no OCR text. Check visible content.")
+                else:
+                    status = "ok"
+                results.append(PageResult(
+                    number=number, status=status, engine=self.name, text=text,
+                    warnings=warnings, kind="blank" if status == "blank" else kind,
+                    triage=BLANK if status == "blank" else triage, tier="legacy",
+                    bates=find_bates(text), retry=ocr_failed(warnings),
+                ))
+                page_done(number)
+        return WindowOutput(pages=results)
+
     def run_window(self, ctx: WindowContext, pages: list, check_cancel, page_done) -> WindowOutput:
+        if ctx.source_kind == "image":
+            return self._run_image_window(ctx, pages, check_cancel, page_done)
         from .._deps import HAS_PDFPLUMBER, HAS_TABULA
         from ..readers.pdf import _library_output_to_log
         reader = converter()

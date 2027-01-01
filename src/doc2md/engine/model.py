@@ -95,7 +95,8 @@ class PageResult:
 class WindowContext:
     """Everything a page engine needs, picklable for worker processes."""
 
-    path: str                        # the private copy of the PDF
+    path: str                        # the private copy of the PDF or image
+    source_kind: str = "pdf"         # pdf | image
     force_ocr: bool = False
     tables: str = "auto"             # auto | pdfplumber | tabula | off
     detect_headers: bool = True

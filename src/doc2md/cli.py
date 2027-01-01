@@ -85,16 +85,19 @@ def page_store():
 
 
 def _execution(args):
+    from .api import IMAGE_EXTENSIONS
     from .engine import Execution
     if args.window_pages < 1 or (args.workers is not None and args.workers < 1):
         raise ValueError("--workers and --window-pages must be at least 1")
     store = None
-    if not args.no_checkpoint and Path(args.file).suffix.lower() == ".pdf":
+    ext = Path(args.file).suffix.lower()
+    if not args.no_checkpoint and (ext == ".pdf" or ext in IMAGE_EXTENSIONS):
         store = page_store()
     from .engine.slots import shared_slots
-    # One machine-wide worker budget with MCP and the web app (--workers raises it for this run).
+    # One machine-wide worker budget with MCP and the web app (--workers explicitly overrides).
+    slots = shared_slots(args.workers, docling_count=args.workers) if args.workers else shared_slots()
     return Execution(workers=args.workers, window_pages=args.window_pages, page_store=store,
-                     resume=args.resume, slots=shared_slots(args.workers))
+                     resume=args.resume, slots=slots)
 
 
 def _error(message, code=None):

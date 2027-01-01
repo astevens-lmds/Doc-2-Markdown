@@ -8,7 +8,7 @@ import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import AiOptions, ConvertOptions, SUPPORTED_EXTENSIONS, batch, convert, inspect
+from . import AiOptions, ConvertOptions, IMAGE_EXTENSIONS, SUPPORTED_EXTENSIONS, batch, convert, inspect
 from ._paths import is_appledouble, is_within, same_folder
 from .errors import CloudDisabled, CorruptDocument, EncryptedDocument, InvalidOptions, UnsupportedFormat
 from .export import ExportRecord, file_identity, publish_output, publish_volumes, recover, verify_volume_set
@@ -103,11 +103,16 @@ def examine(policy, egress, tool, args):
                 data["volume_set"] = volume_set
             return data
         if tool == "inspect_document":
-            if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            ext = path.suffix.lower()
+            if ext not in SUPPORTED_EXTENSIONS:
                 raise UnsupportedFormat()
-            if path.suffix.lower() == ".pdf":
+            if ext == ".pdf":
                 with pdf(copy, policy.limits, encrypted=True):
                     pass
+            elif ext in IMAGE_EXTENSIONS:
+                from .engine.image_engine import image_frame_count
+                if image_frame_count(copy) > policy.limits.max_pages:
+                    raise LimitExceeded()
             report = inspect(copy)
             low = [p.number for p in report.pages if p.chars < 40]
             chars = sum(p.chars for p in report.pages)
@@ -207,13 +212,13 @@ def plan(policy, args):
     if "folder" not in args:
         path = policy.check(args["path"])
         if args.get("pages"):
-            if path.suffix.lower() != ".pdf" or mode == "local_ai":
+            if (path.suffix.lower() not in (".pdf", *IMAGE_EXTENSIONS)) or mode == "local_ai":
                 raise InvalidOptions()
             spec["pages"] = args["pages"]
         output = args.get("output") or {}
         spec["format"] = output.get("format", "markdown")
         if output.get("split_pages"):
-            if path.suffix.lower() != ".pdf" or mode == "local_ai" or spec["format"] != "markdown":
+            if (path.suffix.lower() not in (".pdf", *IMAGE_EXTENSIONS)) or mode == "local_ai" or spec["format"] != "markdown":
                 raise InvalidOptions()
             spec["split_pages"] = output["split_pages"]
         ext = batch.OUTPUT_SUFFIX[spec["format"]]
@@ -343,7 +348,9 @@ def _publish(policy, spec, item, result):
 
 def convert_one(policy, egress, spec, item, token, progress, checkpoint):
     from .engine import Execution
-    from .engine.slots import shared_slots
+    from .engine.docling_engine import clear_converter_cache
+    from .engine.image_engine import image_frame_count
+    from .engine.slots import default_workers, shared_slots
     source = Path(item["source"])
     ai = None
     if spec["mode"] == "local_ai":
@@ -360,28 +367,44 @@ def convert_one(policy, egress, spec, item, token, progress, checkpoint):
     warnings, info, low = [], [], []
     offset = pages["start"] - 1 if pages else 0
     # Page checkpoints live in the private job store, so resume_job continues
-    # from the last finished window. CPU slots are shared by every job.
+    # from the last finished window. Pass a cap (max_workers), never a fixed count,
+    # so the RAM-safe Docling worker budget and shared Docling slot pool apply.
     job_id, idx = checkpoint.key
     limits = policy.limits
-    execution = Execution(page_store=checkpoint.store.page_store(job_id, idx), quiet_workers=True,
-                          workers=limits.max_page_workers,
-                          slots=shared_slots(limits.max_page_workers))
-    with policy.snapshot(source) as copy:
-        if copy.suffix.lower() == ".pdf":
-            with pdf(copy, policy.limits) as doc:
-                if pages:
-                    if not offset < pages["end"] <= len(doc):
-                        raise InvalidOptions()
-                    doc.select(range(offset, pages["end"]))  # in memory: screen the range only
-                findings = screen(doc, opaque(source), limit=20, cancel=token)
-                info = [dict(entry, page=entry["page"] + offset) for entry in findings["info"]]
-                for warning in findings["warnings"]:
-                    warning["page"] += offset
-                    warnings.append(warning)
-                if findings["truncated"]:
-                    warnings.append({"code": "MORE_FINDINGS"})
-                low = [p.number + 1 + offset for p in doc if len(p.get_text().strip()) < 40]
-        result = convert(copy, options, progress=progress, cancel=token, execution=execution)
+    docling_cap = min(limits.max_page_workers, default_workers(docling=True))
+    execution = Execution(
+        page_store=checkpoint.store.page_store(job_id, idx),
+        quiet_workers=True,
+        max_workers=limits.max_page_workers,
+        slots=shared_slots(limits.max_page_workers, docling_count=docling_cap),
+    )
+    try:
+        with policy.snapshot(source) as copy:
+            ext = copy.suffix.lower()
+            if ext == ".pdf":
+                with pdf(copy, policy.limits) as doc:
+                    if pages:
+                        if not offset < pages["end"] <= len(doc):
+                            raise InvalidOptions()
+                        doc.select(range(offset, pages["end"]))  # in memory: screen the range only
+                    findings = screen(doc, opaque(source), limit=20, cancel=token)
+                    info = [dict(entry, page=entry["page"] + offset) for entry in findings["info"]]
+                    for warning in findings["warnings"]:
+                        warning["page"] += offset
+                        warnings.append(warning)
+                    if findings["truncated"]:
+                        warnings.append({"code": "MORE_FINDINGS"})
+                    low = [p.number + 1 + offset for p in doc if len(p.get_text().strip()) < 40]
+            elif ext in IMAGE_EXTENSIONS:
+                frame_count = image_frame_count(copy)
+                if frame_count > policy.limits.max_pages:
+                    raise LimitExceeded()
+                if pages and not offset < pages["end"] <= frame_count:
+                    raise InvalidOptions()
+            result = convert(copy, options, progress=progress, cancel=token, execution=execution)
+    finally:
+        # Release any Docling converter loaded in-process during single-window runs.
+        clear_converter_cache()
     if result.outcome == "failed":
         # Pages failed and none converted: report the file as failed, publish nothing.
         error = result.all_failed()

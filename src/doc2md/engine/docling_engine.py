@@ -9,6 +9,7 @@ a subsequent resume after ``doc2md models download`` reconverts it.
 """
 from __future__ import annotations
 
+import gc
 import io
 import logging
 import os
@@ -73,14 +74,27 @@ def _silence_library_noise() -> None:
         logging.getLogger(name).setLevel(logging.ERROR)
 
 
+def clear_converter_cache() -> None:
+    """Release cached Docling converters (for long-lived MCP/web processes)."""
+    with _CACHE_LOCK:
+        if _CONVERTER_CACHE:
+            _CONVERTER_CACHE.clear()
+            gc.collect()
+
+
 def _get_converter(artifacts_path: Path, ocr_backend: str, *, force_full_page_ocr: bool,
                    do_ocr: bool, do_tables: bool):
-    """Return a cached Docling DocumentConverter (models loaded once per process)."""
+    """Return a cached Docling DocumentConverter (at most one loaded per process)."""
     key = (str(artifacts_path), ocr_backend, bool(force_full_page_ocr), bool(do_ocr), bool(do_tables))
     with _CACHE_LOCK:
         cached = _CONVERTER_CACHE.get(key)
         if cached is not None:
             return cached
+        # Keep at most one converter instance per process so mixed digital+scan runs
+        # never pin two full sets of Docling weights in RAM at the same time.
+        if _CONVERTER_CACHE:
+            _CONVERTER_CACHE.clear()
+            gc.collect()
 
         models.force_offline_environment()
         _silence_library_noise()
@@ -129,7 +143,7 @@ def _get_converter(artifacts_path: Path, ocr_backend: str, *, force_full_page_oc
             ),
             accelerator_options=AcceleratorOptions(
                 num_threads=threads,
-                device=AcceleratorDevice.AUTO,
+                device=AcceleratorDevice.CPU,
             ),
         )
         converter = DocumentConverter(
@@ -271,6 +285,77 @@ def _ocr_pil_tesseract(image) -> tuple[str, Optional[str]]:
         return "", type(exc).__name__
 
 
+def _load_image_frame(img, page_no: int):
+    """Seek a single 1-based frame on an open PIL image and return an RGB copy."""
+    from PIL import ImageOps
+
+    if getattr(img, "n_frames", 1) > 1:
+        img.seek(page_no - 1)
+    fixed = ImageOps.exif_transpose(img)
+    return fixed.convert("RGB")
+
+
+def _fallback_image_window(ctx: WindowContext, pages: list[int], check_cancel, page_done,
+                           reason: str, *, models_missing: bool) -> WindowOutput:
+    """Lazily seek and OCR an image window with Tesseract when Docling is unavailable."""
+    from PIL import Image
+    from .pdf_engines import find_bates
+
+    results: list[PageResult] = []
+    fallback_pages: list[int] = []
+    with Image.open(ctx.path) as img:
+        for num in pages:
+            check_cancel()
+            kind = ctx.kinds.get(num, "scan")
+            triage = ctx.triages.get(num, SCAN_STANDARD)
+            if kind == "blank" or triage == BLANK:
+                results.append(PageResult(
+                    number=num, status="blank", engine="pymupdf", text="",
+                    kind="blank", triage=BLANK, tier="tier1",
+                ))
+                page_done(num)
+                continue
+            fallback_pages.append(num)
+            frame = _load_image_frame(img, num)
+            try:
+                prep = preprocess_image(
+                    frame, triage=triage, mixed_orientation=(num in ctx.mixed_orientations),
+                )
+            finally:
+                frame.close()
+            p_warnings = list(prep.warnings)
+            if not models_missing:
+                p_warnings.append(f"Page {num}: Docling failed ({reason}); fell back to local OCR.")
+            fb_text, fb_err = _ocr_pil_tesseract(prep.image)
+            prep.image.close()
+            if fb_err:
+                p_warnings.append(f"Page {num}: local OCR failed ({fb_err}).")
+                status = "failed"
+                fb_text = f"[Page {num} extraction failed. Review the original.]\n"
+            elif not fb_text:
+                if kind == "faint":
+                    status = "blank"
+                else:
+                    status = "ok"
+                    p_warnings.append(f"Page {num}: no OCR text. Check visible content.")
+            else:
+                status = "ok"
+            results.append(PageResult(
+                number=num, status=status, engine="pymupdf", text=fb_text,
+                warnings=p_warnings, kind="blank" if status == "blank" else kind,
+                triage=BLANK if status == "blank" else triage,
+                tier="tier1_fallback", bates=find_bates(fb_text),
+                fallback=True, retry=True,
+            ))
+            page_done(num)
+    return WindowOutput(
+        pages=results,
+        warnings=[],
+        fallback_pages=fallback_pages,
+        fallback_reason=_MISSING_MODELS_REASON if models_missing else reason,
+    )
+
+
 class DoclingEngine:
     """Tier 1 page engine using local Docling (layout + TableFormer + ocrmac/Tesseract)."""
 
@@ -300,7 +385,185 @@ class DoclingEngine:
             for idx, num in enumerate(batch_pages, 1)
         }
 
+    def _run_image_window(self, ctx: WindowContext, pages: list[int], check_cancel, page_done) -> WindowOutput:
+        """Lazily seek and convert one window of image frames (TIFF/JPG/PNG) in bounded batches."""
+        from PIL import Image
+        from ..readers.pdf import _library_output_to_log
+        from .pdf_engines import find_bates
+
+        check_cancel()
+        artifacts = self._artifacts_path(ctx)
+        if not _docling_available():
+            return _fallback_image_window(ctx, pages, check_cancel, page_done, "DoclingNotInstalled", models_missing=True)
+        if not models.models_ready(artifacts):
+            return _fallback_image_window(ctx, pages, check_cancel, page_done, _MISSING_MODELS_REASON, models_missing=True)
+
+        models.force_offline_environment()
+        ocr_backend = choose_ocr_backend()
+        do_tables = ctx.tables != "off"
+        if ocr_backend == "none":
+            return _fallback_image_window(ctx, pages, check_cancel, page_done, "NoLocalOcrBackend", models_missing=False)
+        try:
+            conv_scan = _get_converter(
+                artifacts, ocr_backend, force_full_page_ocr=True, do_ocr=True, do_tables=do_tables,
+            )
+        except Exception as exc:
+            return _fallback_image_window(ctx, pages, check_cancel, page_done, type(exc).__name__, models_missing=False)
+
+        results_by_page: dict[int, PageResult] = {}
+        fallback_pages: list[int] = []
+        scan_pages: list[int] = []
+        for num in pages:
+            kind = ctx.kinds.get(num, "scan")
+            triage = ctx.triages.get(num, SCAN_STANDARD)
+            if kind == "blank" or triage == BLANK:
+                results_by_page[num] = PageResult(
+                    number=num, status="blank", engine=self.name, text="",
+                    kind="blank", triage=BLANK, tier="tier1",
+                )
+            else:
+                scan_pages.append(num)
+
+        # Decode and preprocess at most 4 frames at a time so multi-hundred-page TIFFs
+        # keep frame memory under ~50 MB per worker.
+        if scan_pages:
+            with Image.open(ctx.path) as img:
+                for chunk_start in range(0, len(scan_pages), 4):
+                    sub_pages = scan_pages[chunk_start:chunk_start + 4]
+                    check_cancel()
+                    prepped = []
+                    for num in sub_pages:
+                        check_cancel()
+                        triage = ctx.triages.get(num, SCAN_STANDARD)
+                        frame = _load_image_frame(img, num)
+                        try:
+                            prep = preprocess_image(
+                                frame, triage=triage, mixed_orientation=(num in ctx.mixed_orientations),
+                            )
+                        finally:
+                            frame.close()
+                        prepped.append(prep)
+
+                    texts = None
+                    batch_err = None
+                    try:
+                        with _library_output_to_log():
+                            texts = self._run_scanned_batch(
+                                conv_scan, [p.image for p in prepped], sub_pages,
+                            )
+                    except Exception as exc:
+                        batch_err = exc
+
+                    try:
+                        if texts is not None:
+                            for num, prep in zip(sub_pages, prepped):
+                                text = texts.get(num, "")
+                                kind = ctx.kinds.get(num, "scan")
+                                triage = ctx.triages.get(num, SCAN_STANDARD)
+                                p_warnings = list(prep.warnings)
+                                if not text.strip():
+                                    if kind == "faint":
+                                        results_by_page[num] = PageResult(
+                                            number=num, status="blank", engine=self.name, text="",
+                                            warnings=p_warnings, kind="blank", triage=BLANK, tier="tier1",
+                                        )
+                                    else:
+                                        fb_text, _ = _ocr_pil_tesseract(prep.image)
+                                        if fb_text:
+                                            p_warnings.append(
+                                                f"Page {num}: Docling OCR returned no text; fell back to local Tesseract."
+                                            )
+                                            fallback_pages.append(num)
+                                            results_by_page[num] = PageResult(
+                                                number=num, status="ok", engine="pymupdf", text=fb_text,
+                                                warnings=p_warnings, kind=kind, triage=triage,
+                                                tier="tier1_fallback", bates=find_bates(fb_text),
+                                                fallback=True, retry=True,
+                                            )
+                                        else:
+                                            p_warnings.append(f"Page {num}: no OCR text. Check visible content.")
+                                            results_by_page[num] = PageResult(
+                                                number=num, status="ok", engine=self.name, text="",
+                                                warnings=p_warnings, kind=kind, triage=triage, tier="tier1",
+                                            )
+                                else:
+                                    results_by_page[num] = PageResult(
+                                        number=num, status="ok", engine=self.name, text=text,
+                                        warnings=p_warnings, kind=kind, triage=triage, tier="tier1",
+                                        bates=find_bates(text),
+                                    )
+                                page_done(num)
+                        else:
+                            for num, prep in zip(sub_pages, prepped):
+                                check_cancel()
+                                kind = ctx.kinds.get(num, "scan")
+                                triage = ctx.triages.get(num, SCAN_STANDARD)
+                                p_warnings = list(prep.warnings)
+                                try:
+                                    if len(sub_pages) > 1:
+                                        with _library_output_to_log():
+                                            single = self._run_scanned_batch(conv_scan, [prep.image], [num])
+                                        text = single.get(num, "")
+                                        if text.strip() or kind == "faint":
+                                            is_blank = not text.strip() and kind == "faint"
+                                            results_by_page[num] = PageResult(
+                                                number=num,
+                                                status="blank" if is_blank else "ok",
+                                                engine=self.name, text=text, warnings=p_warnings,
+                                                kind="blank" if is_blank else kind,
+                                                triage=BLANK if is_blank else triage,
+                                                tier="tier1", bates=find_bates(text),
+                                            )
+                                            page_done(num)
+                                            continue
+                                    raise batch_err or RuntimeError("Docling failed")
+                                except Exception as exc:
+                                    p_warnings.append(
+                                        f"Page {num}: Docling failed ({type(exc).__name__}); fell back to local OCR."
+                                    )
+                                    fallback_pages.append(num)
+                                    fb_text, fb_err = _ocr_pil_tesseract(prep.image)
+                                    if fb_err:
+                                        p_warnings.append(f"Page {num}: local OCR failed ({fb_err}).")
+                                        status = "failed"
+                                        fb_text = f"[Page {num} extraction failed. Review the original.]\n"
+                                    elif not fb_text and kind == "faint":
+                                        status = "blank"
+                                    else:
+                                        status = "ok"
+                                        if not fb_text:
+                                            p_warnings.append(f"Page {num}: no OCR text. Check visible content.")
+                                    results_by_page[num] = PageResult(
+                                        number=num, status=status, engine="pymupdf", text=fb_text,
+                                        warnings=p_warnings, kind="blank" if status == "blank" else kind,
+                                        triage=BLANK if status == "blank" else triage,
+                                        tier="tier1_fallback", bates=find_bates(fb_text),
+                                        fallback=True, retry=True,
+                                    )
+                                    page_done(num)
+                    finally:
+                        for prep in prepped:
+                            try:
+                                prep.image.close()
+                            except Exception:
+                                pass
+
+        ordered = []
+        for num in pages:
+            res = results_by_page[num]
+            if res.status == "blank" and num not in scan_pages:
+                page_done(num)
+            ordered.append(res)
+        return WindowOutput(
+            pages=ordered,
+            warnings=[],
+            fallback_pages=fallback_pages,
+            fallback_reason="page_error" if fallback_pages else "",
+        )
+
     def run_window(self, ctx: WindowContext, pages: list, check_cancel, page_done) -> WindowOutput:
+        if ctx.source_kind == "image":
+            return self._run_image_window(ctx, pages, check_cancel, page_done)
         from ..readers.pdf import _library_output_to_log
         from .pdf_engines import converter as pdf_reader, find_bates
 

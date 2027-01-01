@@ -62,8 +62,10 @@ STARTUP_S = 3.0
 class Execution:
     """How to run a conversion. Never changes the output.
 
-    ``workers``       page-worker processes (None: default for active engines;
-                      1: everything in this process).
+    ``workers``       explicit page-worker processes (None: default for active
+                      engines; 1: everything in this process).
+    ``max_workers``   upper cap on workers (MCP and web pass this so the Docling
+                      memory budget still applies).
     ``window_pages``  pages per window (checkpoint granularity).
     ``page_store``    caller-owned :class:`PageCheckpointStore`; without one,
                       pages spool to a private temporary folder that is
@@ -74,6 +76,7 @@ class Execution:
     """
 
     workers: Optional[int] = None
+    max_workers: Optional[int] = None
     window_pages: int = 32
     page_store: Optional[PageCheckpointStore] = None
     resume: bool = True
@@ -86,6 +89,8 @@ class Execution:
         if tasks < self.min_parallel_windows:
             return 1   # spawning workers costs more than it saves on short documents
         count = self.workers if self.workers else default_workers(self.reserve, docling=docling)
+        if self.max_workers is not None:
+            count = min(int(count), max(1, int(self.max_workers)))
         return max(1, min(int(count), tasks))
 
 
@@ -210,7 +215,8 @@ class _Runner:
 
     def __init__(self, execution: Execution, cancel, tasks: int, store=None, *, docling: bool = False):
         self.execution, self.cancel, self.store = execution, cancel, store
-        self.workers = execution.worker_count(tasks, docling=docling)
+        self.docling = bool(docling)
+        self.workers = execution.worker_count(tasks, docling=self.docling)
         self.pool = None
         self.scratch = None
         self.held = []   # slots this runner's pool holds
@@ -230,7 +236,7 @@ class _Runner:
         self.cancel_event, self.queue = context.Event(), context.Queue()
         slots = self.execution.slots
         if slots is not None and not self.held:
-            self.held = slots.reserve(self.workers, self.cancelled)
+            self.held = slots.reserve(self.workers, self.cancelled, docling=self.docling)
             if not self.held:
                 self._raise_if_cancelled()
             self.workers = len(self.held)
@@ -252,7 +258,8 @@ class _Runner:
         for job in jobs:
             self._raise_if_cancelled()
             engine, ctx, pages = job
-            slot = slots.acquire(self.cancelled) if slots else None
+            use_docling_slot = bool(self.docling and kind == "window" and engine == DOCLING)
+            slot = slots.acquire(self.cancelled, docling=use_docling_slot) if slots else None
             if slots and slot is None:
                 self._raise_if_cancelled()
             try:
@@ -386,13 +393,33 @@ def _sha256_file(path) -> str:
 def convert_pdf_pages(path, source_name: str, options, execution: Optional[Execution] = None,
                       progress=None, cancel=None, source_sha256: str = "") -> PageSet:
     """Convert the PDF at ``path`` (a private copy) into a :class:`PageSet`."""
+    return _convert_document_pages(
+        path, source_name, options, execution, progress, cancel, source_sha256, source_kind="pdf",
+    )
+
+
+def convert_image_pages_windowed(path, source_name: str, options, execution: Optional[Execution] = None,
+                                 progress=None, cancel=None, source_sha256: str = "") -> PageSet:
+    """Convert a TIFF/JPG/PNG at ``path`` through the page-window engine (workers, slots, checkpoints, resume)."""
+    return _convert_document_pages(
+        path, source_name, options, execution, progress, cancel, source_sha256, source_kind="image",
+    )
+
+
+def _convert_document_pages(path, source_name: str, options, execution: Optional[Execution],
+                            progress, cancel, source_sha256: str, *, source_kind: str) -> PageSet:
     from ..errors import InvalidOptions
     execution = execution or Execution()
     path = str(path)
     digest = _sha256_file(path)
     if source_sha256 and source_sha256 != digest:
         raise InvalidOptions("The source digest does not match the document")
-    page_count, metadata = _open_document(path, source_name)
+    if source_kind == "image":
+        from .image_engine import image_frame_count
+        page_count = image_frame_count(path)
+        metadata = {"title": "", "author": "", "creation_date": "", "page_count": page_count}
+    else:
+        page_count, metadata = _open_document(path, source_name)
     if options.page_range:
         start, end = options.page_range
         if not 1 <= start <= end <= page_count:
@@ -426,7 +453,7 @@ def convert_pdf_pages(path, source_name: str, options, execution: Optional[Execu
         run.lock(wait=False)
     try:
         return _convert(run, path, source_name, options, execution, progress, cancel,
-                        page_count, metadata, selected, window, digest)
+                        page_count, metadata, selected, window, digest, source_kind=source_kind)
     except BaseException:
         if temporary:
             run.discard()
@@ -463,7 +490,7 @@ def _doc_method(engines: dict, statuses: dict) -> str:
 
 
 def _convert(run, path, source_name, options, execution, progress, cancel, page_count, metadata,
-             selected, window, digest):
+             selected, window, digest, *, source_kind: str = "pdf"):
     from .._deps import HAS_PYMUPDF4LLM
     from ..errors import ConversionFailed
     from .pdf_engines import classify_triage, consistent_bates
@@ -481,9 +508,8 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
             raise Cancelled("Conversion cancelled")
 
     # 1. Per-page triage (saved in manifest so resume never repeats it).
-    #    Clean digital triage does zero rendering (~0.2 ms/page), so running
-    #    in-process avoids spawning workers before the Docling memory budget
-    #    is decided.
+    #    Clean digital triage does zero rendering (~0.2 ms/page), and image triage
+    #    seeks one frame at a time without decoding the whole TIFF into memory.
     kinds = manifest.get("kinds") if manifest.get("page_count") == page_count else None
     triages = manifest.get("triages") if manifest.get("page_count") == page_count else None
     mixed_list = manifest.get("mixed_orientations") if manifest.get("page_count") == page_count else None
@@ -498,7 +524,11 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
             if done[0] == total or done[0] % 25 == 0:
                 _emit(progress, done[0], total, "Checking pages...", "classify")
 
-        found = classify_triage(path, selected, check_cancel, classified)
+        if source_kind == "image":
+            from .image_engine import classify_image_triage
+            found = classify_image_triage(path, selected, check_cancel, classified)
+        else:
+            found = classify_triage(path, selected, check_cancel, classified)
         kinds = {str(n): item[0] for n, item in found.items()}
         triages = {str(n): item[1] for n, item in found.items()}
         dims = {n: item[2] for n, item in found.items()}
@@ -517,8 +547,8 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
     page_triages = {n: triages[str(n)] for n in selected}
     mixed_orientations = set(mixed_list or ())
 
-    # 2. Blank-back preflight OCR for faint pages (only when automatic routing active).
-    router = Router(options, HAS_PYMUPDF4LLM)
+    # 2. Blank-back preflight OCR for faint pages (PDF only, when automatic routing active).
+    router = Router(options, HAS_PYMUPDF4LLM if source_kind == "pdf" else False)
     preflight = {int(k): tuple(v) for k, v in (manifest.get("preflight") or {}).items()}
     planned_windows_est = max(1, len(range(0, total, window)))
 
@@ -530,7 +560,7 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
 
     runner = _Runner(execution, cancel, planned_windows_est, run.store, docling=uses_docling)
     try:
-        if router.wants_preflight(page_kinds.values()):
+        if source_kind == "pdf" and router.wants_preflight(page_kinds.values()):
             redo = [n for n, kind in page_kinds.items() if kind == "faint"
                     and (not manifest.get("preflight_done") or n not in preflight or preflight[n][1])]
             if redo:
@@ -554,9 +584,10 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
         page_routes = router.route_pages(page_triages)
         plan = plan_windows(selected, page_routes, window)
 
-        # Adjust worker count to exact window count if pool hasn't started yet.
+        # Adjust worker count and slot mode to exact window count if pool hasn't started yet.
         if runner.pool is None:
             uses_docling = any(eng == DOCLING for _, _, _, eng in plan) and docling_models_ready
+            runner.docling = uses_docling
             runner.workers = execution.worker_count(len(plan), docling=uses_docling)
 
         workers = runner.workers
@@ -565,7 +596,7 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
         # 3b. Collect heading font sizes from text-layer pages routed away from Tier 0
         #     (e.g. digital_complex table pages routed to Docling) so clean digital pages
         #     keep the exact same document-wide heading ranking as main.
-        has_fast = any(eng == FAST for _, _, _, eng in plan)
+        has_fast = source_kind == "pdf" and any(eng == FAST for _, _, _, eng in plan)
         extra_header_pages = (
             [n for n in selected if page_kinds.get(n) == "text" and page_routes[n][1] != FAST]
             if has_fast else []
@@ -591,6 +622,7 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
         active_rev = models.active_model_revision(resolved_models_dir)
         ctx = WindowContext(
             path=path,
+            source_kind=source_kind,
             force_ocr=options.force_ocr,
             tables=options.tables,
             detect_headers=options.detect_headers,
@@ -723,6 +755,7 @@ def _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, activ
             pages = list(range(first, last + 1))
             window_ctx = WindowContext(
                 path=ctx.path,
+                source_kind=ctx.source_kind,
                 force_ocr=ctx.force_ocr,
                 tables=ctx.tables,
                 detect_headers=ctx.detect_headers,

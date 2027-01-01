@@ -583,6 +583,125 @@ def test_clean_digital_pages_byte_identical_to_main_with_interleaved_tables(tmp_
             res.release()
 
 
+def test_b4_docling_cpu_device_slot_budget_and_max_workers_cap(tmp_path, monkeypatch):
+    """B4 regression: CPU accelerator, DOC2MD_MEMORY_GB formula, max_workers cap, and Docling slot pool."""
+    from docling.datamodel.accelerator_options import AcceleratorDevice
+    from doc2md.engine import docling_engine
+
+    monkeypatch.delenv("DOC2MD_PAGE_WORKERS", raising=False)
+    monkeypatch.setattr(slots.os, "cpu_count", lambda: 10)
+    for gb, expected in (("8", 1), ("16", 2), ("24", 3), ("32", 4), ("64", 4)):
+        monkeypatch.setenv("DOC2MD_MEMORY_GB", gb)
+        assert slots.default_workers(docling=True) == expected, gb
+
+    # On 16 GB, MCP/web pass max_workers=4 (cap); Docling must still be capped at 2.
+    monkeypatch.setenv("DOC2MD_MEMORY_GB", "16")
+    ex = Execution(max_workers=4)
+    assert ex.worker_count(10, docling=False) == 4
+    assert ex.worker_count(10, docling=True) == 2
+    assert Execution(max_workers=1).worker_count(10, docling=True) == 1
+
+    # Dedicated Docling slot pool caps machine-wide Docling workers at 2 while generic has 4.
+    pool = slots.SlotPool(
+        tmp_path / "page-slots", 4,
+        docling_folder=tmp_path / "docling-slots", docling_count=2,
+    )
+    held_docling = pool.reserve(4, docling=True)
+    try:
+        assert len(held_docling) == 2
+        # A second Docling job cannot acquire a 3rd Docling slot.
+        assert pool.reserve(2, cancelled=lambda: True, docling=True) == []
+        # Generic non-Docling jobs can still take the remaining 2 generic slots.
+        held_generic = pool.reserve(4, docling=False)
+        try:
+            assert len(held_generic) == 2
+        finally:
+            for s in held_generic:
+                slots.SlotPool.release(s)
+    finally:
+        for s in held_docling:
+            slots.SlotPool.release(s)
+
+    # Docling converter must always configure AcceleratorDevice.CPU.
+    captured = {}
+
+    class FakeConverter:
+        def __init__(self, *, allowed_formats, format_options):
+            captured["options"] = next(iter(format_options.values())).pipeline_options
+
+    import docling.document_converter as dc_mod
+    docling_engine.clear_converter_cache()
+    monkeypatch.setattr(dc_mod, "DocumentConverter", FakeConverter)
+    try:
+        docling_engine._get_converter(
+            tmp_path / "models", "tesseract", force_full_page_ocr=True, do_ocr=True, do_tables=True,
+        )
+        assert captured["options"].accelerator_options.device == AcceleratorDevice.CPU
+    finally:
+        docling_engine.clear_converter_cache()
+
+
+def test_b4_multipage_tiff_uses_page_window_engine_checkpoints_and_mcp_page_limit(tmp_path, monkeypatch):
+    """B4 regression: TIFFs run through page-window workers/checkpoints/resume and honor MCP max_pages."""
+    from doc2md.engine import image_engine
+    from doc2md.mcp_documents import convert_one, examine
+    from doc2md.security import EgressPolicy, LimitExceeded, Limits, PathPolicy
+
+    assert not hasattr(image_engine, "_load_frames")
+
+    tiff_path = tmp_path / "sixpage.tiff"
+    frames = [
+        _render_text_image([f"TIFF RECORD PAGE {i}", f"Synthetic note for frame {i}."],
+                           width=900, height=600, font_size=28)
+        for i in range(1, 7)
+    ]
+    frames[0].save(tiff_path, format="TIFF", save_all=True, append_images=frames[1:])
+    assert image_engine.image_frame_count(tiff_path) == 6
+
+    # MCP must reject a 6-page TIFF when max_pages=3 on both inspect_document and convert_one.
+    monkeypatch.setenv("DOC2MD_ALLOWED_ROOTS", str(tmp_path))
+    private = tmp_path / ".mcp-private"
+    private.mkdir(mode=0o700)
+    policy = PathPolicy(private, Limits(max_pages=3))
+    egress = EgressPolicy(private)
+    with pytest.raises(LimitExceeded):
+        examine(policy, egress, "inspect_document", {"path": str(tiff_path)})
+
+    from doc2md.jobs import Checkpoint, JobStore
+    job_store = JobStore(tmp_path / "mcp-data")
+    job_id = job_store.create({"mode": "local_ocr", "items": [{"source": str(tiff_path)}]})
+    with pytest.raises(LimitExceeded):
+        convert_one(
+            policy, egress, {"mode": "local_ocr", "items": [{"source": str(tiff_path)}]},
+            {"source": str(tiff_path)}, doc2md.CancelToken(), lambda *a: None,
+            Checkpoint(job_store, job_id, 0),
+        )
+
+    # Page-window checkpoints + resume on multi-page TIFF (uses 3 windows of 2 pages).
+    _require_docling_models(monkeypatch)
+    store = PageCheckpointStore(tmp_path / "tiff-checkpoints")
+    ex = Execution(workers=2, window_pages=2, page_store=store, resume=True)
+    res1 = doc2md.convert(tiff_path, execution=ex)
+    try:
+        assert res1.status == "ok" and res1.method == "docling"
+        assert len(res1.pages) == 6
+        assert "TIFF RECORD PAGE 1" in res1.markdown and "TIFF RECORD PAGE 6" in res1.markdown
+        res1.body.keep()
+    finally:
+        pass
+    (key,) = store.keys()
+    saved_windows = sorted(p.name for p in (tmp_path / "tiff-checkpoints" / key).glob("w*.json"))
+    assert saved_windows == ["w000001-000002.json", "w000003-000004.json", "w000005-000006.json"]
+
+    events = []
+    res2 = doc2md.convert(tiff_path, execution=ex, progress=events.append)
+    try:
+        assert any("Resumed: 6 pages from checkpoints" in e.message for e in events)
+        assert res2.markdown == res1.markdown
+    finally:
+        res2.release()
+
+
 # --- 7. Network-denied sandbox-exec Docling conversion (including workers) ---
 
 @pytest.mark.skipif(not NO_NETWORK, reason="needs macOS sandbox-exec")

@@ -246,16 +246,15 @@ class InspectReport:
         actually run (no more workers than windows, one for short documents).
         """
         from .engine.run import Execution, estimate_seconds, describe_estimate
-        from .engine.slots import default_workers
         from .engine.triage import TIER1_CLASSES
         from . import models
         kinds = [p.kind for p in self.pages]
         triages = [p.triage or p.kind for p in self.pages]
         uses_docling = any(t in TIER1_CLASSES for t in triages) and models.models_ready()
         windows = -(-len(kinds) // max(1, window_pages))
-        default_w = default_workers(docling=uses_docling)
-        cap = min(workers, default_w) if (workers and uses_docling) else (workers or default_w)
-        planned_workers = Execution(workers=cap, window_pages=window_pages).worker_count(windows)
+        planned_workers = Execution(max_workers=workers, window_pages=window_pages).worker_count(
+            windows, docling=uses_docling,
+        )
         counts = {kind: kinds.count(kind) for kind in ("text", "scan", "faint", "blank")}
         scanned = counts["scan"] + counts["faint"]
         return {"pages": len(kinds), "text_pages": counts["text"], "scanned_pages": scanned,

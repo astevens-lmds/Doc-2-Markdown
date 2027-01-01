@@ -956,6 +956,7 @@ def _run_conversion(job_id, input_path, output_path,
         _set_job(job_id, status="error", error=error,
                  resumable=(job_dir / "checkpoint.json").exists())
     finally:
+        clear_converter_cache()
         _CANCELS.pop(job_id, None)
         input_path.unlink(missing_ok=True)
         if not (job_dir / "checkpoint.json").exists():
@@ -1036,6 +1037,18 @@ class _PageLimit(Exception):
 
 
 def _check_page_limit(path, limits):
+    from doc2md.api import IMAGE_EXTENSIONS
+    ext = Path(path).suffix.lower()
+    if ext in IMAGE_EXTENSIONS:
+        from doc2md.engine.image_engine import image_frame_count
+        try:
+            pages = image_frame_count(path)
+        except Exception:
+            return
+        if pages > limits.max_pages:
+            raise _PageLimit(f"The image has {pages:,} pages; the limit is {limits.max_pages:,}. "
+                             "Set DOC2MD_MAX_PAGES to raise it.")
+        return
     import pymupdf
     try:
         with pymupdf.open(str(path)) as doc:
@@ -1048,9 +1061,10 @@ def _check_page_limit(path, limits):
 
 
 def _run_pages(job_id, job_dir):
-    """Convert a PDF through the page-window engine, resumable from checkpoints."""
+    """Convert a PDF or image through the page-window engine, resumable from checkpoints."""
     from doc2md import ConvertOptions, convert as convert_document
     from doc2md.engine import Execution, PageCheckpointStore
+    from doc2md.engine.docling_engine import clear_converter_cache
     from doc2md.engine.slots import default_workers, shared_slots
     state = _get_job(job_id) or {}
     spec = state.get("pages") or {}
@@ -1078,13 +1092,19 @@ def _run_pages(job_id, job_dir):
             _set_job(job_id, **patch)
 
         budget = min(limits.max_page_workers, default_workers())
+        docling_cap = min(limits.max_page_workers, default_workers(docling=True))
         if spec.get("low_memory"):
             mem = _memory_info()
-            workers = 1 if mem["low_memory_machine"] else max(1, min(2, budget // 2))
+            cap = 1 if mem["low_memory_machine"] else max(1, min(2, budget // 2))
+            docling_cap = min(docling_cap, cap)
         else:
-            workers = budget
-        execution = Execution(page_store=PageCheckpointStore(job_dir / "pages"), quiet_workers=True,
-                              workers=workers, slots=shared_slots(budget))
+            cap = budget
+        execution = Execution(
+            page_store=PageCheckpointStore(job_dir / "pages"),
+            quiet_workers=True,
+            max_workers=cap,
+            slots=shared_slots(budget, docling_count=docling_cap),
+        )
         started = time.monotonic()
         _set_job(job_id, status="running", message="Starting conversion...", started_at=time.time())
         page_range = tuple(spec["page_range"]) if spec.get("page_range") else None
@@ -1144,6 +1164,7 @@ def _run_pages(job_id, job_dir):
             shutil.rmtree(job_dir / "pages", ignore_errors=True)
         _set_job(job_id, status="error", error=error, resumable=resumable)
     finally:
+        clear_converter_cache()
         _CANCELS.pop(job_id, None)
 
 
@@ -1255,11 +1276,12 @@ def convert():
             return jsonify(error="Page ranges are supported for PDFs converted locally without AI"), 400
         page_range = [p_start, p_end]
     split_pages = None
+    from doc2md.api import IMAGE_EXTENSIONS
     if split and split != "0":
         if not split.isdigit() or not 1 <= int(split) <= 100_000:
             return jsonify(error="Pages per volume must be a whole number from 1 to 100000"), 400
-        if suffix != ".pdf" or use_ai:
-            return jsonify(error="Volumes need a PDF converted without AI"), 400
+        if (suffix != ".pdf" and suffix not in IMAGE_EXTENSIONS) or use_ai:
+            return jsonify(error="Volumes need a PDF or multi-page image converted without AI"), 400
         split_pages = int(split)
     roots = _allowed_roots(config) if local_path else []
     if local_path and not roots:
@@ -1288,10 +1310,9 @@ def convert():
                 not use_ocr and request.form.get("vision_model")):
             return jsonify(error="Select one vision-capable model for OCR"), 400
 
-    # PDFs converted locally go through the page-window engine: resumable
-    # from page checkpoints in the job folder, which keeps its input copy
-    # until the conversion succeeds.
-    paged = suffix == ".pdf" and not use_ai
+    # PDFs and raster images converted locally go through the page-window engine:
+    # resumable from page checkpoints in the job folder, with shared Docling slots.
+    paged = (suffix == ".pdf" or suffix in IMAGE_EXTENSIONS) and not use_ai
     job_id = secrets.token_hex(16)
     job_dir = TEMP_DIR / job_id
     input_path = job_dir / filename
