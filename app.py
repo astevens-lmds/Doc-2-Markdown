@@ -841,14 +841,12 @@ def _open_artifact(directory, name):
     return os.fdopen(fd, "rb")
 
 
-def _set_job(job_id, durable=False, unique_filename_stem=None, **patch):
+def _set_job(job_id, durable=False, unique_filename_stem=None, review_source=None, **patch):
     """Update a job. ``durable``: the job record must reach disk (else OSError)."""
     with _JOBS_LOCK:
         if unique_filename_stem is not None:
             patch["filename"] = _unique_output_filename_locked(unique_filename_stem)
-        state = _JOBS.setdefault(job_id, {"job_id": job_id})
-        state.update(patch)
-        state['updated_at'] = time.time()
+        state = {**_JOBS.get(job_id, {"job_id": job_id}), **patch, "updated_at": time.time()}
         if state["status"] != "running":
             try:
                 _save_job(state)
@@ -857,6 +855,10 @@ def _set_job(job_id, durable=False, unique_filename_stem=None, **patch):
                 if durable:
                     raise
                 state.setdefault("warnings", []).append("Could not save job history.")
+        # Preserve the resumable input until commit, then move it before readers see done.
+        if review_source is not None:
+            state["has_source_preview"] = _keep_review_source(review_source, TEMP_DIR / job_id)
+        _JOBS[job_id] = state
 
 
 def _get_job(job_id):
@@ -942,9 +944,7 @@ def _run_conversion(job_id, input_path, output_path,
                  warnings=cost_info.get("warnings", []),
                  page_details=page_details, screen_findings=screen_findings,
                  needs_review_count=sum(1 for p in page_details if p.get("needs_review")),
-                 has_source_preview=has_preview)
-        if has_preview:
-            _keep_review_source(input_path, job_dir)
+                 has_source_preview=has_preview, review_source=input_path if has_preview else None)
     except Exception as exc:
         app.logger.error("Conversion failed (job=%s, type=%s)", job_id, type(exc).__name__)
         token = _CANCELS.get(job_id)
@@ -1156,11 +1156,9 @@ def _run_pages(job_id, job_dir):
                  volumes_name=stem + ".volumes.zip" if volumes else None,
                  page_details=page_details, screen_findings=screen_findings,
                  needs_review_count=sum(1 for p in page_details if p.get("needs_review")),
-                 has_source_preview=is_pdf)
+                 has_source_preview=is_pdf, review_source=input_path if is_pdf else None)
         result.release()
-        if is_pdf:
-            _keep_review_source(input_path, job_dir)
-        else:
+        if not is_pdf:
             input_path.unlink(missing_ok=True)
     except Exception as exc:
         app.logger.error("Conversion failed (job=%s, type=%s)", job_id, type(exc).__name__)

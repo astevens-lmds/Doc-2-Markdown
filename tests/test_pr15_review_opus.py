@@ -218,10 +218,19 @@ def test_folder_scan_skips_links_hardlinks_appledouble_and_hidden(web, tmp_path)
         assert sorted(bundle.namelist()) == ["a.md", "b.md"]
 
 
-def test_page_image_and_pages_confined_to_job(web, tmp_path):
+def test_page_image_and_pages_confined_to_job(web, tmp_path, monkeypatch):
+    keep = app._keep_review_source
+    states_at_move = []
+
+    def record_move(source, folder):
+        states_at_move.append(app._JOBS[folder.name]["status"])
+        return keep(source, folder)
+
+    monkeypatch.setattr(app, "_keep_review_source", record_move)
     allow(web, tmp_path)
     job = by_path(web, hostile_pdf(tmp_path / "three.pdf")).json["job_id"]
     assert settled(web, job)["status"] == "done"
+    assert states_at_move == ["running"]
     for url in (f"/api/jobs/{job}/page/0/image", f"/api/jobs/{job}/page/99/image",
                 f"/api/jobs/{'b' * 32}/page/1/image", f"/api/jobs/..%2F{job}/page/1/image",
                 f"/api/jobs/{job.upper()}/pages"):
