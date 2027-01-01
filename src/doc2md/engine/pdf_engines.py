@@ -189,6 +189,9 @@ def _install_header_capture():
             if not getattr(_capture, "on", False):
                 return original(pages, header_fontsizes)
             counts = _capture.counts
+            sizes = getattr(_capture, "sizes", None)
+            if sizes is not None:
+                sizes.update(int(s) for s in header_fontsizes)
             for page in pages:
                 for box in page.boxes:
                     if box.boxclass in ("title", "section-header"):
@@ -234,6 +237,37 @@ def header_levels(sizes):
             return ranked.index(size) + 1
         return 6
     return level
+
+
+def collect_header_sizes(path: str, pages: list, check_cancel=lambda: None) -> list[int]:
+    """Collect pymupdf4llm heading font sizes from text-layer pages routed away from Tier 0.
+
+    Keeps the document-wide heading-level ranking identical to main even when some
+    digital pages (such as tables) route to Docling instead of Tier 0.
+    """
+    if not pages:
+        return []
+    from .._deps import get_pymupdf4llm
+    from ..readers.pdf import _library_output_to_log
+    check_cancel()
+    library = get_pymupdf4llm()
+    if library is None or not getattr(library, "_use_layout", False):
+        return []
+    options = dict(page_chunks=True, use_ocr=False, write_images=False, embed_images=False,
+                   dpi=150, image_format="png")
+    try:
+        with _library_output_to_log():
+            _install_header_capture()
+            _capture.on, _capture.counts, _capture.sizes = True, {}, set()
+            try:
+                library.to_markdown(path, pages=[n - 1 for n in pages], **options)
+            finally:
+                sizes = sorted(getattr(_capture, "sizes", ()))
+                _capture.on = False
+                _capture.sizes = None
+        return sizes
+    except Exception:
+        return []
 
 
 class FastPathEngine:

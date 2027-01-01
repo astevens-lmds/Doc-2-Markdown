@@ -495,6 +495,94 @@ def test_scanned_two_column_consult_reading_order_and_title(tmp_path, monkeypatc
         res.release()
 
 
+def _split_pages_markdown(md: str) -> dict[int, str]:
+    """Return ``{page_no: page_body}`` keyed by ``[[PAGE_START: n]]`` markers."""
+    import re
+    matches = list(re.finditer(r"(?m)^\[\[PAGE_START: (\d+)\]\]\n\n", md))
+    out = {}
+    for idx, m in enumerate(matches):
+        num = int(m.group(1))
+        start = m.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(md)
+        body = md[start:end]
+        if idx + 1 < len(matches) and body.endswith("\n\n---\n\n"):
+            body = body[:-len("\n\n---\n\n")]
+        out[num] = body
+    return out
+
+
+def test_clean_digital_pages_byte_identical_to_main_with_interleaved_tables(tmp_path, monkeypatch):
+    """B3 regression: 126-page digital PDF (122 clean + 4 table pages with larger title font).
+
+    All 122 digital_clean pages must be byte-identical to main's whole-document pymupdf4llm
+    output across workers=1, default workers, and multiple window sizes.
+    """
+    _require_docling_models(monkeypatch)
+    pdf_path = tmp_path / "text126_with_tables.pdf"
+    table_pages = {5, 37, 81, 120}
+    with pymupdf.open() as doc:
+        for num in range(1, 127):
+            page = doc.new_page(width=612, height=792)
+            if num in table_pages:
+                # Larger title font (24 pt) on the table pages shifts heading ranking if omitted!
+                page.insert_text((72, 68), f"Quarterly Billing Schedule {num}", fontsize=24, fontname="hebo")
+                left, top, col, row = 72, 108, 150, 24
+                for r in range(len(synthetic.TABLE_ROWS) + 1):
+                    page.draw_line((left, top + r * row), (left + 3 * col, top + r * row))
+                for c in range(4):
+                    page.draw_line((left + c * col, top), (left + c * col, top + len(synthetic.TABLE_ROWS) * row))
+                for r, cells in enumerate(synthetic.TABLE_ROWS):
+                    for c, val in enumerate(cells):
+                        page.insert_text((left + c * col + 6, top + r * row + 16), val, fontsize=10)
+            else:
+                y = 72
+                if num % 10 == 1:
+                    page.insert_text((72, y), f"Encounter {num // 10 + 1}: Outpatient Clinic", fontsize=18)
+                    y += 32
+                page.insert_text((72, y), "Progress Note", fontsize=14)
+                y += 24
+                for row_i in range(10):
+                    page.insert_text(
+                        (72, y),
+                        f"Patient Jordan Placeholder visit line {num}.{row_i} steady recovery.",
+                        fontsize=10,
+                    )
+                    y += 16
+                page.insert_text((430, 760), f"SYN{num:07d}", fontsize=9)
+        doc.save(pdf_path)
+
+    # Main's exact output: all 126 pages through pymupdf4llm (ocr_engine="tesseract" + fast_path=True).
+    main_res = doc2md.convert(
+        pdf_path,
+        ConvertOptions(fast_path=True, ocr_engine="tesseract"),
+        execution=Execution(workers=1, window_pages=32),
+    )
+    try:
+        assert main_res.method == "pymupdf4llm"
+        main_pages = _split_pages_markdown(main_res.markdown)
+        assert len(main_pages) == 126
+        # Verify the 24pt table titles indeed pushed Progress Note to ### (level 3)
+        assert "### Progress Note" in main_pages[1]
+    finally:
+        main_res.release()
+
+    clean_nums = [n for n in range(1, 127) if n not in table_pages]
+    assert len(clean_nums) == 122
+
+    for workers, window in ((1, 32), (1, 7), (None, 16)):
+        res = doc2md.convert(pdf_path, execution=Execution(workers=workers, window_pages=window))
+        try:
+            assert res.method == "pymupdf4llm+docling"
+            for n in table_pages:
+                assert res.pages[n - 1].triage == triage.DIGITAL_COMPLEX
+                assert res.pages[n - 1].engine == "docling"
+            got_pages = _split_pages_markdown(res.markdown)
+            diffs = [n for n in clean_nums if got_pages[n].encode("utf-8") != main_pages[n].encode("utf-8")]
+            assert diffs == [], f"Clean pages differed for workers={workers}, window={window}: {diffs[:5]}"
+        finally:
+            res.release()
+
+
 # --- 7. Network-denied sandbox-exec Docling conversion (including workers) ---
 
 @pytest.mark.skipif(not NO_NETWORK, reason="needs macOS sandbox-exec")

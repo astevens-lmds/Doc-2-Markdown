@@ -194,6 +194,9 @@ def _task(kind, engine, ctx, pages):
         if kind == "preflight":
             from .pdf_engines import preflight_ocr
             return preflight_ocr(ctx.path, pages, check_cancel)
+        if kind == "header_sizes":
+            from .pdf_engines import collect_header_sizes
+            return collect_header_sizes(ctx.path, pages, check_cancel)
         from .pdf_engines import run_window
         return run_window(engine, ctx, pages, check_cancel, page_done)
     finally:
@@ -257,6 +260,9 @@ class _Runner:
                     output = classify_triage(ctx.path, pages, self._raise_if_cancelled, on_page)
                 elif kind == "preflight":
                     output = preflight_ocr(ctx.path, pages, self._raise_if_cancelled)
+                elif kind == "header_sizes":
+                    from .pdf_engines import collect_header_sizes
+                    output = collect_header_sizes(ctx.path, pages, self._raise_if_cancelled)
                 else:
                     output = run_window(engine, ctx, pages, self._raise_if_cancelled, on_page)
             finally:
@@ -556,6 +562,31 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
         workers = runner.workers
         _emit(progress, 0, total, describe_estimate(list(page_triages.values()), workers), "estimate")
 
+        # 3b. Collect heading font sizes from text-layer pages routed away from Tier 0
+        #     (e.g. digital_complex table pages routed to Docling) so clean digital pages
+        #     keep the exact same document-wide heading ranking as main.
+        has_fast = any(eng == FAST for _, _, _, eng in plan)
+        extra_header_pages = (
+            [n for n in selected if page_kinds.get(n) == "text" and page_routes[n][1] != FAST]
+            if has_fast else []
+        )
+        extra_header_sizes: set[int] = set()
+        if extra_header_pages:
+            if (manifest.get("extra_header_pages") == extra_header_pages
+                    and isinstance(manifest.get("extra_header_sizes"), list)):
+                extra_header_sizes = {int(s) for s in manifest["extra_header_sizes"]}
+            else:
+                hs_found: set[int] = set()
+                hs_jobs = [(None, WindowContext(path=path), extra_header_pages[i:i + window])
+                           for i in range(0, len(extra_header_pages), window)]
+                runner.run("header_sizes", hs_jobs, lambda job, out: hs_found.update(out), lambda number: None)
+                extra_header_sizes = hs_found
+                manifest.update(
+                    extra_header_pages=extra_header_pages,
+                    extra_header_sizes=sorted(extra_header_sizes),
+                )
+                run.write_json("manifest.json", manifest)
+
         # 4. Run windows with per-window checkpoint keys (tier, route, engine, model_revision).
         active_rev = models.active_model_revision(resolved_models_dir)
         ctx = WindowContext(
@@ -569,7 +600,7 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
         )
         statuses, actual_triages, actual_engines, fallbacks, bates, header_sizes, page_warnings, window_warnings, final_windows = (
             _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, active_rev,
-                      progress, total, docling_models_ready)
+                      progress, total, docling_models_ready, extra_header_sizes=extra_header_sizes)
         )
     finally:
         runner.close()
@@ -604,11 +635,11 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
 
 
 def _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, active_rev,
-              progress, total, docling_models_ready):
+              progress, total, docling_models_ready, *, extra_header_sizes=()):
     """Execute a mixed-route window plan with per-window checkpoint validation and fallback."""
     saved = run.windows()
     statuses, actual_triages, actual_engines, fallbacks = {}, {}, {}, {}
-    bates, header_sizes, page_warnings, window_warnings = {}, set(), {}, []
+    bates, header_sizes, page_warnings, window_warnings = {}, set(extra_header_sizes), {}, []
     missing_model_pages = []
     done = [0]
 
