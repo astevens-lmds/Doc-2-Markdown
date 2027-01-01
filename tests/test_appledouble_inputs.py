@@ -52,3 +52,9 @@ def test_mcp_folder_plan_leaves_out_appledouble_companions(tmp_path, monkeypatch
                                            recursive=False, extensions=[], overwrite=False, skip_existing=False,
                                            max_files=100))
     assert sorted(os.path.basename(i["source"]) for i in spec["items"]) == ["._named.pdf", "record.pdf"]
+
+
+def test_a_fifo_named_like_a_companion_never_blocks(tmp_path):
+    fifo = tmp_path / "._waiting.pdf"
+    os.mkfifo(fifo)
+    assert not is_appledouble(fifo)   # returns at once instead of waiting for a writer

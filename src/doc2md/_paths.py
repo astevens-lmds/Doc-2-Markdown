@@ -24,7 +24,8 @@ def is_appledouble(name, dir_fd=None):
     if not os.path.basename(os.fspath(name)).startswith("._"):
         return False
     try:
-        fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+        # O_NONBLOCK: opening a FIFO named ._x.pdf must never wait for a writer.
+        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
     except OSError:
         return False
     try:
