@@ -366,3 +366,344 @@ def test_launcher_telemetry_and_extras():
     extras = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["optional-dependencies"]
     assert "app" in extras and any("pywebview" in d for d in extras["app"])
     assert "gui-legacy" in extras and any("tkinterdnd2" in d for d in extras["gui-legacy"])
+
+
+def test_launcher_enables_pywebview_downloads(monkeypatch, tmp_path):
+    """B2: native pywebview window must enable ALLOW_DOWNLOADS before webview.start()."""
+    import sys
+    import types
+    from doc2md import launcher
+
+    events = []
+    fake_webview = types.ModuleType("webview")
+    fake_webview.settings = {"ALLOW_DOWNLOADS": False}
+
+    def fake_create_window(title, url, **kwargs):
+        events.append(("create_window", dict(fake_webview.settings), url))
+
+    def fake_start(**kwargs):
+        events.append(("start", dict(fake_webview.settings), kwargs))
+
+    fake_webview.create_window = fake_create_window
+    fake_webview.start = fake_start
+
+    class FakeServer:
+        def serve_forever(self):
+            pass
+
+        def shutdown(self):
+            events.append(("shutdown",))
+
+    monkeypatch.setitem(sys.modules, "webview", fake_webview)
+    monkeypatch.setattr(launcher, "has_pywebview", lambda: True)
+    monkeypatch.setattr(launcher, "_load_flask_app", lambda _d: object())
+    monkeypatch.setattr(launcher, "_wait_ready", lambda _u: True)
+    monkeypatch.setattr("werkzeug.serving.make_server", lambda *_a, **_kw: FakeServer())
+
+    rc = launcher.run_app(port=None, browser=False, no_open=False)
+    assert rc == 0
+    assert fake_webview.settings["ALLOW_DOWNLOADS"] is True
+    start_events = [e for e in events if e[0] == "start"]
+    assert len(start_events) == 1
+    assert start_events[0][1]["ALLOW_DOWNLOADS"] is True
+
+
+def test_html_export_sanitizes_hostile_content_and_adds_csp(tmp_path):
+    """B3: CLI/MCP ExportManager.to_html must escape raw HTML, strip images/unsafe links, and add CSP."""
+    from bs4 import BeautifulSoup
+    from doc2md.export import ExportManager
+
+    hostile = (
+        "# Heading\n\n"
+        "<script>window.__pwned=1</script>\n\n"
+        "<img src=x onerror=\"window.__pwned=2\">\n\n"
+        "<svg onload=\"window.__pwned=3\"></svg>\n\n"
+        "<iframe src=\"http://198.51.100.7/\"></iframe>\n\n"
+        "<object data=\"http://198.51.100.7/o\"></object>\n\n"
+        "<style>body{background:url(http://198.51.100.7/c)}</style>\n\n"
+        "[bad js](javascript:window.__pwned=4) "
+        "[bad file](file:///etc/passwd) "
+        "[bad data](data:text/html,<script>alert(1)</script>) "
+        "[bad proto](//198.51.100.7/x) "
+        "[good link](https://example.invalid/doc) "
+        "[anchor](#sec1) "
+        "[email](mailto:test@example.invalid)\n\n"
+        "![remote pixel](http://198.51.100.7/pixel.gif)\n\n"
+        "| col1 | col2 |\n|---|---|\n| <b onmouseover=alert(1)>cell</b> | `<code>` |\n"
+    )
+    out = tmp_path / "safe.html"
+    assert ExportManager.to_html(hostile, str(out)) is True
+    html_text = out.read_text(encoding="utf-8")
+
+    # Strict CSP meta tag present
+    assert 'http-equiv="Content-Security-Policy"' in html_text
+    assert "default-src 'none'" in html_text
+    assert "script-src 'none'" in html_text
+    assert "img-src 'none'" in html_text
+
+    soup = BeautifulSoup(html_text, "html.parser")
+    body = soup.body
+    assert body is not None
+    # Zero active/external-loading tags in body
+    for forbidden_tag in ("script", "iframe", "svg", "img", "object", "embed", "style", "form", "meta", "link"):
+        assert body.find(forbidden_tag) is None, f"found forbidden tag <{forbidden_tag}>"
+    # Zero event-handler or src attributes anywhere in body
+    for el in body.find_all(True):
+        for attr in el.attrs:
+            assert not attr.lower().startswith("on"), f"event handler attr {attr} on {el.name}"
+            assert attr.lower() not in ("src", "srcdoc", "style"), f"forbidden attr {attr} on {el.name}"
+    # Only safe hrefs survive
+    hrefs = [a.get("href") for a in body.find_all("a")]
+    assert "https://example.invalid/doc" in hrefs
+    assert "#sec1" in hrefs
+    assert "mailto:test@example.invalid" in hrefs
+    for href in hrefs:
+        assert not any(bad in href.lower() for bad in ("javascript:", "file:", "data:", "198.51.100.7"))
+    # Remote markdown image replaced with safe alt text, URL stripped
+    assert "[Image: remote pixel]" in body.get_text()
+    # Escaped raw HTML text preserved harmlessly
+    assert "<script>window.__pwned=1</script>" in body.get_text()
+
+
+def test_web_refuses_html_format_and_serves_local_favicon(web):
+    """B3 + UX: web /api/convert and /api/download refuse html; local favicon returns 200."""
+    # Convert refuses output_format=html
+    bad = submit(web, "note.txt", b"hello", output_format="html")
+    assert bad.status_code == 400
+
+    # Download refuses format=html
+    jid = submit(web, "note.txt", b"hello").json["job_id"]
+    assert finished(web, jid)["status"] == "done"
+    assert web.get(f"/api/download?job_id={jid}&format=html").status_code == 400
+
+    # Bare MIME types (F8: no double charset)
+    txt_resp = web.get(f"/api/download?job_id={jid}&format=txt")
+    assert txt_resp.status_code == 200
+    assert txt_resp.headers["Content-Type"].lower().count("charset=") <= 1
+
+    # Local favicon returns 200 without 404
+    fav_svg = web.get("/favicon.svg")
+    assert fav_svg.status_code == 200 and b"<svg" in fav_svg.data
+    fav_ico = web.get("/favicon.ico")
+    assert fav_ico.status_code == 200
+
+
+def test_rerun_lock_default_mode_failed_preservation_slots_and_recovery(web, tmp_path, monkeypatch):
+    """B4: per-job lock, default original mode, failed re-run keeps old output, shared slots, crash recovery."""
+    allow(web, tmp_path)
+    pdf = record_pdf(tmp_path / "digital.pdf", 2)
+    jid = by_path(web, pdf).json["job_id"]
+    assert settled(web, jid)["status"] == "done"
+    before_bytes = web.get(f"/api/download?job_id={jid}").data
+
+    # 1. Default mode on a Fast job must NOT force OCR, and must pass shared slots
+    captured = {}
+    real_convert = doc2md.convert
+
+    def spy_convert(path, options, **kwargs):
+        captured["force_ocr"] = options.force_ocr
+        captured["slots"] = kwargs["execution"].slots
+        captured["stage_parent"] = Path(path).parent.parent
+        return real_convert(path, options, **kwargs)
+
+    monkeypatch.setattr(doc2md, "convert", spy_convert)
+    r = web.post(f"/api/jobs/{jid}/page/1/rerun", json={})
+    assert r.status_code == 200
+    assert captured["force_ocr"] is False
+    assert captured["slots"] is not None
+    assert captured["stage_parent"] == (app.TEMP_DIR / jid)
+
+    # 2. Failed re-run must leave previous verified output and record untouched
+    before_failed = web.get(f"/api/download?job_id={jid}").data
+    assert b"\n[[PAGE_START: 2]]" in before_failed
+    from types import SimpleNamespace
+    from doc2md.results import PageReport
+    monkeypatch.setattr(
+        doc2md, "convert",
+        lambda *_a, **_kw: SimpleNamespace(
+            markdown="[[PAGE_START: 1]]\n\n[failed]",
+            pages=(PageReport(1, "failed"),),
+            status="failed",
+            release=lambda: None,
+        ),
+    )
+    failed_resp = web.post(f"/api/jobs/{jid}/page/1/rerun", json={"force_ocr": True})
+    assert failed_resp.status_code == 422
+    assert "kept" in failed_resp.json["error"].lower()
+    assert web.get(f"/api/convert/status/{jid}").json["status"] == "done"
+    assert web.get(f"/api/download?job_id={jid}").data == before_failed
+
+    # 3. Concurrent re-run gets clear 409 "already running", and DELETE is blocked during re-run
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_convert(path, options, **kwargs):
+        entered.set()
+        release.wait(15)
+        return real_convert(path, options, **kwargs)
+
+    monkeypatch.setattr(doc2md, "convert", slow_convert)
+    first_result = {}
+
+    def run_first():
+        client = app.app.test_client()
+        client.environ_base["HTTP_X_SESSION_TOKEN"] = app.SESSION_TOKEN
+        first_result["resp"] = client.post(f"/api/jobs/{jid}/page/2/rerun", json={})
+
+    t = threading.Thread(target=run_first)
+    t.start()
+    assert entered.wait(10)
+    second = web.post(f"/api/jobs/{jid}/page/1/rerun", json={})
+    assert second.status_code == 409
+    assert "already running" in second.json["error"].lower()
+    assert web.delete(f"/api/jobs/{jid}").status_code == 409
+    release.set()
+    t.join(15)
+    assert first_result["resp"].status_code == 200
+    assert web.get(f"/api/download?job_id={jid}").status_code == 200
+
+    # 4. Forward crash recovery: committed job.json + output.next.md reconciles on restore_jobs
+    job_dir = app.TEMP_DIR / jid
+    committed_bytes = (job_dir / "output.md").read_bytes()
+    (job_dir / "output.next.md").write_bytes(committed_bytes)
+    (job_dir / "output.md").write_bytes(b"stale prior bytes")
+    stale_rerun = job_dir / ".rerun-abandoned"
+    stale_rerun.mkdir()
+    (stale_rerun / "copy.pdf").write_bytes(b"%PDF-1.4")
+    monkeypatch.setattr(app, "_JOBS", {})
+    app.restore_jobs()
+    assert app._JOBS[jid]["status"] == "done"
+    assert not stale_rerun.exists()
+    assert not (job_dir / "output.next.md").exists()
+    assert web.get(f"/api/download?job_id={jid}").data == committed_bytes
+
+    # 5. Deleting the job deletes .review-source.pdf too
+    review_src = job_dir / app.REVIEW_SOURCE_NAME
+    assert review_src.is_file()
+    assert web.delete(f"/api/jobs/{jid}").status_code == 200
+    assert not review_src.exists() and not job_dir.exists()
+
+
+def test_memory_override_bad_values_warn_and_fallback(monkeypatch, caplog):
+    """F2: bad DOC2MD_MEMORY_GB values log a warning and fall back cleanly."""
+    import logging
+    caplog.set_level(logging.WARNING, logger="doc2md.engine.slots")
+    for bad in ("inf", "1e400", "nan", "-4", "0", "abc"):
+        caplog.clear()
+        monkeypatch.setenv("DOC2MD_MEMORY_GB", bad)
+        gb = slots.detected_memory_gb()
+        assert gb is None or (0.5 <= gb <= 4096.0)
+        assert slots.default_workers() >= 1
+        assert any("Ignoring invalid DOC2MD_MEMORY_GB" in rec.message for rec in caplog.records), bad
+
+
+def test_download_zip_streams_and_lists_missing_unverified_artifacts(web):
+    """F5: download-zip omits tampered/unverified jobs into MISSING.txt and headers."""
+    j1 = submit(web, "good.txt", b"Verified content one.").json["job_id"]
+    j2 = submit(web, "tampered.txt", b"Original content two.").json["job_id"]
+    assert finished(web, j1)["status"] == "done"
+    assert finished(web, j2)["status"] == "done"
+    # Tamper j2 on disk so digest verification fails
+    (app.TEMP_DIR / j2 / "output.md").write_text("tampered bytes", encoding="utf-8")
+
+    resp = web.post("/api/jobs/download-zip", json={"job_ids": [j1, j2]})
+    assert resp.status_code == 200
+    assert resp.headers.get("X-Doc2Md-Missing-Count") == "1"
+    assert "tampered.txt" in (resp.headers.get("X-Doc2Md-Missing-Files") or "")
+    with zipfile.ZipFile(io.BytesIO(resp.data)) as zf:
+        names = set(zf.namelist())
+        assert "good.md" in names
+        assert "tampered.md" not in names
+        assert "MISSING.txt" in names
+        missing_txt = zf.read("MISSING.txt").decode("utf-8")
+        assert "tampered.txt" in missing_txt
+
+
+def test_needs_review_rule_precise_categories(tmp_path):
+    """UX: Needs review flags only failed, blank-with-text-expected, low-text, fallback, and redaction."""
+    from types import SimpleNamespace
+
+    # 1. Legitimate short-text 40-page scan (30 chars/page, OCR engine, no fallback): 0 flagged
+    short_md = tmp_path / "short_scan.md"
+    short_md.write_text(
+        "\n\n".join(f"[[PAGE_START: {n}]]\n\nReceipt #{n:03d} total $12.50 ok" for n in range(1, 41)),
+        encoding="utf-8",
+    )
+    short_pages = [
+        SimpleNamespace(number=n, status="ok", triage="scan_hard", engine="tesseract", fallback=False)
+        for n in range(1, 41)
+    ]
+    short_details = app._build_page_details(short_pages, short_md)
+    assert all(not d["needs_review"] for d in short_details)
+
+    # 2. Mixed document testing every category explicitly
+    dense_body = "Synthetic legal record paragraph with detailed text content. " * 6
+    mixed_md = tmp_path / "mixed.md"
+    mixed_md.write_text(
+        "\n\n".join([
+            f"[[PAGE_START: 1]]\n\n{dense_body}",          # normal ok
+            f"[[PAGE_START: 2]]\n\n{dense_body}",          # normal OCR (no fallback)
+            "[[PAGE_START: 3]]\n\n[extraction failed]",    # failed
+            "[[PAGE_START: 4]]\n\n",                       # truly blank page (not expected)
+            "[[PAGE_START: 5]]\n\n",                       # blank page with text expected
+            "[[PAGE_START: 6]]\n\nTiny 18 char text..",    # low-text outlier in dense doc
+            f"[[PAGE_START: 7]]\n\n{dense_body}",          # fallback OCR
+            f"[[PAGE_START: 8]]\n\n{dense_body}",          # redaction warning
+        ]),
+        encoding="utf-8",
+    )
+    # Build matching source PDF where page 4 is truly empty and page 5 has a drawing (content expected)
+    pdf_path = tmp_path / "mixed.pdf"
+    doc = pymupdf.open()
+    for n in range(1, 9):
+        page = doc.new_page()
+        if n == 5:
+            page.draw_rect(pymupdf.Rect(50, 50, 200, 200), fill=(0.9, 0.9, 0.9))
+        elif n != 4:
+            page.insert_text((50, 72), f"Page {n} synthetic text", fontsize=11)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    pages = [
+        SimpleNamespace(number=1, status="ok", triage="digital", engine="pymupdf", fallback=False),
+        SimpleNamespace(number=2, status="ok", triage="scan_clean", engine="tesseract", fallback=False),
+        SimpleNamespace(number=3, status="failed", triage="scan_hard", engine="tesseract", fallback=False),
+        SimpleNamespace(number=4, status="blank", triage="blank", engine=None, fallback=False),
+        SimpleNamespace(number=5, status="blank", triage=None, engine="tesseract", fallback=False),
+        SimpleNamespace(number=6, status="ok", triage="digital", engine="pymupdf", fallback=False),
+        SimpleNamespace(number=7, status="ok", triage="scan_hard", engine="tesseract", fallback=True),
+        SimpleNamespace(number=8, status="ok", triage="digital", engine="pymupdf", fallback=False),
+    ]
+    screen_findings = {"warnings": [{"code": "POSSIBLE_FAILED_REDACTION", "page": 8}]}
+    details = app._build_page_details(pages, mixed_md, screen_findings, source_pdf_path=pdf_path)
+    by_num = {d["number"]: d for d in details}
+    assert by_num[1]["needs_review"] is False   # normal digital
+    assert by_num[2]["needs_review"] is False   # normal OCR (not flagged!)
+    assert by_num[3]["needs_review"] is True    # failed
+    assert by_num[4]["needs_review"] is False   # truly blank page
+    assert by_num[5]["needs_review"] is True    # blank with content expected
+    assert by_num[6]["needs_review"] is True    # low-text outlier
+    assert by_num[7]["needs_review"] is True    # fallback OCR
+    assert by_num[8]["needs_review"] is True    # redaction warning
+
+
+def test_duplicate_filenames_get_distinct_output_names(web, tmp_path):
+    """UX: colliding stems (same name or different extensions) receive distinct output names."""
+    j1 = submit(web, "hostile.txt", b"First document").json["job_id"]
+    pdf = record_pdf(tmp_path / "hostile.pdf", 1)
+    j2 = submit(web, "hostile.pdf", pdf.read_bytes()).json["job_id"]
+    s1 = finished(web, j1)
+    s2 = settled(web, j2)
+    assert s1["download_name"] == "hostile.md"
+    assert s2["download_name"] == "hostile (2).md"
+
+    # Folder with a.pdf and sub/a.pdf
+    root = tmp_path / "dups"
+    (root / "sub").mkdir(parents=True)
+    record_pdf(root / "a.pdf", 1)
+    record_pdf(root / "sub" / "a.pdf", 1)
+    allow(web, root)
+    conv = web.post("/api/convert-folder", json={"path": str(root)}).json
+    assert conv["total"] == 2
+    dl_names = sorted(settled(web, j["job_id"])["download_name"] for j in conv["jobs"])
+    assert dl_names == ["a (2).md", "a.md"]

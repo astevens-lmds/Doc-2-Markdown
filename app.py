@@ -76,7 +76,7 @@ def local_headers(response):
     response.headers["Cache-Control"] = "no-store"
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; img-src 'self' blob:; style-src 'self' 'unsafe-inline'; "
-        "frame-ancestors 'none'; base-uri 'none'")
+        "object-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'")
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
     return response
@@ -136,8 +136,14 @@ def index():
 
 @app.get("/app.js")
 @app.get("/index.css")
+@app.get("/favicon.svg")
 def assets():
     return send_from_directory(app.template_folder, request.path[1:])
+
+
+@app.get("/favicon.ico")
+def favicon_ico():
+    return send_from_directory(app.template_folder, "favicon.svg", mimetype="image/svg+xml")
 
 
 def _memory_info():
@@ -286,9 +292,11 @@ def _hash_stream(stream, chunk_size=1 << 20):
 INPUT_SUFFIXES = set(_SUPPORTED_EXTENSIONS)
 MAX_INPUT_ROOTS = 20
 MAX_FOLDER_FILES = 200
-OUTPUT_FORMATS = {"markdown": (".md", "text/markdown"), "txt": (".txt", "text/plain; charset=utf-8"),
-                  "docx": (".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
-                  "html": (".html", "text/html; charset=utf-8")}
+OUTPUT_FORMATS = {
+    "markdown": (".md", "text/markdown"),
+    "txt": (".txt", "text/plain"),
+    "docx": (".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+}
 REVIEW_SOURCE_NAME = ".review-source.pdf"
 PAGE_MARKER_RE = re.compile(r"(?m)^\[\[PAGE_START:\s*(\d+)(?:\s*\|[^\]]*)?\]\]\s*$")
 
@@ -405,6 +413,8 @@ JOB_FIELDS = {"status", "filename", "input_name", "updated_at", "started_at", "e
 # Cancel tokens of running/queued jobs. A page job ("pages" in its state) keeps its
 # input copy and page checkpoints until it succeeds, so it can be resumed.
 _CANCELS = {}
+# Job IDs currently executing a single-page re-run (protected by _JOBS_LOCK).
+_RERUN_ACTIVE = set()
 # Bounded FIFO dispatcher: at most one web conversion runs at a time, and its
 # PDF page workers draw on the shared machine-wide slot pool (CLI, MCP, web).
 _JOB_QUEUE = deque()
@@ -478,12 +488,55 @@ def _count_page_chars(output_md_path):
     return counts
 
 
-def _build_page_details(pages, output_md_path, screen_findings=None):
-    """Compact per-page metadata for side-by-side review and 3b triage/fallback display."""
+def _expected_text_blank_pages(pdf_path, blank_page_nums):
+    """Return the subset of ``blank_page_nums`` whose PDF page has images, drawings, or text."""
+    if not blank_page_nums or pdf_path is None:
+        return set()
+    import pymupdf
+    expected = set()
+    try:
+        with pymupdf.open(str(pdf_path)) as doc:
+            for num in blank_page_nums:
+                if 1 <= num <= len(doc):
+                    page = doc[num - 1]
+                    if page.get_images() or page.get_text().strip() or page.get_drawings():
+                        expected.add(num)
+    except Exception:
+        return set(blank_page_nums)
+    return expected
+
+
+def _build_page_details(pages, output_md_path, screen_findings=None, *,
+                        source_pdf_path=None, expected_text_pages=None):
+    """Compact per-page metadata for side-by-side review and 3b triage/fallback display.
+
+    Needs-review rule (only these five categories flag a page):
+      1. ``failed``: extraction or OCR failed.
+      2. ``blank`` with text expected: a blank result on a page that had images/drawings/text
+         in the source PDF or a non-blank triage classification (truly empty separator pages
+         are not flagged).
+      3. ``low_text``: an ``ok`` page with < 15 chars, or (in text-dense documents with
+         median >= 120 chars/page) < min(40, 15% of median). Short-text scans are not all flagged.
+      4. ``fallback``: fallback OCR was used on the page.
+      5. ``redaction`` / hidden text: page appears in ``screen_findings``.
+    Ordinary OCR pages without these issues are NOT flagged.
+    """
     screen_by_page = {}
     for w in (screen_findings or {}).get("warnings", []):
         screen_by_page.setdefault(w["page"], []).append(w["code"])
     char_counts = _count_page_chars(output_md_path) if output_md_path.is_file() else {}
+    ok_chars = sorted(
+        char_counts.get(p.number, 0)
+        for p in pages
+        if p.status == "ok" and char_counts.get(p.number, 0) > 0
+    )
+    median_chars = ok_chars[len(ok_chars) // 2] if ok_chars else 0
+    if expected_text_pages is None:
+        blank_nums = {p.number for p in pages if p.status == "blank"}
+        expected_text_pages = _expected_text_blank_pages(source_pdf_path, blank_nums)
+    else:
+        expected_text_pages = set(expected_text_pages)
+
     details = []
     for p in pages:
         num = p.number
@@ -492,18 +545,29 @@ def _build_page_details(pages, output_md_path, screen_findings=None):
         triage = getattr(p, "triage", None)
         engine = getattr(p, "engine", None)
         fallback = bool(getattr(p, "fallback", False))
-        low_text = status == "ok" and chars < 40
+        low_text = (
+            status == "ok"
+            and (
+                chars < 15
+                or (median_chars >= 120 and chars < min(40, int(median_chars * 0.15)))
+            )
+        )
+        blank_expected = (
+            status == "blank"
+            and (
+                num in expected_text_pages
+                or (triage is not None and triage not in ("blank", "empty"))
+            )
+        )
         reasons = []
         if status == "failed":
             reasons.append("OCR or extraction failed")
-        elif status == "blank":
-            reasons.append("Blank page")
+        elif blank_expected:
+            reasons.append("Blank page (text expected)")
         elif low_text:
             reasons.append(f"Low text ({chars} chars)")
         if fallback:
             reasons.append("Used fallback OCR")
-        if triage == "scan_hard":
-            reasons.append("Hard scan")
         if num in screen_by_page:
             if "POSSIBLE_FAILED_REDACTION" in screen_by_page[num]:
                 reasons.append("Possible failed redaction")
@@ -527,6 +591,72 @@ def _build_page_details(pages, output_md_path, screen_findings=None):
             entry["screen_codes"] = sorted(set(screen_by_page[num]))
         details.append(entry)
     return details
+
+
+def _unique_output_filename_locked(stem):
+    """Allocate a unique ``<stem>.md`` / ``<stem> (2).md`` name while holding ``_JOBS_LOCK``."""
+    base = stem or "document"
+    used = {
+        Path(j.get("filename") or "").name.casefold()
+        for j in _JOBS.values()
+        if j.get("filename")
+    }
+    candidate = f"{base}.md"
+    n = 2
+    while candidate.casefold() in used:
+        candidate = f"{base} ({n}).md"
+        n += 1
+    return candidate
+
+
+def _sweep_job_temp_files(directory):
+    """Remove leftover private staging/rerun directories inside one job folder."""
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        name = entry.name
+        if entry.is_symlink():
+            continue
+        if name.startswith((".rerun-", ".stage-")):
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+
+
+def _reconcile_staged_output(directory, state):
+    """Recover ``output.md`` from ``output.next.md`` (forward) or ``output.prev.md`` (rollback)
+    if a crash happened during an atomic page re-run commit, then sweep both staging files."""
+    artifacts = state.get("artifacts")
+    expected = artifacts.get("output.md") if isinstance(artifacts, dict) else None
+    if isinstance(expected, str):
+        current_ok = False
+        opened = _open_artifact(directory, "output.md")
+        if opened is not None:
+            with opened:
+                current_ok = (_hash_stream(opened) == expected)
+        if not current_ok:
+            for candidate in ("output.next.md", "output.prev.md"):
+                cand_stream = _open_artifact(directory, candidate)
+                if cand_stream is None:
+                    continue
+                with cand_stream:
+                    matches = (_hash_stream(cand_stream) == expected)
+                if matches:
+                    try:
+                        os.replace(directory / candidate, directory / "output.md")
+                        break
+                    except OSError:
+                        pass
+    for leftover in ("output.next.md", "output.prev.md"):
+        path = directory / leftover
+        try:
+            if not path.is_symlink() and path.is_file():
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _keep_review_source(input_path, job_dir):
@@ -569,13 +699,15 @@ def restore_jobs():
     except ValueError:
         app.logger.warning("Settings unreadable; jobs kept until retention can be checked")
         cutoff = None
-    for stale in TEMP_DIR.glob(".inspect-*"):
-        if stale.is_dir() and not stale.is_symlink():
-            shutil.rmtree(stale, ignore_errors=True)
+    for pattern in (".inspect-*", ".rerun-*"):
+        for stale in TEMP_DIR.glob(pattern):
+            if stale.is_dir() and not stale.is_symlink():
+                shutil.rmtree(stale, ignore_errors=True)
     for directory in TEMP_DIR.iterdir():
         if (directory.is_symlink() or not directory.is_dir()
                 or not re.fullmatch("[a-f0-9]{32}", directory.name)):
             continue
+        _sweep_job_temp_files(directory)
         try:
             files = {name: directory / name for name in ("job.json", "checkpoint.json", "output.md")
                      if not (directory / name).is_symlink() and (directory / name).is_file()}
@@ -602,11 +734,11 @@ def restore_jobs():
                 state["filename"] = f"recovered-{directory.name[:8]}.md"
             if recorded and isinstance(state.get("pages"), dict):
                 _restore_page_job(directory, state)
-            elif recorded and state["status"] in ("done", "partial") and _artifacts_intact(directory, state):
-                pass   # committed, and every artifact matches the digest its record lists
             elif recorded and state["status"] in ("done", "partial") and isinstance(state.get("artifacts"), dict):
-                state.update(status="error", resumable=False, volumes=[],
-                             error="The saved output is missing or changed. Convert the file again.")
+                _reconcile_staged_output(directory, state)
+                if not _artifacts_intact(directory, state):
+                    state.update(status="error", resumable=False, volumes=[],
+                                 error="The saved output is missing or changed. Convert the file again.")
             elif "output.md" in files:
                 # No committed record with digests (missing, damaged, a legacy record without
                 # artifact digests, or the job never finished): the Markdown alone proves
@@ -634,6 +766,7 @@ def _restore_page_job(directory, state):
     """
     status = state.get("status")
     if status in ("done", "partial"):
+        _reconcile_staged_output(directory, state)
         if _artifacts_intact(directory, state):
             # Committed: finish the cleanup a crash may have cut short.
             source = _job_input(directory, state)
@@ -686,9 +819,11 @@ def _open_artifact(directory, name):
     return os.fdopen(fd, "rb")
 
 
-def _set_job(job_id, durable=False, **patch):
+def _set_job(job_id, durable=False, unique_filename_stem=None, **patch):
     """Update a job. ``durable``: the job record must reach disk (else OSError)."""
     with _JOBS_LOCK:
+        if unique_filename_stem is not None:
+            patch["filename"] = _unique_output_filename_locked(unique_filename_stem)
         state = _JOBS.setdefault(job_id, {"job_id": job_id})
         state.update(patch)
         state['updated_at'] = time.time()
@@ -770,7 +905,10 @@ def _run_conversion(job_id, input_path, output_path,
             failed_set, blank_set = set(failed), set(cost_info.get("blank_pages") or ())
             reports = [PageReport(n, "failed" if n in failed_set else "blank" if n in blank_set else "ok")
                        for n in range(1, count + 1)]
-            page_details = _build_page_details(reports, output_path, screen_findings)
+            page_details = _build_page_details(
+                reports, output_path, screen_findings,
+                source_pdf_path=input_path if input_path.suffix.lower() == ".pdf" else None,
+            )
         state = _get_job(job_id) or {}
         stem = Path(state.get("filename") or "document.md").stem + (".partial" if failed else "")
         has_preview = input_path.suffix.lower() == ".pdf"
@@ -955,7 +1093,10 @@ def _run_pages(job_id, job_dir):
         if spec.get("split_pages"):
             volumes, artifacts["volumes.zip"] = _volume_zip(job_dir, input_path, result, spec["split_pages"], stem)
         screen_findings = _screen_pdf(input_path, job_id, token)
-        page_details = _build_page_details(result.pages, job_dir / "output.md", screen_findings)
+        page_details = _build_page_details(
+            result.pages, job_dir / "output.md", screen_findings,
+            source_pdf_path=input_path,
+        )
         cost_info = {"cost": 0, "input_tokens": 0, "output_tokens": result.usage.output_tokens,
                      "estimated_tokens": True, "method": result.method, "page_count": len(result.pages),
                      "failed_pages": failed, "blank_pages": result.blank_pages, "warnings": warnings}
@@ -1137,7 +1278,6 @@ def convert():
     job_id = secrets.token_hex(16)
     job_dir = TEMP_DIR / job_id
     input_path = job_dir / filename
-    output_filename = Path(filename).stem + ".md"
     try:
         job_dir.mkdir(mode=0o700)
     except OSError:
@@ -1166,7 +1306,8 @@ def convert():
                            "page_range": page_range, "low_memory": low_memory}} if paged else {}
         # The job record must reach disk before the job starts: without it a restart
         # could not tell an unfinished job from a finished one.
-        _set_job(job_id, durable=True, status="queued", filename=output_filename,
+        _set_job(job_id, durable=True, unique_filename_stem=Path(filename).stem,
+                 status="queued",
                  input_name=filename, percent=0, current=0, total=1, message="Queued...",
                  started_at=time.time(), output_format=output_format, page_range=page_range,
                  low_memory=low_memory,
@@ -1464,13 +1605,13 @@ def convert_folder():
         job_id = secrets.token_hex(16)
         job_dir = TEMP_DIR / job_id
         input_path = job_dir / filename
-        output_filename = Path(filename).stem + ".md"
         try:
             job_dir.mkdir(mode=0o700)
             _stage_local_input(str(candidate), roots, input_path, max_bytes)
             extra = {"pages": {"use_ocr": use_ocr, "split_pages": split_pages if paged else None,
                                "low_memory": low_memory}} if paged else {}
-            _set_job(job_id, durable=True, status="queued", filename=output_filename,
+            _set_job(job_id, durable=True, unique_filename_stem=Path(filename).stem,
+                     status="queued",
                      input_name=filename, percent=0, current=0, total=1, message="Queued...",
                      started_at=time.time(), output_format=output_format, preset=preset,
                      low_memory=low_memory, provider="local", model=None, **extra)
@@ -1680,158 +1821,202 @@ def job_page_image(job_id, page_num):
     return response
 
 
+def _backup_output_file(job_dir):
+    """Copy verified ``output.md`` to a single-link ``output.prev.md`` (0600) for crash safety."""
+    opened = _open_artifact(job_dir, "output.md")
+    if opened is None:
+        return
+    fd, tmp_path = tempfile.mkstemp(dir=job_dir, prefix=".stage-")
+    try:
+        with opened, os.fdopen(fd, "wb") as out:
+            shutil.copyfileobj(opened, out, 1 << 20)
+        os.chmod(tmp_path, 0o600, follow_symlinks=False)
+        os.replace(tmp_path, job_dir / "output.prev.md")
+    except BaseException:
+        Path(tmp_path).unlink(missing_ok=True)
+        raise
+
+
 @app.post("/api/jobs/<job_id>/page/<int:page_num>/rerun")
 def rerun_job_page(job_id, page_num):
-    """Re-run OCR/conversion on a single PDF page and splice it into the verified output."""
+    """Re-run OCR/conversion on a single PDF page and splice it atomically into the verified output."""
     from doc2md import ConvertOptions, convert as convert_document
     from doc2md.engine import Execution
+    from doc2md.engine.slots import default_workers, shared_slots
     from doc2md.results import PageReport
     if not _valid_job_id(job_id) or page_num < 1:
         return jsonify(error="Unknown page"), 404
-    state = _get_job(job_id)
-    if not state or state["status"] not in {"done", "partial"}:
-        return jsonify(error="Only finished jobs can re-run a page"), 409
-    if job_id in _CANCELS:
-        return jsonify(error="Job is currently active"), 409
-    job_dir = TEMP_DIR / job_id
-    opened = _open_artifact(job_dir, REVIEW_SOURCE_NAME)
-    if opened is None:
-        return jsonify(error="Original PDF is not available to re-run this page"), 404
-    existing_md = _verified_markdown_text(job_id, state)
-    if existing_md is None:
-        opened.close()
-        return jsonify(error="The saved output changed. Convert the file again."), 409
-    payload = request.get_json(silent=True) or {}
-    force_ocr = bool(payload.get("force_ocr", True))
+    with _JOBS_LOCK:
+        cur = _JOBS.get(job_id)
+        if not cur or cur["status"] not in {"done", "partial"}:
+            return jsonify(error="Only finished jobs can re-run a page"), 409
+        if job_id in _CANCELS:
+            return jsonify(error="Job is currently active"), 409
+        if job_id in _RERUN_ACTIVE:
+            return jsonify(error="A page re-run is already running for this job."), 409
+        _RERUN_ACTIVE.add(job_id)
+        state = dict(cur)
     try:
-        with tempfile.TemporaryDirectory(dir=TEMP_DIR, prefix=".rerun-") as stage_dir:
-            copy_path = Path(stage_dir) / (state.get("input_name") or "document.pdf")
-            with opened, open(copy_path, "wb") as out:
-                shutil.copyfileobj(opened, out, 1 << 20)
-            result = convert_document(
-                copy_path,
-                ConvertOptions(force_ocr=force_ocr, page_range=(page_num, page_num)),
-                execution=Execution(workers=1),
-            )
-            try:
-                page_report = next((p for p in result.pages if p.number == page_num), None)
-                if page_report is None:
-                    return jsonify(error="Page out of range"), 404
-                new_slices = _parse_page_slices(result.markdown)
-                new_block = new_slices.get(page_num)
-                if new_block is None:
-                    return jsonify(error="Could not isolate re-run page output"), 500
-            finally:
-                result.release()
-    except Exception:
-        app.logger.warning("Single-page rerun failed (job=%s, page=%d)", job_id, page_num)
-        return jsonify(error="Could not re-run this page. Check that OCR is installed."), 500
-
-    # Splice the single page back into existing_md at its [[PAGE_START: page_num]] boundary.
-    matches = list(PAGE_MARKER_RE.finditer(existing_md))
-    target_idx = next((i for i, m in enumerate(matches) if int(m.group(1)) == page_num), None)
-    if target_idx is None:
-        return jsonify(error="Page marker not found in saved Markdown"), 409
-    start = matches[target_idx].start()
-    end = matches[target_idx + 1].start() if target_idx + 1 < len(matches) else len(existing_md)
-    sep = "\n\n" if (end < len(existing_md) and not new_block.endswith("\n\n")) else ""
-    updated_md = existing_md[:start] + new_block.rstrip("\n") + (sep if end < len(existing_md) else "\n") + existing_md[end:]
-
-    new_digest = _stage_file(job_dir, "output.md", lambda s: s.write(updated_md.encode("utf-8")))
-    old_details = list(state.get("page_details") or [])
-    by_num = {d["number"]: d for d in old_details if isinstance(d, dict) and "number" in d}
-    total_pages = max([len(old_details), *(int(m.group(1)) for m in matches), page_num])
-    reports = []
-    for n in range(1, total_pages + 1):
-        if n == page_num:
-            reports.append(page_report)
+        job_dir = TEMP_DIR / job_id
+        opened = _open_artifact(job_dir, REVIEW_SOURCE_NAME)
+        if opened is None:
+            return jsonify(error="Original PDF is not available to re-run this page"), 404
+        existing_md = _verified_markdown_text(job_id, state)
+        if existing_md is None:
+            opened.close()
+            return jsonify(error="The saved output changed. Convert the file again."), 409
+        payload = request.get_json(silent=True) or {}
+        orig_force_ocr = bool(
+            (state.get("pages") or {}).get("use_ocr")
+            or state.get("preset") == "accurate"
+        )
+        if "force_ocr" in payload and payload["force_ocr"] is not None:
+            force_ocr = bool(payload["force_ocr"])
+        elif payload.get("mode") == "ocr":
+            force_ocr = True
+        elif payload.get("mode") == "text":
+            force_ocr = False
         else:
-            prev = by_num.get(n, {})
-            reports.append(PageReport(n, prev.get("status", "ok")))
-    new_details = _build_page_details(reports, job_dir / "output.md", state.get("screen_findings"))
-    # Preserve any prior 3b triage/engine/fallback metadata on untouched pages.
-    for entry in new_details:
-        if entry["number"] != page_num and entry["number"] in by_num:
-            for extra_key in ("triage", "engine", "fallback"):
-                if extra_key in by_num[entry["number"]]:
-                    entry[extra_key] = by_num[entry["number"]][extra_key]
-    failed = [d["number"] for d in new_details if d["status"] == "failed"]
-    blank = [d["number"] for d in new_details if d["status"] == "blank"]
-    counts = {"ok": 0, "blank": 0, "failed": 0, "skipped": 0}
-    for d in new_details:
-        if d["status"] in counts:
-            counts[d["status"]] += 1
-    accounting = (f"{len(new_details)} pages: ok {counts['ok']}, blank {counts['blank']}, "
-                  f"failed {counts['failed']}, skipped {counts['skipped']}")
-    if failed:
-        accounting += f" (failed: {ranges(failed)})"
-    base_stem = Path(state.get("filename") or "document.md").stem
-    stem = base_stem + (".partial" if failed else "")
-    artifacts = {"output.md": new_digest}
-    volumes = []
-    volumes_name = None
-    # If a stale volumes.zip existed, drop it rather than serving mismatched bytes.
-    (job_dir / "volumes.zip").unlink(missing_ok=True)
-    cost_info = dict(state.get("cost_info") or {})
-    cost_info.update(failed_pages=failed, blank_pages=blank, page_count=len(new_details))
-    _set_job(
-        job_id,
-        durable=True,
-        status="partial" if failed else "done",
-        message="Review failed pages" if failed else "Complete.",
-        failed_pages=failed,
-        page_counts=counts,
-        accounting=accounting,
-        cost_info=cost_info,
-        artifacts=artifacts,
-        volumes=volumes,
-        volumes_name=volumes_name,
-        download_name=stem + ".md",
-        page_details=new_details,
-        needs_review_count=sum(1 for p in new_details if p.get("needs_review")),
-    )
-    updated_detail = next(d for d in new_details if d["number"] == page_num)
-    return jsonify(job=_get_job(job_id), page=updated_detail, markdown=new_block)
+            force_ocr = orig_force_ocr
+
+        limits = _limits()
+        budget = min(limits.max_page_workers, default_workers())
+        try:
+            with tempfile.TemporaryDirectory(dir=job_dir, prefix=".rerun-") as stage_dir:
+                copy_path = Path(stage_dir) / (state.get("input_name") or "document.pdf")
+                with opened, open(copy_path, "wb") as out:
+                    shutil.copyfileobj(opened, out, 1 << 20)
+                result = convert_document(
+                    copy_path,
+                    ConvertOptions(force_ocr=force_ocr, page_range=(page_num, page_num)),
+                    execution=Execution(workers=1, quiet_workers=True, slots=shared_slots(budget)),
+                )
+                try:
+                    page_report = next((p for p in result.pages if p.number == page_num), None)
+                    if page_report is None:
+                        return jsonify(error="Page out of range"), 404
+                    if page_report.status == "failed":
+                        return jsonify(
+                            error=f"Re-run failed on page {page_num}. Previous verified output was kept.",
+                            page_status="failed",
+                        ), 422
+                    new_slices = _parse_page_slices(result.markdown)
+                    new_block = new_slices.get(page_num)
+                    if new_block is None:
+                        return jsonify(error="Could not isolate re-run page output; previous output was kept."), 500
+                finally:
+                    result.release()
+        except Exception:
+            app.logger.warning("Single-page rerun failed (job=%s, page=%d)", job_id, page_num)
+            return jsonify(error="Could not re-run this page. Previous verified output was kept."), 500
+
+        # Splice the single page back into existing_md at its [[PAGE_START: page_num]] boundary.
+        matches = list(PAGE_MARKER_RE.finditer(existing_md))
+        target_idx = next((i for i, m in enumerate(matches) if int(m.group(1)) == page_num), None)
+        if target_idx is None:
+            return jsonify(error="Page marker not found in saved Markdown"), 409
+        start = matches[target_idx].start()
+        end = matches[target_idx + 1].start() if target_idx + 1 < len(matches) else len(existing_md)
+        updated_md = existing_md[:start] + new_block.rstrip("\n") + ("\n\n" if end < len(existing_md) else "\n") + existing_md[end:]
+
+        # Write to staged output.next.md while keeping verified output.md untouched.
+        new_digest = _stage_file(job_dir, "output.next.md", lambda s: s.write(updated_md.encode("utf-8")))
+        old_details = list(state.get("page_details") or [])
+        by_num = {d["number"]: d for d in old_details if isinstance(d, dict) and "number" in d}
+        total_pages = max([len(old_details), *(int(m.group(1)) for m in matches), page_num])
+        reports = []
+        for n in range(1, total_pages + 1):
+            if n == page_num:
+                reports.append(page_report)
+            else:
+                prev = by_num.get(n, {})
+                reports.append(PageReport(n, prev.get("status", "ok")))
+        new_details = _build_page_details(
+            reports, job_dir / "output.next.md", state.get("screen_findings"),
+            source_pdf_path=job_dir / REVIEW_SOURCE_NAME,
+        )
+        # Preserve any prior 3b triage/engine/fallback metadata on untouched pages.
+        for entry in new_details:
+            if entry["number"] != page_num and entry["number"] in by_num:
+                for extra_key in ("triage", "engine", "fallback"):
+                    if extra_key in by_num[entry["number"]]:
+                        entry[extra_key] = by_num[entry["number"]][extra_key]
+        failed = [d["number"] for d in new_details if d["status"] == "failed"]
+        blank = [d["number"] for d in new_details if d["status"] == "blank"]
+        counts = {"ok": 0, "blank": 0, "failed": 0, "skipped": 0}
+        for d in new_details:
+            if d["status"] in counts:
+                counts[d["status"]] += 1
+        accounting = (f"{len(new_details)} pages: ok {counts['ok']}, blank {counts['blank']}, "
+                      f"failed {counts['failed']}, skipped {counts['skipped']}")
+        if failed:
+            accounting += f" (failed: {ranges(failed)})"
+        base_stem = Path(state.get("filename") or "document.md").stem
+        stem = base_stem + (".partial" if failed else "")
+        artifacts = {"output.md": new_digest}
+        cost_info = dict(state.get("cost_info") or {})
+        cost_info.update(failed_pages=failed, blank_pages=blank, page_count=len(new_details))
+        next_state = dict(state)
+        next_state.update(
+            status="partial" if failed else "done",
+            message="Review failed pages" if failed else "Complete.",
+            failed_pages=failed,
+            page_counts=counts,
+            accounting=accounting,
+            cost_info=cost_info,
+            artifacts=artifacts,
+            volumes=[],
+            volumes_name=None,
+            download_name=stem + ".md",
+            page_details=new_details,
+            needs_review_count=sum(1 for p in new_details if p.get("needs_review")),
+            updated_at=time.time(),
+        )
+        try:
+            _backup_output_file(job_dir)
+        except OSError:
+            (job_dir / "output.next.md").unlink(missing_ok=True)
+            return jsonify(error="Could not back up previous output. Previous verified output was kept."), 500
+
+        # Commit record and swap output.md atomically under _JOBS_LOCK.
+        with _JOBS_LOCK:
+            try:
+                _save_job(next_state)
+            except OSError:
+                app.logger.warning("Unable to save job record during page rerun; keeping prior output")
+                (job_dir / "output.next.md").unlink(missing_ok=True)
+                (job_dir / "output.prev.md").unlink(missing_ok=True)
+                return jsonify(error="Could not save updated job record. Previous verified output was kept."), 500
+            try:
+                os.replace(job_dir / "output.next.md", job_dir / "output.md")
+            except OSError:
+                try:
+                    _save_job(state)
+                except OSError:
+                    pass
+                (job_dir / "output.next.md").unlink(missing_ok=True)
+                (job_dir / "output.prev.md").unlink(missing_ok=True)
+                return jsonify(error="Could not replace output file. Previous verified output was kept."), 500
+            _JOBS[job_id] = next_state
+
+        # Post-commit cleanup: remove stale volumes.zip and backup file.
+        (job_dir / "volumes.zip").unlink(missing_ok=True)
+        (job_dir / "output.prev.md").unlink(missing_ok=True)
+        updated_detail = next(d for d in new_details if d["number"] == page_num)
+        return jsonify(job=_get_job(job_id), page=updated_detail, markdown=new_block, force_ocr=force_ocr)
+    finally:
+        with _JOBS_LOCK:
+            _RERUN_ACTIVE.discard(job_id)
 
 
 @app.post("/api/jobs/download-zip")
 def download_batch_zip():
-    """Download multiple verified completed/partial job outputs as one ZIP archive."""
+    """Stream multiple verified completed/partial job outputs into one ZIP archive."""
+    from urllib.parse import quote
     payload = request.get_json(silent=True) or {}
     job_ids = payload.get("job_ids")
     if not isinstance(job_ids, list) or not job_ids or len(job_ids) > MAX_FOLDER_FILES:
         return jsonify(error="Select between 1 and 200 completed jobs"), 400
-    entries = []
-    used_names = set()
-    for job_id in job_ids:
-        if not _valid_job_id(job_id):
-            continue
-        state = _get_job(job_id)
-        if not state or state["status"] not in {"done", "partial"}:
-            continue
-        artifacts = state.get("artifacts")
-        expected = artifacts.get("output.md") if isinstance(artifacts, dict) else None
-        if not isinstance(expected, str):
-            continue
-        stream = _open_artifact(TEMP_DIR / job_id, "output.md")
-        if stream is None:
-            continue
-        copied = _snapshot(stream, expected)
-        if copied is None:
-            continue
-        snap, _ = copied
-        stem = Path(state["filename"]).stem + (".partial" if state["status"] == "partial" else "")
-        raw_name = state.get("download_name") or (stem + ".md")
-        name = Path(raw_name).name
-        candidate = name
-        n = 2
-        while candidate.casefold() in used_names:
-            candidate = f"{Path(name).stem} ({n}){Path(name).suffix}"
-            n += 1
-        used_names.add(candidate.casefold())
-        entries.append((candidate, snap))
-    if not entries:
-        return jsonify(error="No verified completed jobs to download"), 404
     snap_path = ensure_data_dir(_downloads_dir()) / f"snapshot-{secrets.token_hex(16)}"
     fd = os.open(snap_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
@@ -1839,21 +2024,74 @@ def download_batch_zip():
         bundle_file = os.fdopen(fd, "w+b")
     except BaseException:
         os.close(fd)
-        for _, s in entries:
-            s.close()
         raise
+    used_names = {"missing.txt"}
+    included = 0
+    missing = []
     try:
         with zipfile.ZipFile(bundle_file, "w", zipfile.ZIP_DEFLATED) as zf:
-            for member_name, snap in entries:
+            for job_id in job_ids:
+                if not _valid_job_id(job_id):
+                    missing.append((str(job_id), "invalid job id"))
+                    continue
+                state = _get_job(job_id)
+                if not state or state["status"] not in {"done", "partial"}:
+                    label = (state.get("input_name") or state.get("filename") or job_id) if state else job_id
+                    missing.append((label, "job is not finished"))
+                    continue
+                label = state.get("input_name") or state.get("filename") or job_id
+                artifacts = state.get("artifacts")
+                expected = artifacts.get("output.md") if isinstance(artifacts, dict) else None
+                if not isinstance(expected, str):
+                    missing.append((label, "missing verification digest"))
+                    continue
+                stream = _open_artifact(TEMP_DIR / job_id, "output.md")
+                if stream is None:
+                    missing.append((label, "saved output is missing"))
+                    continue
+                copied = _snapshot(stream, expected)
+                if copied is None:
+                    missing.append((label, "saved output could not be verified"))
+                    continue
+                snap, _ = copied
                 with snap:
-                    zf.writestr(member_name, snap.read())
+                    stem = Path(state["filename"]).stem + (".partial" if state["status"] == "partial" else "")
+                    raw_name = state.get("download_name") or (stem + ".md")
+                    name = Path(raw_name).name
+                    candidate = name
+                    n = 2
+                    while candidate.casefold() in used_names:
+                        candidate = f"{Path(name).stem} ({n}){Path(name).suffix}"
+                        n += 1
+                    used_names.add(candidate.casefold())
+                    with zf.open(candidate, "w") as member:
+                        shutil.copyfileobj(snap, member, 1 << 20)
+                    included += 1
+            if included > 0 and missing:
+                lines = [
+                    "The following items were omitted because their outputs could not be verified:",
+                    "",
+                ]
+                for label, reason in missing:
+                    lines.append(f"- {label}: {reason}")
+                zf.writestr("MISSING.txt", "\n".join(lines) + "\n")
+        if included == 0:
+            bundle_file.close()
+            return jsonify(error="No verified completed jobs to download"), 404
         bundle_file.flush()
         size = bundle_file.tell()
         bundle_file.seek(0)
     except BaseException:
         bundle_file.close()
         raise
-    return _send_snapshot(bundle_file, size, "doc2md-converted.zip", "application/zip")
+    response = _send_snapshot(bundle_file, size, "doc2md-converted.zip", "application/zip")
+    if missing:
+        response.headers["X-Doc2Md-Missing-Count"] = str(len(missing))
+        summary = ", ".join(label for label, _ in missing[:10])
+        if len(missing) > 10:
+            summary += f" (+{len(missing) - 10} more)"
+        response.headers["X-Doc2Md-Missing-Files"] = quote(summary, safe=" ,.-_()")
+    return response
 
 
 def _resolve_reveal_target(job_id=None, part=None, path=None):
@@ -2198,7 +2436,7 @@ def _delete_job(job_id):
 def delete_finished_jobs():
     with _JOBS_LOCK:
         deleted = [job_id for job_id, state in list(_JOBS.items())
-                   if state["status"] not in ACTIVE and _delete_job(job_id)]
+                   if state["status"] not in ACTIVE and job_id not in _RERUN_ACTIVE and _delete_job(job_id)]
     return jsonify(deleted=deleted)
 
 
@@ -2207,7 +2445,7 @@ def delete_job(job_id):
     with _JOBS_LOCK:
         if job_id not in _JOBS:
             return jsonify(error="Unknown job"), 404
-        if _JOBS[job_id]["status"] in ACTIVE:
+        if _JOBS[job_id]["status"] in ACTIVE or job_id in _RERUN_ACTIVE:
             return jsonify(error="Job is active"), 409
         if not _delete_job(job_id):
             return jsonify(error="Unknown job"), 404
@@ -2330,10 +2568,17 @@ def _sweep_download_snapshots():
     except OSError:
         return
     for name in names:
+        path = folder / name
         if re.fullmatch(r"snapshot-[0-9a-f]{32}", name):
             try:
-                if stat.S_ISREG(os.lstat(folder / name).st_mode):
-                    os.unlink(folder / name)
+                if stat.S_ISREG(os.lstat(path).st_mode):
+                    os.unlink(path)
+            except OSError:
+                pass
+        elif name.startswith(".exp-"):
+            try:
+                if not path.is_symlink() and path.is_dir():
+                    shutil.rmtree(path, ignore_errors=True)
             except OSError:
                 pass
 
@@ -2412,7 +2657,7 @@ def download():
         with snap:
             md_text = snap.read().decode("utf-8", errors="replace")
         ext, mime = OUTPUT_FORMATS[fmt]
-        export_fn = {"txt": ExportManager.to_txt, "docx": ExportManager.to_docx, "html": ExportManager.to_html}[fmt]
+        export_fn = {"txt": ExportManager.to_txt, "docx": ExportManager.to_docx}[fmt]
         try:
             with tempfile.TemporaryDirectory(dir=_downloads_dir(), prefix=".exp-") as exp_dir:
                 out_path = Path(exp_dir) / ("export" + ext)
