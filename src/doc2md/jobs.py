@@ -329,6 +329,38 @@ class JobToken:
             raise Cancelled()
 
 
+def _output_present(policy, spec, target, recover_first=True):
+    """True if ``target`` exists, after clearing what a killed publish left in its folder.
+
+    Works inside the folder pinned by the path policy, and only within the job's
+    destination. When that cannot be established the earlier decision stands
+    (publication re-validates the path anyway).
+    """
+    from ._paths import is_within
+    from .export import recover
+    target = Path(target)
+    dest = spec.get("output_dir")
+    if dest and not is_within(target.parent, dest):
+        return True
+    try:
+        with policy.output_directory(target.parent):
+            if recover_first:
+                recover(Path("."))
+            return os.path.lexists(target.name)
+    except Exception:
+        return True
+
+
+def _still_complete(policy, spec, item, result):
+    """Whether a result recorded by an earlier run still holds: its output files exist."""
+    if not item.get("target"):
+        return True
+    if result.get("status") == "skipped":
+        return _output_present(policy, spec, item["target"])
+    paths = [p for p in [result.get("output_path"), *(result.get("volumes") or [])] if p]
+    return all(_output_present(policy, spec, p, recover_first=False) for p in paths)
+
+
 def _run(store, job_id, policy, egress, owner):
     from .mcp_documents import convert_one
     if not store.claim(job_id, owner):
@@ -373,20 +405,18 @@ def _run(store, job_id, policy, egress, owner):
         for idx, item in enumerate(spec["items"]):
             token.raise_if_cancelled()
             if idx in completed and completed[idx]["status"] != "error":
-                continue
+                if _still_complete(policy, spec, item, completed[idx]):
+                    continue
+                item = dict(item, skip=False, expected=None)   # its output is gone: produce it
             store.update(job_id, "running", idx, total)
 
             try:
                 if item.get("error") == "OUTPUT_EXISTS":
                     raise FileExistsError()
-                if item.get("skip") and item.get("target"):
-                    # The skip was decided when the job was planned. Recheck it
-                    # now: a placeholder a killed publish left is cleared here,
-                    # and a missing output must be produced, not reported done.
-                    from .export import recover
-                    recover(Path(item["target"]).parent)
-                    if not os.path.lexists(item["target"]):
-                        item = dict(item, skip=False, expected=None)
+                if item.get("skip") and item.get("target") and not _output_present(policy, spec, item["target"]):
+                    # The skip was decided when the job was planned; its output is gone now
+                    # (or was only a placeholder a killed publish left): produce it.
+                    item = dict(item, skip=False, expected=None)
                 if item.get("skip"):
                     result, body = {"status": "skipped", "error_code": item.get("reason")}, None
                 else:

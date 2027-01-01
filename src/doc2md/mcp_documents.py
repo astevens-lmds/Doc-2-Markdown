@@ -176,8 +176,6 @@ def _item(policy, source, target, overwrite, skip_existing=False):
     item = dict(source=str(source))
     if target:
         target = _target(policy, target, overwrite)
-        if os.path.lexists(target):
-            recover(target.parent)   # an empty placeholder a killed publish left is not an output
         expected = file_identity(target)
         if expected and source.samefile(target):
             if overwrite:
@@ -274,6 +272,12 @@ def plan(policy, args):
                         or (not child and is_within(target.parent, root))):
                     raise PathDenied()
                 targets.add(key)
+                if item.get("skip"):
+                    # Containment is established: clear a placeholder a killed publish left
+                    # before trusting the skip, or the retry would report a missing output.
+                    recover(policy.check(target.parent, directory=True, write=True))
+                    if not os.path.lexists(target):
+                        item.update(skip=False, expected=None)
                 if len(spec["items"]) >= args["max_files"]:
                     raise LimitExceeded()
                 spec["items"].append(item)

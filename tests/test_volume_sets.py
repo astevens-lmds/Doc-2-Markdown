@@ -1179,3 +1179,73 @@ def test_job_rechecks_a_planned_skip_when_it_runs(tmp_path, monkeypatch, present
         assert not calls and results[0]["status"] == "skipped"
     else:
         assert len(calls) == 1 and not calls[0]["skip"] and results[0]["status"] == "ok"
+
+
+# -- PR #12 review 6 -----------------------------------------------------------------------
+
+def _fake_convert(calls):
+    def convert_one(policy, egress, spec, item, token, progress, checkpoint):
+        calls.append(item)
+        target = Path(item["target"])
+        target.write_text("synthetic output\n")
+        return {"status": "ok", "output_path": str(target), "volumes": []}, None
+    return convert_one
+
+
+@pytest.mark.parametrize("recorded", ["skipped", "ok"])
+def test_resume_regenerates_outputs_a_recorded_result_no_longer_has(tmp_path, monkeypatch, recorded):
+    """Review 6, blocker 1: resume reused every recorded non-error result, so a job reported
+    done while a skipped or converted file's output was missing."""
+    from doc2md import jobs, mcp_documents
+    policy, egress = _policy(tmp_path, monkeypatch)
+    inputs, out = _inputs(tmp_path, 2)
+    spec = mcp_documents.plan(policy, _folder_args(inputs, out))
+    store = jobs.JobStore(tmp_path / "store")
+    job = store.create(spec)
+    a = out / "a.md"
+    store.complete(job, 0, {"status": recorded, "output_path": str(a) if recorded == "ok" else None,
+                            "volumes": []}, None)
+    calls = []
+    monkeypatch.setattr(mcp_documents, "convert_one", _fake_convert(calls))
+    jobs._run(store, job, policy, egress, os.getpid())
+    assert sorted(Path(c["target"]).name for c in calls) == ["a.md", "b.md"]
+    assert a.read_text() == "synthetic output\n"
+    assert store.row(job)["status"] == "done"
+
+
+def test_resume_keeps_a_recorded_result_whose_output_is_there(tmp_path, monkeypatch):
+    from doc2md import jobs, mcp_documents
+    policy, egress = _policy(tmp_path, monkeypatch)
+    inputs, out = _inputs(tmp_path, 1)
+    spec = mcp_documents.plan(policy, _folder_args(inputs, out))
+    store = jobs.JobStore(tmp_path / "store")
+    job = store.create(spec)
+    (out / "a.md").write_text("earlier\n")
+    store.complete(job, 0, {"status": "ok", "output_path": str(out / "a.md"), "volumes": []}, None)
+    calls = []
+    monkeypatch.setattr(mcp_documents, "convert_one", _fake_convert(calls))
+    jobs._run(store, job, policy, egress, os.getpid())
+    assert not calls and (out / "a.md").read_text() == "earlier\n"
+
+
+@FORK
+def test_rejected_folder_request_never_recovers_outside_the_destination(tmp_path, monkeypatch):
+    """Review 6, blocker 2: recovery ran before destination containment, so a request later
+    refused with PATH_NOT_ALLOWED cleaned an abandoned stage behind an out/sub symlink."""
+    from doc2md import mcp_documents
+    from doc2md.security import PathDenied
+    monkeypatch.setattr(export, "ABANDONED_AGE", 0.0, raising=False)
+    inputs = tmp_path / "in"
+    (inputs / "sub").mkdir(parents=True)
+    note_pdf(inputs / "sub" / "a.pdf", 2, "Record a")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _killed_placeholder(inputs / "sub", elsewhere, "a.md")
+    before = sorted(os.listdir(elsewhere))
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "sub").symlink_to(elsewhere, target_is_directory=True)
+    policy, _ = _policy(tmp_path, monkeypatch)
+    with pytest.raises(PathDenied):
+        mcp_documents.plan(policy, dict(_folder_args(inputs, out), recursive=True))
+    assert sorted(os.listdir(elsewhere)) == before
