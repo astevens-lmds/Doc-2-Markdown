@@ -527,7 +527,8 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
              selected, window, digest, *, source_kind: str = "pdf"):
     from .._deps import HAS_PYMUPDF4LLM
     from ..errors import ConversionFailed
-    from .pdf_engines import classify_triage, consistent_bates
+    from .pdf_engines import classify_triage
+    from .trust import validated_bates
 
     total = len(selected)
     recorded = (run.read_json("manifest.json") or {}).get("source_sha256")
@@ -676,7 +677,7 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
             mixed_orientations=mixed_orientations,
             untrusted=set(manifest.get("untrusted", ())),
         )
-        statuses, actual_triages, actual_engines, fallbacks, bates, header_sizes, page_warnings, window_warnings, final_windows, audits = (
+        statuses, actual_triages, actual_engines, fallbacks, header_sizes, page_warnings, window_warnings, final_windows, audits = (
             _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, active_rev,
                       progress, total, docling_models_ready, extra_header_sizes=extra_header_sizes)
         )
@@ -693,7 +694,7 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
     for number in selected:
         warnings.extend(page_warnings.get(number, ()))
     method = _doc_method(actual_engines, statuses)
-    bates = consistent_bates(bates, len(selected))
+    bates = validated_bates(audits, len(selected))
     # Review, summaries and volume indexes must all use the same validated series.
     for number, label in bates.items():
         audits[number]["bates"] = [label]
@@ -720,7 +721,7 @@ def _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, activ
     """Execute a mixed-route window plan with per-window checkpoint validation and fallback."""
     saved = run.windows()
     statuses, actual_triages, actual_engines, fallbacks = {}, {}, {}, {}
-    bates, header_sizes, page_warnings, window_warnings = {}, set(extra_header_sizes), {}, []
+    header_sizes, page_warnings, window_warnings = set(extra_header_sizes), {}, []
     audits = {}
     missing_model_pages = []
     done = [0]
@@ -733,8 +734,6 @@ def _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, activ
             actual_engines[page.number] = page.engine
             if page.fallback:
                 fallbacks[page.number] = True
-            if page.bates:
-                bates[page.number] = page.bates
             header_sizes.update(size for _, size in page.headers)
             if page.warnings:
                 page_warnings[page.number] = list(page.warnings)
@@ -861,5 +860,5 @@ def _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, activ
     finalize(run, final_windows, audits, header_sizes, runner._raise_if_cancelled)
     return (
         statuses, actual_triages, actual_engines, fallbacks,
-        bates, header_sizes, page_warnings, window_warnings, final_windows, audits,
+        header_sizes, page_warnings, window_warnings, final_windows, audits,
     )

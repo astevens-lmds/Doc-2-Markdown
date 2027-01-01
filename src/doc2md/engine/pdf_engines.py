@@ -58,52 +58,45 @@ _BATES = re.compile(r"(?<![A-Za-z0-9])((?:[A-Z]|[A-Z][A-Z0-9]{0,10}[A-Z])(?:[_-]
 _NOT_BATES = {"MRN", "DOB", "PAGE", "PG", "ZIP", "FAX", "TEL", "PHONE", "ACCT", "ACCOUNT", "ID", "NPI", "DEA",
               "SSN", "CLAIM", "CASE", "INV", "INVOICE", "PO", "REF", "ICD", "CPT", "NDC", "RX", "LOT", "NO",
               "DATE", "TIME", "ORDER", "VISIT", "ENC", "FIN", "CSN", "HAR", "EXT", "ACCESSION", "SPECIMEN", "SPEC", "ACCN", "ACC", "SAMPLE"}
-_RECORD_PREFIX = re.compile(r"\b(?:accession(?:\s+(?:no\.?|number))?|specimen(?:\s+id)?|sample(?:\s+id)?|accn|mrn|dob|npi|acct)[\s:#-]*$", re.I)
+_RECORD_PREFIX = re.compile(
+    r"\b(?:(?:accession|specimen|sample|accn)(?:\s+(?:no\.?|number|id))?|mrn|dob|npi|acct)[\s:#-]*$", re.I)
 _RANGE_JOIN = re.compile(r"\s*(?:through|to|[-–—])\s*", re.I)
-# Text that may share a line with a real stamp: page numbers and production legends.
+_CITATION = re.compile(r"\b(?:see|source|record at|exhibit|ex\.|cited at|refer to)\s*[:#]?\s*$", re.I)
 _STAMP_COMPANION = re.compile(
-    r"page\s+\d+(?:\s+of\s+\d+)?|bates(?:\s+no\.?)?|highly\s+confidential|confidential(?:ity)?"
+    r"page\s+\d+(?:\s+of\s+\d+)?|bates(?:\s+no\.?)?|(?:highly\s+)?confidential(?:ity)?"
     r"|attorneys?['’]?\s+eyes\s+only|subject\s+to\s+(?:a\s+)?protective\s+order|protective\s+order"
-    r"|produced\s+by|production|[-–—|:#]", re.I)
-_STAMP_MAX_WORDS = 3   # words left on the line once the label and companions are removed
+    r"|(?:produced|electronically\s+signed)\s+by\s+[\w.,'’& -]+|production"
+    r"|(?:printed\s+(?:on\s+)?)?\d{1,2}/\d{1,2}/\d{4}(?:\s+at\s+\d{1,2}:\d{2}(?:\s+[ap]m)?)?"
+    r"|[\w.-]+\.(?:pdf|tiff?|docx?)|[-–—|:#]", re.I)
 
 
-def _stamp_like(line: str, match) -> bool:
-    """A Bates stamp stands on its own line (maybe beside a page number or a legend), never
-    inside a sentence or a citation such as ``(Ex. C, LMDS-000654).``"""
-    before, after = line[:match.start()].rstrip(), line[match.end():].lstrip()
-    if before.endswith(("(", "[", ",")) or after[:1] in (")", "]", ".", ",", ";"):
-        return False
-    rest = _STAMP_COMPANION.sub(" ", before + " " + after)
-    return len(re.findall(r"[A-Za-z0-9]+", rest)) <= _STAMP_MAX_WORDS
+def stamp_matches(line):
+    """Yield (label, start offset, needs corroboration) in source text order."""
+    matches = list(_BATES.finditer(line))
+    if any(_RANGE_JOIN.fullmatch(line[a.end():b.start()]) for a, b in zip(matches, matches[1:])):
+        return
+    # Two stamps can share a single OCR cell. Keep their separate offsets for
+    # placement checks, but never treat one as the other's companion text.
+    context = _BATES.sub(lambda m: " " * len(m[0]), line) if len(matches) > 1 else line
+    for match in matches:
+        before, after = context[:match.start()].strip(), context[match.end():].strip()
+        if _RECORD_PREFIX.search(before) or _NOT_BATES.intersection(re.split("[_-]", match[1])):
+            continue
+        if _CITATION.search(before) or before.endswith(("(", "[", ",")) or after.startswith((")", "]", ",", ";")):
+            continue
+        period = after == "."
+        if _STAMP_COMPANION.sub("", before).strip() or (not period and _STAMP_COMPANION.sub("", after).strip()):
+            continue
+        yield match[0].replace(" ", ""), match.start(), period
 
 
 def find_bates(text: str):
-    """The Bates label on a page (``ABC0001234``, ``SMITH-MED 000123``), or None.
-
-    A heuristic: only the last six and first four non-empty lines are
-    searched (Bates stamps sit in a footer or header), only stamp-like lines
-    count (not a citation inside a sentence), common record labels such as
-    MRN or DOB are ignored, and the last match wins.
-    """
-    lines = [line for line in text.splitlines() if line.strip()]
-    for region in (lines[-6:], lines[:4]):
-        found = None
-        for line in region:
-            line = line.replace("*", "").replace("`", "")
-            matches = list(_BATES.finditer(line))
-            # Short pages may put a body citation inside both search regions.
-            if any(_RANGE_JOIN.fullmatch(line[a.end():b.start()]) for a, b in zip(matches, matches[1:])):
-                continue
-            for match in matches:
-                if _RECORD_PREFIX.search(line[:match.start()]) or not _stamp_like(line, match):
-                    continue
-                parts = re.split(r"[_-]", match.group(1).upper())
-                if not any(part in _NOT_BATES for part in parts):
-                    found = match.group(1) + match.group(0)[len(match.group(1)):].strip(" ")
-        if found:
-            return found
-    return None
+    """Strict fallback for text without coordinates. Never resolve competing labels by line order."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    labels = {label for line in lines[:4] + lines[-6:]
+              for label, _, period in stamp_matches(line.replace("*", "").replace("`", "").replace("\\_", "_"))
+              if not period}
+    return labels.pop() if len(labels) == 1 else None
 
 
 def _bates_parts(label):
@@ -344,7 +337,7 @@ class FastPathEngine:
             triage = ctx.triages.get(number, BLANK if kind == "blank" else DIGITAL_CLEAN)
             results.append(PageResult(number=number, status="blank" if kind == "blank" else "ok",
                                       engine=self.name, text=text, headers=headers, nonempty=nonempty,
-                                      kind=kind, triage=triage, tier="tier0", bates=find_bates(text)))
+                                      kind=kind, triage=triage, tier="tier0"))
             page_done(number)
         return WindowOutput(pages=results)
 
@@ -408,7 +401,7 @@ class PerPageEngine:
                     number=number, status=status, engine=self.name, text=text,
                     warnings=warnings, kind="blank" if status == "blank" else kind,
                     triage=BLANK if status == "blank" else triage, tier="legacy",
-                    bates=find_bates(text), retry=ocr_failed(warnings),
+                    retry=ocr_failed(warnings),
                 ))
                 page_done(number)
         return WindowOutput(pages=results)
@@ -456,7 +449,7 @@ class PerPageEngine:
                     triage = ctx.triages.get(number, BLANK if status == "blank" else kind)
                     results.append(PageResult(number=number, status=status, engine=self.name, text=text,
                                               warnings=warnings, kind=kind, triage=triage, tier="legacy", raw_ocr=raw_ocr,
-                                              bates=find_bates(text), retry=ocr_failed(warnings)))
+                                              retry=ocr_failed(warnings)))
                     page_done(number)
         return WindowOutput(pages=results, warnings=window_warnings)
 

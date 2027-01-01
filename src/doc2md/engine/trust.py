@@ -4,7 +4,8 @@ from __future__ import annotations
 import html
 import re
 import unicodedata
-from collections import Counter
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass
 
@@ -14,6 +15,8 @@ LOSS_THRESHOLD = 0.02
 # it catches a dropped short line (a dose, an allergy) that stays under the ratio.
 MIN_LOST_CHARS = 15
 MIN_LOST_CHARS_WITH_DIGIT = 8
+# Allow modest OCR drift and different character widths on a shared footer.
+_STAMP_X_TOLERANCE = .04
 # Base-14 PDF fonts can map a bullet to a middle dot. Keep decimal middle dots.
 _BULLET = re.compile(r"(?m)^[ \t]*(?:[•●○◦▪▫■□‣⁃∙]|·(?=\s))")
 _NUMERIC_PAIR = re.compile(r"(?=(\d[$/.%]|[$/.%]\d))")
@@ -34,6 +37,17 @@ class Line:
     right: float
     y: float
     size: int = 0
+    spans: tuple = ()
+
+
+def _position(parts, offset):
+    """Locate a label within the original PDF span or OCR cell, before layout."""
+    for span in parts:
+        if offset < len(span.text):
+            # OCR returns a box for the entire cell, even with a shared legend.
+            return span.left + (span.right - span.left) * offset / len(span.text), span.y
+        offset -= len(span.text)
+    raise ValueError("Offset outside source line")
 
 
 def pdf_lines(page):
@@ -42,11 +56,16 @@ def pdf_lines(page):
     for block in page.get_text("dict", flags=0)["blocks"]:
         for line in block.get("lines", ()):
             spans = line["spans"]
-            text = "".join(s["text"] for s in spans).strip()
-            if text:
+            text = "".join(s["text"] for s in spans)
+            if text.strip():
                 x0, y0, x1, y1 = line["bbox"]
-                yield Line(text, x0 / width, x1 / width, (y0 + y1) / (2 * height),
-                           int(max(s["size"] for s in spans)))
+                parts = []
+                if len(spans) > 1:
+                    for span in spans:
+                        left, top, right, bottom = span["bbox"]
+                        parts.append(Line(span["text"], left / width, right / width, (top + bottom) / (2 * height)))
+                yield Line(text.strip(), x0 / width, x1 / width, (y0 + y1) / (2 * height),
+                           int(max(s["size"] for s in spans)), tuple(parts))
 
 
 def ocr_lines(page):
@@ -57,6 +76,84 @@ def ocr_lines(page):
     for cell in page.cells:
         box = cell.to_bounding_box().to_top_left_origin(page_height=height)
         yield Line(cell.orig or cell.text, box.l / width, box.r / width, (box.t + box.b) / (2 * height))
+
+
+def _band(y):
+    return "top" if y <= .08 else "bottom" if y >= .92 else None
+
+
+def _margin_rows(lines):
+    """Keep nearby OCR words together so a separate 'Specimen No.' or 'See' still qualifies the ID."""
+    margin = sorted((line for line in lines if any(_band(s.y) for s in line.spans or (line,))),
+                    key=lambda line: line.y)
+    i = 0
+    while i < len(margin):
+        start = i
+        while i < len(margin) and margin[i].y - margin[start].y <= .005:
+            i += 1
+        parts = []
+        for line in sorted(margin[start:i], key=lambda line: line.left):
+            if parts and line.left - parts[-1].right > .025:
+                yield parts
+                parts = []
+            if parts:
+                parts.append(Line(" ", parts[-1].right, line.left, line.y))
+            parts.extend(line.spans or (line,))
+        yield parts
+
+
+def _stamps(text, lines):
+    from .pdf_engines import find_bates, stamp_matches
+
+    if not lines:
+        label = find_bates(text)
+        return [(label, None, None, False)] if label else []
+    found = []
+    for parts in _margin_rows(lines):
+        source = "".join(s.text for s in parts)
+        for label, offset, period in stamp_matches(source):
+            x, y = _position(parts, offset)
+            band = _band(y)
+            if band:
+                found.append((label, band, x, period))
+    return found
+
+
+def validated_bates(audits, pages):
+    """Resolve ambiguous stamps across windows, including resumed pages."""
+    from .pdf_engines import _bates_parts, consistent_bates
+
+    candidates = {n: audit.pop("_stamps") for n, audit in audits.items() if "_stamps" in audit}
+    placements = defaultdict(list)
+    for stamps in candidates.values():
+        for label, band, x, _ in stamps:
+            if band:
+                placements[_bates_parts(label)[:2], band].append(x)
+    for positions in placements.values():
+        positions.sort()
+
+    labels = {}
+    for n, stamps in candidates.items():
+        scores = {}
+        for label, band, x, period in stamps:
+            if not period and len(stamps) == 1:
+                labels[n] = label
+                continue
+            # Require the same series in the same margin on another page.
+            series = _bates_parts(label)[:2]
+            positions = placements[series, band]
+            left, right = x - _STAMP_X_TOLERANCE, x + _STAMP_X_TOLERANCE
+            same_page = sum(1 for other, side, pos, _ in stamps
+                            if side == band and left <= pos <= right and _bates_parts(other)[:2] == series)
+            support = bisect_right(positions, right) - bisect_left(positions, left) - same_page
+            if support > 0:
+                scores[label] = max(scores.get(label, 0), support)
+        if scores:
+            best = max(scores.values())
+            winners = [label for label, score in scores.items() if score == best]
+            if len(winners) == 1:
+                labels[n] = winners[0]
+    return consistent_bates(labels, pages)
 
 
 def normalize(text):
@@ -90,6 +187,12 @@ def audit_window(ctx, output, ocr, check_cancel):
                     p.raw_ocr = None
                     lines = []
             audit_page(p, source, lines, ctx)
+            if p.status == "ok":
+                # Even after a layout fallback, prefer available recognition
+                # geometry. It must never drive edits to the fallback text.
+                stamps = _stamps(p.text, ocr.get(p.number) or lines)
+                if stamps:
+                    p.audit["_stamps"] = stamps
 
 
 def audit_page(p, source, lines, ctx):
@@ -233,7 +336,7 @@ def margin_candidates(page, lines, prefix):
     emitted = Counter(_plain(row) for row in page.text.splitlines())
     result = {}
     for line in lines:
-        band = "top" if line.y <= .08 else "bottom" if line.y >= .92 else None
+        band = _band(line.y)
         key = _plain(line.text)
         if (band and key and source_counts[key] == emitted[key] == 1 and not key.startswith("|")
                 and not _PROTECTED_MARGIN.search(key) and not labels(key, prefix)):

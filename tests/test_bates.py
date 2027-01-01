@@ -1,0 +1,190 @@
+"""Synthetic productions and citations, checked through the public conversion API."""
+import pymupdf
+import pytest
+from PIL import Image
+
+import doc2md
+from doc2md.engine import trust
+from doc2md.engine.pdf_engines import find_bates
+from .test_phase3b import _require_docling_models
+
+
+def _document(path, pages, draw, kind="digital"):
+    with pymupdf.open() as pdf:
+        for n in range(1, pages + 1):
+            page = pdf.new_page(width=612, height=792)
+            page.insert_text((72, 120), "Progress note body.", fontsize=12)
+            page.insert_text((72, 150), f"Vitals on page {n}: BP 120/80, pulse 70.", fontsize=12)
+            page.insert_text((72, 180), "Plan: continue Lisinopril 10 mg daily.", fontsize=12)
+            draw(page, n)
+        if kind == "digital":
+            pdf.save(path)
+        elif kind == "scan":
+            with pymupdf.open() as scan:
+                for page in pdf:
+                    pix = page.get_pixmap(dpi=200, colorspace=pymupdf.csGRAY)
+                    scan.new_page(width=612, height=792).insert_image(page.rect, stream=pix.tobytes("png"))
+                scan.save(path)
+        else:
+            frames = []
+            for page in pdf:
+                pix = page.get_pixmap(dpi=200, colorspace=pymupdf.csGRAY)
+                frames.append(Image.frombytes("L", (pix.width, pix.height), pix.samples))
+            frames[0].save(path, save_all=True, append_images=frames[1:], compression="tiff_lzw", dpi=(200, 200))
+    return path
+
+
+def _check(path, expected, *, docling=False):
+    result = doc2md.convert(path, execution=doc2md.Execution(workers=1, window_pages=2))
+    try:
+        assert result.status == "ok"
+        if docling:
+            assert all(p.engine == "docling" for p in result.pages)
+        assert [p.bates for p in result.pages] == [[s] if s else [] for s in expected]
+        labels = {n: label for n, label in enumerate(expected, 1) if label}
+        assert result.body.bates == labels
+        summary = result.trust_summary()
+        assert summary["first_bates"] == next(iter(labels.values()), None)
+        assert summary["last_bates"] == next(reversed(labels.values()), None)
+    finally:
+        result.release()
+
+
+def test_merged_footer(tmp_path):
+    def draw(page, n):
+        for i, text in enumerate(("Synthetic Health System - Electronic Health Record",
+                                  "Patient: Jane Synthetic   DOB: 02/29/1960", "Date of Service: July 4, 2025")):
+            page.insert_text((72, 28 + 13 * i), text, fontsize=9)
+        for i, text in enumerate(("CONFIDENTIAL - SUBJECT TO PROTECTIVE ORDER",
+                                  "Printed by workstation EHR-WS-NORTH", "www.synthetic-health.example",
+                                  f"LMDS-{n:06d}")):
+            page.insert_text((72, 740 + 13 * i), text, fontsize=9)
+
+    _check(_document(tmp_path / "strip_mixed.pdf", 6, draw), [f"LMDS-{n:06d}" for n in range(1, 7)])
+
+
+@pytest.mark.parametrize("kind", ["digital", "scan", "tiff"])
+def test_shared_footers(tmp_path, monkeypatch, kind):
+    if kind != "digital":
+        _require_docling_models(monkeypatch)
+    companions = ["Printed 07/04/2025", "Mercy_Hospital_Records_2025.pdf",
+                  "Produced by Defendant Mercy Hospital in Doe v. Roe, No. 24-123", "", ""]
+
+    def draw(page, n):
+        if n == 4:
+            page.insert_text((55, 738), "Electronically signed by Jane Doe, RN", fontsize=10)
+        text = (companions[n - 1] + f"   LMDS-{100 + n:06d}").strip() + ("." if n == 5 else "")
+        page.insert_text((555 - pymupdf.get_text_length(text, fontsize=10), 752), text, fontsize=10)
+
+    path = tmp_path / ("shared.tif" if kind == "tiff" else "shared.pdf")
+    _check(_document(path, 5, draw, kind), [f"LMDS-{n:06d}" for n in range(101, 106)], docling=kind != "digital")
+
+
+@pytest.mark.parametrize("prefix", ["ABC{:07d}", "SMITH-MED {:06d}", "DEF_{:08d}", "PLTF {:06d}",
+                                     "MERCY-HOSP-{:06d}", "X{:06d}"])
+@pytest.mark.parametrize("kind", ["digital", "scan", "tiff"])
+def test_prefix_in_header_and_footer(tmp_path, monkeypatch, prefix, kind):
+    if kind != "digital":
+        _require_docling_models(monkeypatch)
+
+    def draw(page, n):
+        # Vision corrupts the final header digits of DEF_00000041 at 14 pt.
+        size = 12 if prefix.startswith("DEF_") else 14
+        page.insert_text((380, 36 if n <= 2 else 755), prefix.format(40 + n), fontsize=size)
+        page.insert_text((72, 510), f"See LMDS-{424 + 17 * n:06d}")
+
+    path = tmp_path / ("production.tif" if kind == "tiff" else "production.pdf")
+    _check(_document(path, 4, draw, kind), [prefix.format(i).replace(" ", "") for i in range(41, 45)],
+           docling=kind != "digital")
+
+
+@pytest.mark.parametrize("cite", ["See", "Source:", "See record at", ""])
+def test_body_reference_cannot_displace_header(tmp_path, cite):
+    def draw(page, n):
+        page.insert_text((452, 38), f"DEF-{50 + n:06d}")
+        page.insert_text((65, 595), f"{cite} LMDS-{424 + 17 * n:06d}")
+
+    _check(_document(tmp_path / "production.pdf", 3, draw), ["DEF-000051", "DEF-000052", "DEF-000053"])
+
+
+@pytest.mark.parametrize("footer", [True, False])
+def test_unstamped_brief(tmp_path, footer):
+    def draw(page, n):
+        for i in range(18):
+            page.insert_text((72, 215 + 26 * i), f"Counsel cites the record (Ex. C, LMDS-{400 + n * 20 + i:06d}).")
+        if footer:
+            page.insert_text((300, 760), str(n))
+
+    _check(_document(tmp_path / "brief.pdf", 12, draw), [None] * 12)
+
+
+@pytest.mark.parametrize("text", ["See LMDS-000441", "Please see the record at LMDS-000441.", "LMDS-000441"])
+def test_short_letter(tmp_path, text):
+    _check(_document(tmp_path / "letter.pdf", 1, lambda p, n: p.insert_text((65, 510), text)), [None])
+
+
+@pytest.mark.parametrize("prefix", ["Specimen No.", "ACCN No.", "Sample No.", "Accession No.",
+                                     "Specimen Number", "Accn Number", "Sample Number", "Accession Number",
+                                     "See", "Source:", "See record at"])
+def test_not_stamps_even_in_margin(tmp_path, prefix):
+    def draw(page, n):
+        page.insert_text((65, 38), f"{prefix} S2025000{100 + n}")
+
+    _check(_document(tmp_path / "report.pdf", 3, draw), [None] * 3)
+    assert find_bates(f"{prefix} S2025000101") is None
+
+
+def test_ambiguous_placement_across_windows(tmp_path):
+    def draw(page, n):
+        page.insert_text((410, 754), f"DEF-{n:06d}.")
+        page.insert_text((60 * n, 738), f"XYZ-{500 + n:06d}")
+
+    _check(_document(tmp_path / "mixed.pdf", 4, draw), [f"DEF-{n:06d}" for n in range(1, 5)])
+
+
+def test_period_requires_another_page_in_the_same_band_and_column(tmp_path):
+    def draw(page, n):
+        page.insert_text(((410, 754), (60, 754), (410, 36))[n - 1], f"DEF-{n:06d}.")
+
+    _check(_document(tmp_path / "period.pdf", 3, draw), [None] * 3)
+    _check(_document(tmp_path / "single.pdf", 1, draw), [None])
+
+
+def test_only_matched_span_controls_band():
+    for y, expected in [(.079, True), (.081, False), (.919, False), (.921, True)]:
+        parts = (trust.Line("Page 1 ", .1, .2, .5), trust.Line("DEF-000051", .7, .8, y))
+        line = trust.Line("Page 1 DEF-000051", .1, .8, .5, spans=parts)
+        assert bool(trust._stamps("DEF-000051", [line])) is expected
+
+
+@pytest.mark.parametrize("prefix", ["See", "Source:", "Specimen No.", "ACCN Number"])
+def test_ocr_cells_retain_citation_and_record_context(prefix):
+    cells = [trust.Line(prefix, .1, .22, .04), trust.Line("S2025000123", .23, .33, .041)]
+    assert not trust._stamps("S2025000123", cells)
+
+
+def test_ocr_label_split_across_cells():
+    cells = [trust.Line("SMITH-MED", .6, .7, .94), trust.Line("000123", .71, .8, .94)]
+    assert trust._stamps("SMITH-MED 000123", cells) == [("SMITH-MED000123", "bottom", .6, False)]
+
+
+def test_corrupted_ocr_suffix_is_never_guessed_or_truncated():
+    cell = trust.Line("DEF_0000004łł", .62, .8, .042)
+    assert not trust._stamps("DEF_00000041", [cell])
+
+
+@pytest.mark.parametrize("text", ["See LMDS-000441", "Source: LMDS-000441", "See record at LMDS-000441",
+                                  "Produced by Defendant, see LMDS-000441", "LMDS-000441.",
+                                  "LMDS-000441 through LMDS-000458", "LMDS-000441\nABC0000041"])
+def test_strict_text_fallback(text):
+    assert not trust._stamps(text, [])
+    assert trust._stamps("Page 1 of 2   LMDS-000441", []) == [("LMDS-000441", None, None, False)]
+
+
+def test_competing_labels_in_one_cell_use_individual_positions():
+    audits = {}
+    for n, spaces in enumerate([2, 12, 32], 1):
+        text = f"DEF-{n:06d}" + " " * spaces + f"XYZ-{n:06d}"
+        cell = trust.Line(text, .1, .1 + len(text) * .01, .96)
+        audits[n] = {"_stamps": trust._stamps(text, [cell])}
+    assert trust.validated_bates(audits, 3) == {n: f"DEF-{n:06d}" for n in range(1, 4)}

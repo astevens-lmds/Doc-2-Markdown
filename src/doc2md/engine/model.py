@@ -8,7 +8,7 @@ from .. import __version__
 
 # Bump the suffix whenever a page engine's output for the same input changes:
 # checkpoints from another engine version are never reused.
-ENGINE_FORMAT = 4
+ENGINE_FORMAT = 5
 ENGINE_VERSION = f"{__version__}/pw{ENGINE_FORMAT}"
 PAGE_STATUSES = ("ok", "blank", "failed", "skipped")
 # The page warning every failed OCR attempt leaves (readers/pdf.py ``_page_text``).
@@ -39,7 +39,6 @@ class PageResult:
     kind: str = ""                   # legacy coarse kind: text | scan | faint | blank
     triage: str = ""                 # digital_clean | digital_complex | scan_standard | scan_hard | blank
     tier: str = ""                   # tier0 | tier1 | tier1_fallback | legacy
-    bates: Optional[str] = None
     fallback: bool = False           # Tier 1 fell back to local OCR
     retry: bool = False              # OCR or Docling failed/fell back: redo on resume
     audit: dict = field(default_factory=dict)
@@ -59,8 +58,6 @@ class PageResult:
             data["ne"] = False
         if self.warnings:
             data["w"] = self.warnings
-        if self.bates:
-            data["b"] = self.bates
         if self.fallback:
             data["fb"] = True
         if self.retry:
@@ -87,12 +84,11 @@ class PageResult:
         audit = data.get("audit", {})
         if not isinstance(audit, dict):
             raise ValueError("audit")
-        bates = data.get("b")
         fallback = data.get("fb") is True
         return cls(number=number, status=status, engine=engine, text=text, headers=clean,
                    nonempty=data.get("ne", True) is not False, warnings=list(warnings),
                    kind=str(data.get("k", "")), triage=str(data.get("tc", "")),
-                   tier=str(data.get("tr", "")), bates=bates if isinstance(bates, str) else None,
+                   tier=str(data.get("tr", "")),
                    fallback=fallback, audit=audit,
                    # Checkpoints written before the flag existed still record the OCR error.
                    retry=data.get("r") is True or fallback or ocr_failed(warnings))
