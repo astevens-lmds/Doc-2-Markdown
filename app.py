@@ -1850,6 +1850,9 @@ def rerun_job_page(job_id, page_num):
         cur = _JOBS.get(job_id)
         if not cur or cur["status"] not in {"done", "partial"}:
             return jsonify(error="Only finished jobs can re-run a page"), 409
+        known_pages = len(cur.get("page_details") or [])
+        if known_pages and page_num > known_pages:
+            return jsonify(error="Page out of range"), 404
         if job_id in _CANCELS:
             return jsonify(error="Job is currently active"), 409
         if job_id in _RERUN_ACTIVE:
@@ -1899,6 +1902,15 @@ def rerun_job_page(job_id, page_num):
                         return jsonify(
                             error=f"Re-run failed on page {page_num}. Previous verified output was kept.",
                             page_status="failed",
+                        ), 422
+                    previous = next((d for d in (state.get("page_details") or [])
+                                     if isinstance(d, dict) and d.get("number") == page_num), {})
+                    if page_report.status == "blank" and previous.get("status") not in (None, "blank", "failed"):
+                        # A page that had text came back empty: never trade good text for nothing.
+                        return jsonify(
+                            error=(f"Re-run found no text on page {page_num}, which had text before. "
+                                   "Previous verified output was kept."),
+                            page_status="blank",
                         ), 422
                     new_slices = _parse_page_slices(result.markdown)
                     new_block = new_slices.get(page_num)

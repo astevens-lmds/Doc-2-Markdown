@@ -227,3 +227,32 @@ def test_page_image_and_pages_confined_to_job(web, tmp_path):
     source.symlink_to(tmp_path / "three.pdf")
     assert web.get(f"/api/jobs/{job}/page/1/image").status_code == 404
 
+
+
+def test_blank_rerun_never_replaces_page_text(web, tmp_path, monkeypatch):
+    """Re-review N1: a re-run that comes back blank kept replacing good text with nothing."""
+    import doc2md
+    from doc2md.results import PageReport
+    allow(web, tmp_path)
+    job = by_path(web, hostile_pdf(tmp_path / "three.pdf")).json["job_id"]
+    assert settled(web, job)["status"] == "done"
+    before = web.get(f"/api/download?job_id={job}").data
+
+    class Blank:
+        pages = [PageReport(2, "blank")]
+        markdown = "[[PAGE_START: 2]]\n"
+
+        def release(self):
+            pass
+    monkeypatch.setattr(doc2md, "convert", lambda *a, **k: Blank())
+    response = web.post(f"/api/jobs/{job}/page/2/rerun", json={})
+    assert response.status_code == 422 and response.json["page_status"] == "blank"
+    assert web.get(f"/api/download?job_id={job}").data == before
+
+
+def test_rerun_of_a_page_past_the_end_is_not_found(web, tmp_path):
+    """Re-review N3: 500 instead of 404."""
+    allow(web, tmp_path)
+    job = by_path(web, hostile_pdf(tmp_path / "three.pdf")).json["job_id"]
+    assert settled(web, job)["status"] == "done"
+    assert web.post(f"/api/jobs/{job}/page/9/rerun", json={}).status_code == 404
