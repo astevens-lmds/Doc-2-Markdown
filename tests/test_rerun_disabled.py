@@ -36,7 +36,7 @@ def test_rerun_is_enabled_by_default(web, tmp_path):
     assert resp.status_code == 200
 
 
-def test_rerun_unavailable_for_older_job_without_page_map(web):
+def test_rerun_unavailable_for_older_job_without_page_map(web, tmp_path):
     import os
     import shutil
     import time
@@ -47,6 +47,9 @@ def test_rerun_unavailable_for_older_job_without_page_map(web):
     job_id = "1" * 32
     job_dir = app.TEMP_DIR / job_id
     shutil.copytree(fixture, job_dir)
+    review_pdf = job_dir / app.REVIEW_SOURCE_NAME
+    if not review_pdf.exists():
+        review_pdf.write_bytes(record_pdf(tmp_path / "legacy_src.pdf", 2).read_bytes())
     now = time.time()
     for f in job_dir.iterdir():
         os.utime(f, (now, now))
