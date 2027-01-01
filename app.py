@@ -434,6 +434,13 @@ def _page_body(block):
     return re.sub(r"(?m)^\s*-{3,}\s*$", "", text).strip()
 
 
+def _page_spans(markdown_text, page_num):
+    """``(start, end)`` of every block that starts with a marker for ``page_num``."""
+    matches = list(PAGE_MARKER_RE.finditer(markdown_text or ""))
+    return [(m.start(), matches[i + 1].start() if i + 1 < len(matches) else len(markdown_text))
+            for i, m in enumerate(matches) if int(m.group(1)) == page_num]
+
+
 def _parse_page_slices(markdown_text):
     """Split Markdown by ``[[PAGE_START: N]]`` markers into ``{page_num: slice_text}``."""
     matches = list(PAGE_MARKER_RE.finditer(markdown_text))
@@ -1909,11 +1916,16 @@ def rerun_job_page(job_id, page_num):
                             error=f"Re-run failed on page {page_num}. Previous verified output was kept.",
                             page_status="failed",
                         ), 422
-                    new_slices = _parse_page_slices(result.markdown)
-                    new_block = new_slices.get(page_num)
-                    if new_block is None:
-                        return jsonify(error="Could not isolate re-run page output; previous output was kept."), 500
-                    old_block = _parse_page_slices(existing_md).get(page_num, "")
+                    new_spans = _page_spans(result.markdown, page_num)
+                    old_spans = _page_spans(existing_md, page_num)
+                    if len(new_spans) != 1 or len(old_spans) != 1:
+                        # Document text can contain a line that looks like a page marker.
+                        # Never guess which block is the page: refuse and keep the output.
+                        return jsonify(error=("This page's boundaries are ambiguous in the saved Markdown; "
+                                              "previous output was kept."), page_status="ambiguous"), 409
+                    new_block = result.markdown[slice(*new_spans[0])]
+                    old_start, old_end = old_spans[0]
+                    old_block = existing_md[old_start:old_end]
                     if _page_body(old_block) and not _page_body(new_block):
                         # Compared on the verified text itself, not the recorded status: an
                         # empty re-run (blank, or "ok" with no content) never erases a page.
@@ -1928,13 +1940,9 @@ def rerun_job_page(job_id, page_num):
             app.logger.warning("Single-page rerun failed (job=%s, page=%d)", job_id, page_num)
             return jsonify(error="Could not re-run this page. Previous verified output was kept."), 500
 
-        # Splice the single page back into existing_md at its [[PAGE_START: page_num]] boundary.
+        # Splice the single page back into existing_md at exactly the span compared above.
         matches = list(PAGE_MARKER_RE.finditer(existing_md))
-        target_idx = next((i for i, m in enumerate(matches) if int(m.group(1)) == page_num), None)
-        if target_idx is None:
-            return jsonify(error="Page marker not found in saved Markdown"), 409
-        start = matches[target_idx].start()
-        end = matches[target_idx + 1].start() if target_idx + 1 < len(matches) else len(existing_md)
+        start, end = old_start, old_end
         updated_md = existing_md[:start] + new_block.rstrip("\n") + ("\n\n" if end < len(existing_md) else "\n") + existing_md[end:]
 
         # Write to staged output.next.md while keeping verified output.md untouched.

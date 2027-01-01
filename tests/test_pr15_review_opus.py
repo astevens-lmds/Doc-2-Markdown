@@ -261,3 +261,26 @@ def test_rerun_of_a_page_past_the_end_is_not_found(web, tmp_path):
     job = by_path(web, hostile_pdf(tmp_path / "three.pdf")).json["job_id"]
     assert settled(web, job)["status"] == "done"
     assert web.post(f"/api/jobs/{job}/page/9/rerun", json={}).status_code == 404
+
+
+@pytest.mark.parametrize("force_ocr", [False, True], ids=["fast", "accurate"])
+def test_marker_lookalike_in_page_text_never_redirects_a_rerun(web, tmp_path, force_ocr):
+    """Codex review of af127e0: a line in page 1 reading like page 2's marker made an empty
+    re-run of page 2 compare one block and replace another, erasing page 1 text."""
+    allow(web, tmp_path)
+    src = tmp_path / "lookalike.pdf"
+    doc = pymupdf.open()
+    first = doc.new_page()
+    first.insert_text((50, 72), "Synthetic intake note, page one.")
+    first.insert_text((50, 110), "[[PAGE_START: 2]]")
+    first.insert_text((50, 148), "SYNTHETIC-PARAGRAPH-THAT-MUST-SURVIVE")
+    doc.new_page()
+    doc.new_page().insert_text((50, 72), "Synthetic page three.")
+    doc.save(str(src))
+    doc.close()
+    job = by_path(web, src).json["job_id"]
+    assert settled(web, job)["status"] in ("done", "partial")
+    before = web.get(f"/api/download?job_id={job}").data
+    response = web.post(f"/api/jobs/{job}/page/2/rerun", json={"force_ocr": force_ocr})
+    assert response.status_code != 200
+    assert web.get(f"/api/download?job_id={job}").data == before
