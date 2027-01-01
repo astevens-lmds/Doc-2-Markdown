@@ -372,7 +372,11 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
 
     from .engine import Execution
     # Files already run in parallel: keep each file's pages in its own thread.
-    execution = Execution(workers=1) if workers > 1 else None
+    # min_parallel_windows=1 runs Docling windows in a child process that exits, so a
+    # short scan never leaves a cached Docling model in this long-lived process (about
+    # 2 GB) while a later file's workers hold the Docling slots.
+    execution = (Execution(workers=1, min_parallel_windows=1) if workers > 1
+                 else Execution(min_parallel_windows=1))
 
     def one(source):
         return convert_file(str(source), destination(source), output_format,

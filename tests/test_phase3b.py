@@ -1076,3 +1076,27 @@ docling_engine.DoclingEngine.run_window = fake_run_window
     assert len(records) >= 7  # 4 batch files + 3 windows in convert
     assert len({r["pid"] for r in records}) >= 2  # distinct OS processes exercised Docling
     assert max(r["concurrent"] for r in records) <= 2, f"Exceeded docling_count=2: {records}"
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_n4_batch_isolates_docling_in_child(tmp_path, monkeypatch, workers):
+    """N4: batch never caches Docling in its own long-lived process (min_parallel_windows=1)."""
+    from doc2md import batch
+    src = tmp_path / "in"
+    src.mkdir()
+    for name in ("a.pdf", "b.pdf"):
+        (src / name).write_bytes(b"%PDF-1.4\n%%EOF\n")
+    seen = []
+
+    def fake_convert(source, target, output_format, **kwargs):
+        seen.append(kwargs["execution"])
+        raise RuntimeError("stop after recording the execution")
+
+    monkeypatch.setattr(batch, "convert_file", fake_convert)
+    try:
+        batch.run(str(src), str(tmp_path / "out"), workers=workers)
+    except RuntimeError:
+        pass   # the fake stops the run; only the recorded Execution matters
+    assert seen and all(ex is not None and ex.min_parallel_windows == 1 for ex in seen)
+    if workers > 1:
+        assert all(ex.workers == 1 for ex in seen)
