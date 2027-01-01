@@ -1714,3 +1714,305 @@ def test_interrupted_initial_publish_finishes_review_pdf_move(web, monkeypatch):
     assert not input_pdf.exists()
     assert app._get_job(jid)["has_source_preview"] is False
     assert web.get(f"/api/jobs/{jid}/pages").json["has_source_preview"] is False
+
+
+def test_save_job_tempdir_cleanup_failure_preserves_committed_repair(web, monkeypatch):
+    """Round 3 High #2: temp-directory removal failure after job.json os.replace must treat
+    the rename as committed, keep cleanup best-effort, and never discard recovery files
+    unless live output.md matches the digest saved on disk."""
+    folder = _codex_start(web, _codex_make_pdf([["Original page one."], ["Original page two."]]))
+    jid = folder.name
+    real_rmtree = app.shutil.rmtree
+    cleanup_failures = []
+
+    def fail_stage_rmtree(path, *args, **kwargs):
+        p = Path(path)
+        if p.parent == folder and p.name.startswith(".stage-"):
+            cleanup_failures.append(p)
+            raise OSError("temporary staging directory busy")
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(doc2md, "convert", lambda *_a, **_kw: _stub_result(2, "Committed repaired page two."))
+    with monkeypatch.context() as mp:
+        mp.setattr(app.shutil, "rmtree", fail_stage_rmtree)
+        resp = _codex_post(web, folder, 2)
+    assert resp.status_code == 200
+    assert cleanup_failures, "expected staging rmtree fault to trigger"
+    assert b"Committed repaired page two." in (folder / "output.md").read_bytes()
+    dl = web.get(f"/api/download?job_id={jid}")
+    assert dl.status_code == 200 and b"Committed repaired page two." in dl.data
+
+    # Two clean restarts keep status done, clean leftover .stage-* dir, and serve repaired download.
+    _codex_restart()
+    _codex_restart()
+    assert app._get_job(jid)["status"] == "done"
+    dl2 = web.get(f"/api/download?job_id={jid}")
+    assert dl2.status_code == 200 and b"Committed repaired page two." in dl2.data
+    assert not list(folder.glob(".stage-*"))
+
+    # Defense-in-depth: _cleanup_recovery_files_if_synced must never delete output.next.md or
+    # output.prev.md when live output.md does not match the digest persisted in job.json.
+    repaired_bytes = (folder / "output.md").read_bytes()
+    stale_bytes = b"[[PAGE_START: 1]]\n\nStale old bytes\n"
+    (folder / "output.md").write_bytes(stale_bytes)
+    (folder / "output.next.md").write_bytes(repaired_bytes)
+    (folder / "output.prev.md").write_bytes(stale_bytes)
+    assert app._cleanup_recovery_files_if_synced(folder) is False
+    assert (folder / "output.next.md").is_file()
+    assert (folder / "output.prev.md").is_file()
+
+    # Restart recovers from preserved output.next.md and restores download 200.
+    _codex_restart()
+    assert app._get_job(jid)["status"] == "done"
+    assert (folder / "output.md").read_bytes() == repaired_bytes
+    assert not (folder / "output.next.md").exists()
+    assert not (folder / "output.prev.md").exists()
+
+
+def test_mid_request_model_install_never_imports_docling_in_flask(web, tmp_path, monkeypatch):
+    """Round 3 High #3: if Docling models become ready between planning and window execution,
+    the frozen planning choice keeps fallback for that request so Docling is never imported
+    or loaded in the Flask process without a Docling slot."""
+    import sys
+    from doc2md import models
+    from doc2md.engine import docling_engine
+
+    scan_ocr(monkeypatch, "review.pdf", {2: None})
+    folder = _codex_start(web, record_pdf(tmp_path / "scan_mid.pdf", 2, scans={2}).read_bytes())
+    assert app._get_job(folder.name)["failed_pages"] == [2]
+
+    # Now re-run page 2 under 16 GB budget while faking models appearing mid-request.
+    scan_ocr(monkeypatch, "review.pdf", {2: "Fallback OCR text for mid-request model race."})
+    monkeypatch.setenv("DOC2MD_MEMORY_GB", "16")
+    monkeypatch.delenv("DOC2MD_PAGE_WORKERS", raising=False)
+
+    calls = {"ready": 0, "get_converter": 0}
+
+    def models_appear_mid_request(*_a, **_kw):
+        calls["ready"] += 1
+        # Planning check sees False; later checks in window execution would see True.
+        return calls["ready"] > 1
+
+    def fail_in_process_converter(*_a, **_kw):
+        calls["get_converter"] += 1
+        raise AssertionError("Docling converter must never be constructed in-process without a Docling slot")
+
+    monkeypatch.setattr(models, "models_ready", models_appear_mid_request)
+    monkeypatch.setattr(docling_engine, "_docling_available", lambda: True)
+    monkeypatch.setattr(docling_engine, "_get_converter", fail_in_process_converter)
+
+    before_mods = set(sys.modules)
+    resp = _codex_post(web, folder, 2)
+    assert resp.status_code == 200
+    assert calls["ready"] >= 1
+    assert calls["get_converter"] == 0
+    assert not docling_engine._CONVERTER_CACHE
+    assert "docling.document_converter" not in (set(sys.modules) - before_mods)
+    assert resp.json["page"]["engine"] == "pymupdf"
+    assert resp.json["page"]["fallback"] is True
+    assert any("Docling models are not installed" in w for w in resp.json["job"]["warnings"])
+
+
+def test_post_publish_checkpoint_release_failure_keeps_job_done(web, monkeypatch):
+    """Round 3 Medium #4: a checkpoint unlink failure during result.release() after publish
+    must never rewrite a committed good job as error/read-only."""
+    from doc2md.engine.assemble import PageSet
+
+    release_errors = []
+
+    def bad_release(self):
+        release_errors.append(1)
+        self.run.close()
+        raise OSError("checkpoint unlink failed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(PageSet, "release", bad_release)
+        jid = submit(web, "post_commit.pdf", _codex_make_pdf([["Committed p1."], ["Committed p2."]])).json["job_id"]
+        st = settled(web, jid)
+        stopped(jid)
+    assert release_errors == [1]
+    assert st["status"] == "done"
+    assert st.get("record_sha256")
+    assert (app.TEMP_DIR / jid / "pages").is_dir()
+
+    # Restart cleans up leftover checkpoints and preserves full done + re-run capability.
+    monkeypatch.setattr(doc2md, "convert", lambda *_a, **_kw: _stub_result(1, "Post-restart rerun p1."))
+    _codex_restart()
+    assert app._get_job(jid)["status"] == "done"
+    assert not (app.TEMP_DIR / jid / "pages").exists()
+    assert web.get(f"/api/download?job_id={jid}").status_code == 200
+    assert _codex_post(web, app.TEMP_DIR / jid, 1).status_code == 200
+
+
+def test_recovery_rename_failure_keeps_private_pdf_for_next_restart(web, monkeypatch):
+    """Round 3 Medium #5: a transient rename failure while finishing the review source PDF
+    move must keep the matching private input PDF and retry on the next restart."""
+    folder = _codex_start(web, _codex_make_pdf([["Keep PDF p1."], ["Keep PDF p2."]]))
+    jid = folder.name
+    rec = json.loads((folder / "job.json").read_text(encoding="utf-8"))
+    review_pdf = folder / app.REVIEW_SOURCE_NAME
+    input_pdf = folder / rec["input_name"]
+    pdf_bytes = review_pdf.read_bytes()
+
+    os.replace(review_pdf, input_pdf)
+    real_replace = app.os.replace
+
+    def fail_review_rename(src, dst, *args, **kwargs):
+        if Path(src) == input_pdf and Path(dst) == review_pdf:
+            raise OSError("transient rename error")
+        return real_replace(src, dst, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(app.os, "replace", fail_review_rename)
+        _codex_restart()
+
+    # Private PDF must STILL exist (not deleted on rename failure!).
+    assert input_pdf.is_file() and input_pdf.read_bytes() == pdf_bytes
+    assert not review_pdf.exists()
+
+    # Next clean restart retries the rename and restores preview & re-run.
+    _codex_restart()
+    assert review_pdf.is_file() and review_pdf.read_bytes() == pdf_bytes
+    assert not input_pdf.exists()
+    assert app._get_job(jid)["has_source_preview"] is True
+    monkeypatch.setattr(doc2md, "convert", lambda *_a, **_kw: _stub_result(1, "Retried PDF rerun p1."))
+    assert _codex_post(web, folder, 1).status_code == 200
+
+
+def test_stage_sweep_error_and_nan_record_do_not_block_other_jobs(web, monkeypatch):
+    """Round 3 Medium #6: a stubborn .stage-* file or non-finite NaN/Infinity in one record
+    must never abort startup or make /api/jobs invalid JSON."""
+    healthy = _codex_start(web, _codex_make_pdf([["Healthy p1."], ["Healthy p2."]]))
+    stubborn = _codex_start(web, _codex_make_pdf([["Stubborn p1."], ["Stubborn p2."]]))
+    nan_job = _codex_start(web, _codex_make_pdf([["NaN p1."], ["NaN p2."]]))
+
+    # 1. Leftover .stage-* file whose unlink raises PermissionError.
+    stuck_stage = stubborn / ".stage-locked"
+    stuck_stage.write_text("leftover", encoding="utf-8")
+    real_unlink = Path.unlink
+
+    def deny_stuck_unlink(self, *args, **kwargs):
+        if self == stuck_stage:
+            raise PermissionError("cannot unlink stuck stage file")
+        return real_unlink(self, *args, **kwargs)
+
+    # 2. Inject literal NaN into nan_job's job.json elapsed_s.
+    raw_json = (nan_job / "job.json").read_text(encoding="utf-8")
+    rec_nan = json.loads(raw_json)
+    rec_nan["elapsed_s"] = 1.25
+    nan_text = json.dumps(rec_nan).replace("1.25", "NaN", 1)
+    (nan_job / "job.json").write_text(nan_text, encoding="utf-8")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "unlink", deny_stuck_unlink)
+        _codex_restart()
+
+    # Startup succeeded and healthy/stubborn jobs remain accessible!
+    assert app._get_job(healthy.name)["status"] == "done"
+    assert app._get_job(stubborn.name)["status"] == "done"
+    assert app._get_job(nan_job.name)["status"] == "error"
+
+    def strict_parse(raw_bytes):
+        return json.loads(
+            raw_bytes.decode("utf-8"),
+            parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Invalid JSON constant {c}")),
+        )
+
+    jobs_resp = web.get("/api/jobs")
+    assert jobs_resp.status_code == 200
+    parsed_jobs = strict_parse(jobs_resp.data)
+    ids = {j["job_id"] for j in parsed_jobs}
+    assert {healthy.name, stubborn.name, nan_job.name} <= ids
+
+    # Also verify in-memory non-finite floats are sanitized before /api/jobs and status endpoints.
+    with app._JOBS_LOCK:
+        app._JOBS[nan_job.name]["elapsed_s"] = float("nan")
+        app._JOBS[nan_job.name]["updated_at"] = float("inf")
+    jobs_resp2 = web.get("/api/jobs")
+    assert jobs_resp2.status_code == 200
+    parsed_jobs2 = strict_parse(jobs_resp2.data)
+    nan_entry = next(j for j in parsed_jobs2 if j["job_id"] == nan_job.name)
+    assert nan_entry["elapsed_s"] is None
+    assert nan_entry["updated_at"] is None
+
+    st_resp = web.get(f"/api/convert/status/{nan_job.name}")
+    assert st_resp.status_code == 200
+    parsed_st = strict_parse(st_resp.data)
+    assert parsed_st["elapsed_s"] is None
+
+
+def test_mapless_legacy_ambiguous_markers_fall_back_to_warned_whole_doc(web):
+    """Round 3 Medium #7: mapless legacy job whose markers do not match the expected
+    selected page sequence (e.g., page 1 quotes [[PAGE_START: 2]]) must refuse page-by-page
+    preview (409) and fall back to warned whole-document review instead of mixing pages."""
+    # 1. Ambiguous mapless legacy job: page 1 quotes [[PAGE_START: 2]] on its own line.
+    ambig_id = "c" * 32
+    ambig_dir = app.TEMP_DIR / ambig_id
+    ambig_dir.mkdir(mode=0o700)
+    ambig_md = (
+        "[[PAGE_START: 1]]\n\nPage one intro.\n[[PAGE_START: 2]]\nPage one tail.\n\n---\n\n"
+        "[[PAGE_START: 2]]\n\nReal page two body."
+    ).encode("utf-8")
+    (ambig_dir / "output.md").write_bytes(ambig_md)
+    ambig_digest = hashlib.sha256(ambig_md).hexdigest()
+    (ambig_dir / "job.json").write_text(json.dumps({
+        "status": "done",
+        "filename": "quoted_legacy.md",
+        "input_name": "quoted_legacy.pdf",
+        "download_name": "quoted_legacy.md",
+        "updated_at": time.time(),
+        "artifacts": {"output.md": ambig_digest},
+        "failed_pages": [],
+        "accounting": "2 pages: ok 2, blank 0, failed 0, skipped 0",
+        "page_details": [
+            {"number": 1, "status": "ok", "chars": 40, "low_text": False, "needs_review": False, "reasons": []},
+            {"number": 2, "status": "ok", "chars": 20, "low_text": False, "needs_review": False, "reasons": []},
+        ],
+    }), encoding="utf-8")
+
+    # 2. Unambiguous mapless legacy job (exact sequence [2, 3] for a 2-3 range).
+    clean_id = "d" * 32
+    clean_dir = app.TEMP_DIR / clean_id
+    clean_dir.mkdir(mode=0o700)
+    clean_md = "[[PAGE_START: 2]]\n\nLegacy page two.\n\n---\n\n[[PAGE_START: 3]]\n\nLegacy page three.".encode("utf-8")
+    (clean_dir / "output.md").write_bytes(clean_md)
+    clean_digest = hashlib.sha256(clean_md).hexdigest()
+    (clean_dir / "job.json").write_text(json.dumps({
+        "status": "done",
+        "filename": "range_legacy.md",
+        "input_name": "range_legacy.pdf",
+        "download_name": "range_legacy.md",
+        "updated_at": time.time(),
+        "artifacts": {"output.md": clean_digest},
+        "failed_pages": [],
+        "page_range": [2, 3],
+        "accounting": "3 pages: ok 2, blank 0, failed 0, skipped 1",
+        "page_details": [
+            {"number": 1, "status": "skipped", "chars": 0, "low_text": False, "needs_review": False, "reasons": []},
+            {"number": 2, "status": "ok", "chars": 16, "low_text": False, "needs_review": False, "reasons": []},
+            {"number": 3, "status": "ok", "chars": 18, "low_text": False, "needs_review": False, "reasons": []},
+        ],
+    }), encoding="utf-8")
+
+    _codex_restart()
+
+    # Ambiguous legacy job: status stays done, download is byte-identical, page=2 is refused (409),
+    # and unpaginated review returns 200 with warning and full verified document.
+    assert app._get_job(ambig_id)["status"] == "done"
+    dl = web.get(f"/api/download?job_id={ambig_id}")
+    assert dl.status_code == 200 and dl.data == ambig_md
+    p2 = web.get(f"/api/jobs/{ambig_id}/pages?page=2")
+    assert p2.status_code == 409
+    whole = web.get(f"/api/jobs/{ambig_id}/pages")
+    assert whole.status_code == 200
+    assert whole.json["page_map_damaged"] is True
+    assert whole.json["read_only"] is True
+    assert whole.json["rerun_available"] is False
+    assert "ambiguous" in whole.json["preview_warning"].lower()
+    assert "Page one tail." in whole.json["markdown"] and "Real page two body." in whole.json["markdown"]
+
+    # Clean mapless legacy job: page-by-page preview continues working normally.
+    assert app._get_job(clean_id)["status"] == "done"
+    cp2 = web.get(f"/api/jobs/{clean_id}/pages?page=2")
+    assert cp2.status_code == 200 and "Legacy page two." in cp2.json["markdown"]
+    assert "Legacy page three." not in cp2.json["markdown"]

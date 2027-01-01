@@ -268,6 +268,7 @@ function initDoc2MdApp() {
         review: {
             open: false,
             jobId: null,
+            revision: 0,
             meta: null,
             pagePayload: null,
             filter: 'all',
@@ -278,8 +279,8 @@ function initDoc2MdApp() {
             fit: true,
             offset: 0,
             nextOffset: null,
-            imageCache: new Map(), // pageNum -> objectURL (max IMAGE_CACHE_MAX)
-            mdCache: new Map(), // cacheKey -> payload (max PAGE_MD_CACHE_MAX)
+            imageCache: new Map(), // `${jobId}:${revision}:${pageNum}` -> objectURL (max IMAGE_CACHE_MAX)
+            mdCache: new Map(), // `${jobId}:${revision}:${pageNum}:${offset}` -> payload (max PAGE_MD_CACHE_MAX)
             rerunningJobs: new Set(),
         },
     };
@@ -1260,8 +1261,11 @@ function initDoc2MdApp() {
     }
 
     function closeReviewModal() {
+        state.review.revision += 1;
         state.review.open = false;
         state.review.jobId = null;
+        state.review.meta = null;
+        state.review.pagePayload = null;
         clearReviewCaches();
         $('review-modal').classList.add('hidden');
     }
@@ -1392,6 +1396,8 @@ function initDoc2MdApp() {
     }
 
     async function openReviewModal(jobId, startOnNeedsReview = false) {
+        state.review.revision += 1;
+        const rev = state.review.revision;
         clearReviewCaches();
         state.review.open = true;
         state.review.jobId = jobId;
@@ -1412,7 +1418,7 @@ function initDoc2MdApp() {
 
         try {
             const meta = await (await api('/api/jobs/' + encodeURIComponent(jobId) + '/pages')).json();
-            if (!state.review.open || state.review.jobId !== jobId) return;
+            if (!state.review.open || state.review.jobId !== jobId || state.review.revision !== rev) return;
             state.review.meta = meta;
             $('review-title').textContent = meta.filename || 'Document';
             refreshReviewHeader(jobId);
@@ -1421,6 +1427,7 @@ function initDoc2MdApp() {
             const needsCount = details.filter(p => p.needs_review).length;
             setReviewFilter(startOnNeedsReview && needsCount > 0 ? 'needs' : 'all');
         } catch (err) {
+            if (!state.review.open || state.review.jobId !== jobId || state.review.revision !== rev) return;
             showToast(plainEnglishError(err.message));
             closeReviewModal();
         }
@@ -1519,11 +1526,20 @@ function initDoc2MdApp() {
 
     async function loadReviewPage(pageNum, offset = 0) {
         const jobId = state.review.jobId;
+        const rev = state.review.revision;
         const meta = state.review.meta;
-        if (!jobId || !meta) return;
+        if (!state.review.open || !jobId || !meta) return;
         state.review.pageNum = pageNum;
         state.review.offset = offset;
         state.review.pagePayload = null;
+
+        const isCurrent = () => (
+            state.review.open
+            && state.review.jobId === jobId
+            && state.review.revision === rev
+            && state.review.pageNum === pageNum
+            && state.review.offset === offset
+        );
 
         const list = state.review.pageList;
         const idx = list.indexOf(pageNum);
@@ -1534,7 +1550,7 @@ function initDoc2MdApp() {
         syncRerunButton(jobId, null);
 
         // Render Markdown (streamed per page, cached with LRU cap)
-        const cacheKey = `${pageNum}:${offset}`;
+        const cacheKey = `${jobId}:${rev}:${pageNum}:${offset}`;
         $('review-md-skeleton').classList.remove('hidden');
         $('review-md-rendered').classList.add('hidden');
         $('review-md-raw').classList.add('hidden');
@@ -1560,9 +1576,10 @@ function initDoc2MdApp() {
                     const url = `/api/jobs/${encodeURIComponent(jobId)}/pages?page=${pageNum}&offset=${offset}`;
                     payload = await (await api(url)).json();
                 }
+                if (!isCurrent()) return;
                 lruSet(state.review.mdCache, cacheKey, payload, PAGE_MD_CACHE_MAX);
             }
-            if (state.review.jobId !== jobId || state.review.pageNum !== pageNum) return;
+            if (!isCurrent()) return;
             state.review.pagePayload = payload;
             syncRerunButton(jobId, payload);
             renderPageBadges(payload.detail);
@@ -1587,13 +1604,15 @@ function initDoc2MdApp() {
                     `Characters ${(offset + 1).toLocaleString()}–${endChar.toLocaleString()} of ${(payload.total_chars || endChar).toLocaleString()}`;
             }
         } catch (err) {
+            if (!isCurrent()) return;
             $('review-md-skeleton').classList.add('hidden');
             $('review-md-raw').textContent = plainEnglishError(err.message);
             $('review-md-raw').classList.remove('hidden');
         }
 
+        if (!isCurrent()) return;
         // Lazy-load original page image (capped LRU blob cache)
-        loadReviewPageImage(jobId, pageNum, meta.has_source_preview);
+        loadReviewPageImage(jobId, rev, pageNum, offset, meta.has_source_preview);
     }
 
     function renderPageBadges(detail) {
@@ -1622,10 +1641,17 @@ function initDoc2MdApp() {
         if (detail.fallback) addPill('Fallback OCR', 'pill review');
     }
 
-    async function loadReviewPageImage(jobId, pageNum, hasPreview) {
+    async function loadReviewPageImage(jobId, rev, pageNum, offset, hasPreview) {
         const img = $('review-page-img');
         const skel = $('review-image-skeleton');
         const empty = $('review-image-empty');
+        const isCurrentImage = () => (
+            state.review.open
+            && state.review.jobId === jobId
+            && state.review.revision === rev
+            && state.review.pageNum === pageNum
+            && state.review.offset === offset
+        );
         if (!hasPreview) {
             img.classList.add('hidden');
             skel.classList.add('hidden');
@@ -1633,9 +1659,10 @@ function initDoc2MdApp() {
             return;
         }
         empty.classList.add('hidden');
-        if (state.review.imageCache.has(pageNum)) {
-            const url = state.review.imageCache.get(pageNum);
-            lruSet(state.review.imageCache, pageNum, url, IMAGE_CACHE_MAX);
+        const imgCacheKey = `${jobId}:${rev}:${pageNum}`;
+        if (state.review.imageCache.has(imgCacheKey)) {
+            const url = state.review.imageCache.get(imgCacheKey);
+            lruSet(state.review.imageCache, imgCacheKey, url, IMAGE_CACHE_MAX);
             img.src = url;
             skel.classList.add('hidden');
             img.classList.remove('hidden');
@@ -1646,14 +1673,15 @@ function initDoc2MdApp() {
         skel.classList.remove('hidden');
         try {
             const blob = await (await api(`/api/jobs/${encodeURIComponent(jobId)}/page/${pageNum}/image?dpi=120`)).blob();
-            if (state.review.jobId !== jobId || state.review.pageNum !== pageNum) return;
+            if (!isCurrentImage()) return;
             const url = URL.createObjectURL(blob);
-            lruSet(state.review.imageCache, pageNum, url, IMAGE_CACHE_MAX, oldUrl => URL.revokeObjectURL(oldUrl));
+            lruSet(state.review.imageCache, imgCacheKey, url, IMAGE_CACHE_MAX, oldUrl => URL.revokeObjectURL(oldUrl));
             img.src = url;
             skel.classList.add('hidden');
             img.classList.remove('hidden');
             applyZoom();
         } catch {
+            if (!isCurrentImage()) return;
             skel.classList.add('hidden');
             empty.textContent = 'Could not render this page image.';
             empty.classList.remove('hidden');
@@ -1765,6 +1793,7 @@ function initDoc2MdApp() {
         if (mode === 'ocr') body.force_ocr = true;
         else if (mode === 'text') body.force_ocr = false;
         state.review.rerunningJobs.add(jobId);
+        state.review.revision += 1;
         syncRerunButton(jobId);
         try {
             const res = await (await api(`/api/jobs/${encodeURIComponent(jobId)}/page/${pageNum}/rerun`, {
@@ -1789,6 +1818,7 @@ function initDoc2MdApp() {
                 renderHistory();
             }
             if (state.review.open && state.review.jobId === jobId) {
+                state.review.revision += 1;
                 state.review.mdCache.clear();
                 await loadReviewPage(targetPage, 0);
             }
@@ -1801,8 +1831,13 @@ function initDoc2MdApp() {
             const isRecoveryOrConflict = status === 500 || status === 409
                 || Boolean(err && err.data && err.data.recovery_pending);
             if (isRecoveryOrConflict) {
-                state.review.mdCache.clear();
-                state.review.pagePayload = null;
+                let errRev = null;
+                if (state.review.open && state.review.jobId === jobId) {
+                    state.review.revision += 1;
+                    errRev = state.review.revision;
+                    state.review.mdCache.clear();
+                    state.review.pagePayload = null;
+                }
                 let refreshed = null;
                 try {
                     refreshed = await (await api('/api/convert/status/' + encodeURIComponent(jobId))).json();
@@ -1823,13 +1858,15 @@ function initDoc2MdApp() {
                     renderQueue();
                     renderHistory();
                 }
-                if (state.review.open && state.review.jobId === jobId) {
+                if (state.review.open && state.review.jobId === jobId && state.review.revision === errRev) {
                     const effective = refreshed || state.jobs.get(jobId) || {};
                     const failedOrPending = effective.status === 'error'
                         || Boolean(effective.recovery_pending)
                         || Boolean(effective.record_invalid);
                     if (failedOrPending) {
                         const instruction = plainEnglishError(effective.error || err.message, effective);
+                        state.review.revision += 1;
+                        state.review.mdCache.clear();
                         state.review.meta = {
                             ...(state.review.meta || {}),
                             status: effective.status || 'error',
@@ -1852,14 +1889,16 @@ function initDoc2MdApp() {
                     } else {
                         try {
                             const updatedMeta = await (await api('/api/jobs/' + encodeURIComponent(jobId) + '/pages')).json();
-                            if (state.review.open && state.review.jobId === jobId) {
+                            if (state.review.open && state.review.jobId === jobId && state.review.revision === errRev) {
                                 state.review.meta = updatedMeta;
                                 refreshReviewHeader(jobId);
                                 syncRerunButton(jobId, null);
                             }
                         } catch (refreshErr) {
-                            if (state.review.open && state.review.jobId === jobId && state.review.meta) {
+                            if (state.review.open && state.review.jobId === jobId && state.review.revision === errRev && state.review.meta) {
                                 const instruction = plainEnglishError(refreshErr.message || err.message);
+                                state.review.revision += 1;
+                                state.review.mdCache.clear();
                                 state.review.meta.status = 'error';
                                 state.review.meta.read_only = true;
                                 state.review.meta.rerun_available = false;

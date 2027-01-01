@@ -17,6 +17,7 @@ from collections import deque
 import importlib.util
 import io
 import ipaddress
+import math
 import re
 import secrets
 import stat
@@ -610,6 +611,21 @@ def _rebuild_warnings(page_warnings_map, total_pages=0):
     return out
 
 
+def _reject_nonfinite_constant(val):
+    raise ValueError(f"Non-finite JSON constant: {val}")
+
+
+def _sanitize_json_value(obj):
+    """Replace non-finite floats (NaN/Infinity) with None so JSON responses are always valid."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_value(v) for v in obj]
+    return obj
+
+
 def _compute_record_digest(state):
     """Canonical SHA-256 over every result-describing field in ``job.json``.
 
@@ -625,7 +641,9 @@ def _compute_record_digest(state):
     for key in _RECORD_DIGEST_FIELDS:
         if key in state:
             payload[key] = state[key]
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -875,20 +893,26 @@ def _unique_output_filename_locked(stem):
 
 
 def _sweep_job_temp_files(directory):
-    """Remove leftover private staging/rerun directories inside one job folder."""
+    """Remove leftover private staging/rerun entries inside one job folder, catching errors per entry."""
     try:
         entries = list(directory.iterdir())
     except OSError:
         return
     for entry in entries:
-        name = entry.name
-        if entry.is_symlink():
-            continue
-        if name.startswith((".rerun-", ".stage-")):
-            if entry.is_dir():
-                shutil.rmtree(entry, ignore_errors=True)
-            else:
-                entry.unlink(missing_ok=True)
+        try:
+            name = entry.name
+            if entry.is_symlink():
+                continue
+            if name.startswith((".rerun-", ".stage-")):
+                if entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+        except OSError as exc:
+            app.logger.warning(
+                "Unable to remove temporary job entry (%s/%s: %s)",
+                directory.name, entry.name, type(exc).__name__,
+            )
 
 
 def _reconcile_staged_output(directory, state):
@@ -934,7 +958,11 @@ def _reconcile_staged_output(directory, state):
 
 
 def _keep_review_source(input_path, job_dir):
-    """Move a completed PDF's private input copy to ``.review-source.pdf`` (0600)."""
+    """Move a completed PDF's private input copy to ``.review-source.pdf`` (0600).
+
+    On a transient rename failure, keeps the private input copy in place so
+    startup recovery (``_finish_review_source_move``) can retry the move.
+    """
     if input_path is None or input_path.suffix.lower() != ".pdf":
         return False
     target = job_dir / REVIEW_SOURCE_NAME
@@ -943,19 +971,22 @@ def _keep_review_source(input_path, job_dir):
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             return False
         os.replace(input_path, target)
-        os.chmod(target, 0o600, follow_symlinks=False)
-        return True
     except OSError:
-        input_path.unlink(missing_ok=True)
+        app.logger.warning("Unable to move review source PDF; keeping matching input for retry on restart")
         return False
+    try:
+        os.chmod(target, 0o600, follow_symlinks=False)
+    except OSError:
+        app.logger.warning("Unable to set permissions on review source PDF")
+    return True
 
 
 def _finish_review_source_move(directory, state):
     """Finish an interrupted initial-publish move of the input PDF to ``.review-source.pdf``.
 
     If ``.review-source.pdf`` is absent and the leftover input matches ``source_sha256``,
-    verify and rename it atomically instead of deleting it. Otherwise clean up any leftover
-    input copy.
+    verify and rename it atomically instead of deleting it; if rename fails, keep the
+    matching input so a later restart can retry. Otherwise clean up any leftover input copy.
     """
     source = _job_input(directory, state)
     if source is None:
@@ -963,7 +994,10 @@ def _finish_review_source_move(directory, state):
     review_exists = _open_artifact(directory, REVIEW_SOURCE_NAME)
     if review_exists is not None:
         review_exists.close()
-        source.unlink(missing_ok=True)
+        try:
+            source.unlink(missing_ok=True)
+        except OSError:
+            app.logger.warning("Unable to remove leftover input copy after review source move")
         return
     expected_source_sha = state.get("source_sha256")
     if (
@@ -978,17 +1012,60 @@ def _finish_review_source_move(directory, state):
             if matches:
                 _keep_review_source(source, directory)
                 return
-    source.unlink(missing_ok=True)
+    try:
+        source.unlink(missing_ok=True)
+    except OSError:
+        app.logger.warning("Unable to remove unmatched leftover input copy")
 
 
 def _save_job(state):
+    """Persist ``job.json`` atomically.
+
+    The successful ``os.replace`` of ``job.json`` is the commit point: any later
+    staging-directory cleanup failure is logged and never fails a committed write.
+    """
     directory = TEMP_DIR / state["job_id"]
     record = {key: state[key] for key in JOB_FIELDS if key in state}
-    with tempfile.TemporaryDirectory(dir=directory) as stage:
+    encoded = json.dumps(record, allow_nan=False)
+    stage = tempfile.mkdtemp(dir=directory, prefix=".stage-")
+    try:
         index = Path(stage) / "job.json"
-        index.write_text(json.dumps(record), encoding="utf-8")
+        index.write_text(encoded, encoding="utf-8")
         os.chmod(index, 0o600, follow_symlinks=False)
         os.replace(index, directory / "job.json")
+    finally:
+        try:
+            shutil.rmtree(stage)
+        except OSError as exc:
+            app.logger.warning(
+                "Unable to remove staging directory after job save (%s: %s)",
+                state["job_id"], type(exc).__name__,
+            )
+
+
+def _cleanup_recovery_files_if_synced(job_dir, names=("output.next.md", "output.prev.md")):
+    """Remove staged rerun recovery files ONLY after confirming live ``output.md``
+    matches the digest currently persisted in ``job.json`` on disk.
+
+    Returns ``True`` iff live ``output.md`` matches the persisted digest.
+    All unlinks are best-effort and logged.
+    """
+    disk_record = _load_disk_job_record(job_dir)
+    artifacts = disk_record.get("artifacts") if isinstance(disk_record, dict) else None
+    saved_digest = artifacts.get("output.md") if isinstance(artifacts, dict) else None
+    if not isinstance(saved_digest, str) or not _output_matches_digest(job_dir, saved_digest):
+        return False
+    for name in names:
+        path = job_dir / name
+        try:
+            if not path.is_symlink() and path.is_file():
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            app.logger.warning(
+                "Unable to remove recovery file %s (%s: %s)",
+                name, job_dir.name, type(exc).__name__,
+            )
+    return True
 
 
 _COMMIT_EVIDENCE_KEYS = (
@@ -1063,7 +1140,10 @@ def _restore_one_job(directory, files):
     recorded = False
     if "job.json" in files:
         try:
-            parsed = json.loads(files["job.json"].read_text(encoding="utf-8"))
+            parsed = json.loads(
+                files["job.json"].read_text(encoding="utf-8"),
+                parse_constant=_reject_nonfinite_constant,
+            )
             if isinstance(parsed, dict):
                 raw_record = parsed
                 recorded = True
@@ -1074,7 +1154,11 @@ def _restore_one_job(directory, files):
 
     state = {k: raw_record[k] for k in JOB_FIELDS if k in raw_record} if recorded else {}
     state["job_id"] = directory.name
-    if not isinstance(state.get("updated_at"), (int, float)) or isinstance(state.get("updated_at"), bool):
+    if (
+        not isinstance(state.get("updated_at"), (int, float))
+        or isinstance(state.get("updated_at"), bool)
+        or not math.isfinite(state["updated_at"])
+    ):
         state["updated_at"] = directory.stat().st_mtime
     raw_fn = state.get("filename")
     if not isinstance(raw_fn, str) or not raw_fn or "\0" in raw_fn or Path(raw_fn).name != raw_fn:
@@ -1225,12 +1309,22 @@ def restore_jobs():
         app.logger.warning("Settings unreadable; jobs kept until retention can be checked")
         cutoff = None
     for pattern in (".inspect-*", ".rerun-*"):
-        for stale in TEMP_DIR.glob(pattern):
-            if stale.is_dir() and not stale.is_symlink():
-                shutil.rmtree(stale, ignore_errors=True)
+        try:
+            stale_entries = list(TEMP_DIR.glob(pattern))
+        except OSError:
+            stale_entries = []
+        for stale in stale_entries:
+            try:
+                if stale.is_dir() and not stale.is_symlink():
+                    shutil.rmtree(stale, ignore_errors=True)
+            except OSError:
+                pass
     for directory in TEMP_DIR.iterdir():
-        if (directory.is_symlink() or not directory.is_dir()
-                or not re.fullmatch("[a-f0-9]{32}", directory.name)):
+        try:
+            if (directory.is_symlink() or not directory.is_dir()
+                    or not re.fullmatch("[a-f0-9]{32}", directory.name)):
+                continue
+        except OSError:
             continue
         _sweep_job_temp_files(directory)
         try:
@@ -1318,7 +1412,13 @@ def _set_job(job_id, durable=False, unique_filename_stem=None, after_save=None, 
                 candidate.setdefault("warnings", []).append("Could not save job history.")
             else:
                 if after_save is not None:
-                    after_save()
+                    try:
+                        after_save()
+                    except Exception as exc:
+                        app.logger.warning(
+                            "Post-commit hook failed (job=%s, type=%s)",
+                            job_id, type(exc).__name__,
+                        )
         _JOBS[job_id] = candidate
 
 
@@ -1332,6 +1432,8 @@ def _run_conversion(job_id, input_path, output_path,
                     job_dir, config, use_ai_flag, use_ocr_flag,
                     provider, api_key, vision_model, override_model):
     """Run conversion in a background thread, streaming progress to _JOBS."""
+    committed = False
+    has_preview = input_path.suffix.lower() == ".pdf"
     try:
         use_vision = use_ai_flag and use_ocr_flag
 
@@ -1444,27 +1546,37 @@ def _run_conversion(job_id, input_path, output_path,
             after_save=(lambda: _keep_review_source(input_path, job_dir)) if has_preview else None,
             **terminal_patch,
         )
+        committed = True
     except Exception as exc:
-        app.logger.error("Conversion failed (job=%s, type=%s)", job_id, type(exc).__name__)
-        token = _CANCELS.get(job_id)
-        if token is not None and token.cancelled:
-            error = "Cancelled."
-        elif isinstance(exc, ProviderError):
-            error = str(exc)
-        elif isinstance(exc, PermissionError) and "password-protected" in str(exc):
-            error = "PDF is password-protected."
-        elif isinstance(exc, PermissionError):
-            error = "Access denied. Check provider and file permissions."
-        else:
-            error = "Conversion failed. Check the file type and installed readers."
-        _set_job(job_id, status="error", error=error,
-                 resumable=(job_dir / "checkpoint.json").exists())
+        if not committed:
+            app.logger.error("Conversion failed (job=%s, type=%s)", job_id, type(exc).__name__)
+            token = _CANCELS.get(job_id)
+            if token is not None and token.cancelled:
+                error = "Cancelled."
+            elif isinstance(exc, ProviderError):
+                error = str(exc)
+            elif isinstance(exc, PermissionError) and "password-protected" in str(exc):
+                error = "PDF is password-protected."
+            elif isinstance(exc, PermissionError):
+                error = "Access denied. Check provider and file permissions."
+            else:
+                error = "Conversion failed. Check the file type and installed readers."
+            _set_job(job_id, status="error", error=error,
+                     resumable=(job_dir / "checkpoint.json").exists())
     finally:
         _CANCELS.pop(job_id, None)
-        input_path.unlink(missing_ok=True)
+        keep_for_retry = committed and has_preview and not (job_dir / REVIEW_SOURCE_NAME).exists()
+        if not keep_for_retry:
+            try:
+                input_path.unlink(missing_ok=True)
+            except OSError:
+                app.logger.warning("Unable to remove input file after conversion (job=%s)", job_id)
         if not (job_dir / "checkpoint.json").exists():
             for marker in job_dir.glob("?" * 64):
-                marker.unlink(missing_ok=True)
+                try:
+                    marker.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 def _job_input(directory, state):
@@ -1574,6 +1686,8 @@ def _run_pages(job_id, job_dir):
     token = _CANCELS[job_id]
     input_path = _job_input(job_dir, state)
     result = None
+    committed = False
+    is_pdf = False
     try:
         if input_path is None:
             raise _PageLimit("The saved input is missing. Convert the file again.")
@@ -1712,9 +1826,7 @@ def _run_pages(job_id, job_dir):
             after_save=(lambda: _keep_review_source(input_path, job_dir)) if is_pdf else None,
             **terminal_patch,
         )
-        result.release()
-        if not is_pdf:
-            input_path.unlink(missing_ok=True)
+        committed = True
     except Exception as exc:
         app.logger.error("Conversion failed (job=%s, type=%s)", job_id, type(exc).__name__)
         error, resumable = _page_error(exc, token.cancelled)
@@ -1723,10 +1835,33 @@ def _run_pages(job_id, job_dir):
             result.body.keep()  # Converted but not saved: resume reuses every page.
         if not resumable:
             if input_path is not None:
-                input_path.unlink(missing_ok=True)
+                try:
+                    input_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             shutil.rmtree(job_dir / "pages", ignore_errors=True)
         _set_job(job_id, status="error", error=error, resumable=resumable)
     finally:
+        # Post-commit cleanup is strictly separate from conversion failure handling:
+        # a checkpoint or leftover input unlink failure never rewrites a committed job
+        # and is retried automatically on startup.
+        if committed:
+            if result is not None:
+                try:
+                    result.release()
+                except Exception as cleanup_exc:
+                    app.logger.warning(
+                        "Post-commit checkpoint cleanup failed (job=%s, type=%s); will retry on restart",
+                        job_id, type(cleanup_exc).__name__,
+                    )
+            if not is_pdf and input_path is not None:
+                try:
+                    input_path.unlink(missing_ok=True)
+                except OSError as cleanup_exc:
+                    app.logger.warning(
+                        "Post-commit input cleanup failed (job=%s, type=%s); will retry on restart",
+                        job_id, type(cleanup_exc).__name__,
+                    )
         clear_converter_cache()
         _CANCELS.pop(job_id, None)
 
@@ -2555,7 +2690,10 @@ def _load_disk_job_record(job_dir):
         return None
     try:
         with stream:
-            data = json.loads(stream.read().decode("utf-8"))
+            data = json.loads(
+                stream.read().decode("utf-8"),
+                parse_constant=_reject_nonfinite_constant,
+            )
     except (OSError, ValueError, UnicodeDecodeError):
         return None
     return data if isinstance(data, dict) else None
@@ -2792,6 +2930,31 @@ def _stream_unpaginated_verified(job_dir, expected, offset=0, limit=60_000):
     }
 
 
+def _expected_legacy_pages(state):
+    """Expected ordered list of selected page numbers for a mapless legacy job, or None."""
+    details = _valid_page_details(state.get("page_details"))
+    if details is not None:
+        return [d["number"] for d in details if d["status"] != "skipped"]
+    pr = state.get("page_range")
+    if pr is None and isinstance(state.get("pages"), dict):
+        pr = state["pages"].get("page_range")
+    if (
+        isinstance(pr, (list, tuple))
+        and len(pr) == 2
+        and type(pr[0]) is int
+        and type(pr[1]) is int
+        and 1 <= pr[0] <= pr[1]
+    ):
+        return list(range(pr[0], pr[1] + 1))
+    ci = state.get("cost_info") if isinstance(state.get("cost_info"), dict) else None
+    count = ci.get("page_count") if ci is not None else None
+    if type(count) is not int or count < 1:
+        count = state.get("total")
+    if type(count) is int and count >= 1:
+        return list(range(1, count + 1))
+    return None
+
+
 def _stream_verified_markdown_page(job_id, state, page_num=None, offset=0, limit=60_000):
     """Stream-verify ``output.md`` without holding the whole document in memory.
 
@@ -2889,6 +3052,24 @@ def _stream_verified_markdown_page(job_id, state, page_num=None, offset=0, limit
     if digest.hexdigest() != expected:
         return None
     if has_markers:
+        expected_pages = _expected_legacy_pages(state)
+        if expected_pages is not None:
+            ambiguous = (seen_pages != expected_pages)
+        else:
+            ambiguous = (
+                not seen_pages
+                or len(seen_pages) != len(set(seen_pages))
+                or seen_pages != sorted(seen_pages)
+                or seen_pages[0] < 1
+            )
+        if ambiguous:
+            if page_num is not None:
+                return {"map_damaged": True, "markers_ambiguous": True}
+            unpaginated = _stream_unpaginated_verified(job_dir, expected, offset=offset, limit=limit)
+            if unpaginated is None:
+                return None
+            unpaginated["markers_ambiguous"] = True
+            return unpaginated
         text = "".join(page_parts) if found_page else None
         return {"has_markers": True, "found": found_page, "text": text,
                 "pages": seen_pages, "truncated": page_chars >= 200_000}
@@ -2979,6 +3160,11 @@ def job_pages(job_id):
     if streamed is None:
         return jsonify(error="The saved output changed or is unavailable. Convert the file again."), 409
     if streamed.get("map_damaged") and page_num is not None:
+        if streamed.get("markers_ambiguous"):
+            return jsonify(
+                error="This older job has no page map and its page markers are ambiguous. "
+                      "Page-by-page preview is unavailable; view the unpaginated document or convert the file again."
+            ), 409
         return jsonify(
             error="This job's page map is damaged or was changed outside Doc-2-Markdown. "
                   "Page-by-page preview is unavailable; view the unpaginated document or convert the file again."
@@ -3037,7 +3223,12 @@ def job_pages(job_id):
         job_id, state, page_num=None, verify_disk=True
     )
     map_damaged = bool(streamed.get("map_damaged"))
-    if map_damaged:
+    if streamed.get("markers_ambiguous"):
+        preview_warning = (
+            "This older job has no page map and its page markers are ambiguous. "
+            "Showing the full document unpaginated; page-by-page preview and re-run are unavailable."
+        )
+    elif map_damaged:
         preview_warning = (
             "This job's page map could not be verified. Showing the full document unpaginated; "
             "page-by-page preview and re-run are unavailable."
@@ -3063,8 +3254,8 @@ def job_pages(job_id):
         legacy_record=bool(state.get("legacy_record")),
         page_map_damaged=map_damaged,
         preview_warning=preview_warning,
-        total_pages=len(details) if details else (len(streamed["pages"]) if streamed["pages"] else 1),
-        page_details=details,
+        total_pages=1 if map_damaged else (len(details) if details else (len(streamed["pages"]) if streamed["pages"] else 1)),
+        page_details=[] if map_damaged else details,
         trust_summary=state.get("trust_summary"),
         markdown=None if streamed["has_markers"] else streamed["text"],
         offset=streamed.get("offset", 0),
@@ -3339,7 +3530,13 @@ def rerun_job_page(job_id, page_num):
                         blank_after.add(page_num)
                     expected_text_blank_pages = _expected_text_blank_pages(copy_path, blank_after)
                 finally:
-                    result.release()
+                    try:
+                        result.release()
+                    except Exception as cleanup_exc:
+                        app.logger.warning(
+                            "Unable to release single-page rerun checkpoint (job=%s, type=%s)",
+                            job_id, type(cleanup_exc).__name__,
+                        )
         except Cancelled:
             return jsonify(
                 error="Page re-run cancelled. Previous verified output was kept.",
@@ -3527,9 +3724,7 @@ def rerun_job_page(job_id, page_num):
         # Commit record and swap output.md atomically under _JOBS_LOCK.
         with _JOBS_LOCK:
             if cancel_token.cancelled:
-                if _output_matches_digest(job_dir, expected_digest):
-                    (job_dir / "output.next.md").unlink(missing_ok=True)
-                    (job_dir / "output.prev.md").unlink(missing_ok=True)
+                _cleanup_recovery_files_if_synced(job_dir)
                 return jsonify(
                     error="Page re-run cancelled. Previous verified output was kept.",
                     cancelled=True,
@@ -3537,10 +3732,23 @@ def rerun_job_page(job_id, page_num):
             try:
                 _save_job(next_state)
             except OSError:
-                app.logger.warning("Unable to save job record during page rerun; keeping prior output")
-                if _output_matches_digest(job_dir, expected_digest):
-                    (job_dir / "output.next.md").unlink(missing_ok=True)
-                    (job_dir / "output.prev.md").unlink(missing_ok=True)
+                app.logger.warning("Unable to save job record during page rerun; preserving unsynced recovery files")
+                if not _cleanup_recovery_files_if_synced(job_dir):
+                    pending = dict(next_state)
+                    pending.update(
+                        status="error",
+                        resumable=False,
+                        recovery_pending=True,
+                        verified_output_available=False,
+                        has_source_preview=False,
+                        error="Could not finish saving updated job record; recovery is pending and will retry on restart.",
+                    )
+                    _JOBS[job_id] = pending
+                    return jsonify(
+                        error="Could not finish saving updated job record; recovery is pending and will retry on restart.",
+                        recovery_pending=True,
+                        job=dict(pending),
+                    ), 500
                 return jsonify(error="Could not save updated job record. Previous verified output was kept."), 500
             try:
                 os.replace(job_dir / "output.next.md", job_dir / "output.md")
@@ -3554,9 +3762,7 @@ def rerun_job_page(job_id, page_num):
                         "Unable to roll back job record after output swap failure; preserving staged recovery files"
                     )
                 if rolled_back:
-                    if _output_matches_digest(job_dir, expected_digest):
-                        (job_dir / "output.next.md").unlink(missing_ok=True)
-                        (job_dir / "output.prev.md").unlink(missing_ok=True)
+                    _cleanup_recovery_files_if_synced(job_dir)
                     return jsonify(error="Could not replace output file. Previous verified output was kept."), 500
                 # Rollback failed: job.json on disk still references next_state (output.next.md).
                 # Keep the matching staged recovery file and mark recovery pending until startup retries.
@@ -3577,9 +3783,8 @@ def rerun_job_page(job_id, page_num):
                 ), 500
             _JOBS[job_id] = next_state
 
-        # Post-commit cleanup: only remove backup once live output.md matches the new committed digest.
-        if _output_matches_digest(job_dir, new_digest):
-            (job_dir / "output.prev.md").unlink(missing_ok=True)
+        # Post-commit cleanup: best-effort, and only after confirming live output.md matches saved digest.
+        _cleanup_recovery_files_if_synced(job_dir, names=("output.prev.md",))
         updated_detail = next(d for d in new_details if d["number"] == page_num)
         new_page_md = (old_marker + splice_info["new_body"]).decode("utf-8", errors="replace")
         return jsonify(job=_get_job(job_id), page=updated_detail, markdown=new_page_md, force_ocr=force_ocr)
@@ -3887,7 +4092,7 @@ def convert_status(job_id):
     state = _get_job(job_id)
     if state is None:
         return jsonify({"error": "Unknown job"}), 404
-    return jsonify(state)
+    return jsonify(_sanitize_json_value(state))
 
 
 @app.route('/api/estimate', methods=['POST'])
@@ -3999,8 +4204,15 @@ def estimate():
 @app.get("/api/jobs")
 def list_jobs():
     with _JOBS_LOCK:
-        jobs = [dict(job) for job in _JOBS.values()]
-    return jsonify(sorted(jobs, key=lambda job: job["updated_at"]))
+        jobs = [_sanitize_json_value(dict(job)) for job in _JOBS.values()]
+    return jsonify(sorted(
+        jobs,
+        key=lambda job: job["updated_at"]
+        if isinstance(job.get("updated_at"), (int, float))
+        and not isinstance(job.get("updated_at"), bool)
+        and math.isfinite(job["updated_at"])
+        else 0,
+    ))
 
 
 def _delete_job(job_id):

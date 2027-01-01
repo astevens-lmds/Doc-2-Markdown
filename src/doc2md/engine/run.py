@@ -276,11 +276,18 @@ class _Runner:
                       str(self.scratch[0]) if self.scratch else None))
 
     def run(self, kind, jobs, on_result, on_page):
+        needs_docling_window = (
+            kind == "window"
+            and any(engine == DOCLING and getattr(ctx, "allow_docling", True) for engine, ctx, _ in jobs)
+        )
+        if needs_docling_window and not self.docling:
+            if self.pool is not None:
+                self.close()
+            self.docling = True
+            self.workers = self.execution.worker_count(len(jobs), docling=True)
         isolate_docling = (
-            self.docling
-            and kind == "window"
+            needs_docling_window
             and self.execution.min_parallel_windows <= 1
-            and any(engine == DOCLING for engine, _, _ in jobs)
         )
         if self.pool is None and not isolate_docling and (self.workers <= 1 or len(jobs) <= 1):
             return self._run_here(kind, jobs, on_result, on_page)
@@ -292,7 +299,9 @@ class _Runner:
         for job in jobs:
             self._raise_if_cancelled()
             engine, ctx, pages = job
-            use_docling_slot = bool(self.docling and kind == "window" and engine == DOCLING)
+            use_docling_slot = bool(
+                kind == "window" and engine == DOCLING and getattr(ctx, "allow_docling", True)
+            )
             slot = slots.acquire(self.cancelled, docling=use_docling_slot) if slots else None
             if slots and slot is None:
                 self._raise_if_cancelled()
@@ -622,9 +631,13 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
         page_routes = router.route_pages(page_triages)
         plan = plan_windows(selected, page_routes, window)
 
-        # Adjust worker count and slot mode to exact window count if pool hasn't started yet.
+        # Adjust worker count and slot mode to exact window count. If a preflight pool
+        # started without Docling slots and the final plan uses Docling, close it so
+        # Docling windows run in a Docling-budgeted isolated pool.
+        uses_docling = any(eng == DOCLING for _, _, _, eng in plan) and docling_models_ready
+        if runner.pool is not None and uses_docling and not runner.docling:
+            runner.close()
         if runner.pool is None:
-            uses_docling = any(eng == DOCLING for _, _, _, eng in plan) and docling_models_ready
             runner.docling = uses_docling
             runner.workers = execution.worker_count(len(plan), docling=uses_docling)
 
@@ -674,6 +687,7 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
             detect_headers=options.detect_headers,
             ocr_engine=getattr(options, "ocr_engine", "auto"),
             models_dir=resolved_models_dir,
+            allow_docling=bool(docling_models_ready and runner.docling),
             mixed_orientations=mixed_orientations,
             untrusted=set(manifest.get("untrusted", ())),
         )
@@ -824,6 +838,7 @@ def _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, activ
                 detect_headers=ctx.detect_headers,
                 ocr_engine=ctx.ocr_engine,
                 models_dir=ctx.models_dir,
+                allow_docling=ctx.allow_docling,
                 kinds={n: page_kinds[n] for n in pages},
                 triages={n: page_triages[n] for n in pages},
                 mixed_orientations=ctx.mixed_orientations,

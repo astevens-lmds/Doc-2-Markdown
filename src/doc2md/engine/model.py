@@ -105,6 +105,7 @@ class WindowContext:
     detect_headers: bool = True
     ocr_engine: str = "auto"         # auto | docling | tesseract
     models_dir: str = ""             # resolved Docling artifacts path (inherited by workers)
+    allow_docling: bool = True       # frozen at planning time so mid-request model installs never bypass slot/process isolation
     kinds: dict = field(default_factory=dict)       # page number -> legacy kind
     triages: dict = field(default_factory=dict)     # page number -> Phase 3b triage class
     keep_pleading_numbers: bool = False

@@ -844,3 +844,319 @@ test('read-only mismatched job card offers Review and Download (.partial.md), ne
     assert.ok(buttons.includes('Download (.partial.md)'));
     assert.ok(buttons.includes('Delete'));
 });
+
+test('delayed preview across job switch never shows another job text or pollutes cache', async () => {
+    const alphaId = 'a'.repeat(32);
+    const betaId = 'b'.repeat(32);
+    let releaseAlphaPage1;
+    const alphaPage1Promise = new Promise(resolve => { releaseAlphaPage1 = resolve; });
+    let releaseAlphaImg;
+    const alphaImgPromise = new Promise(resolve => { releaseAlphaImg = resolve; });
+    const createdUrls = [];
+
+    const { get } = makeMockEnv(async (url) => {
+        const ok = obj => ({ ok: true, status: 200, json: async () => obj });
+        if (url === '/api/status') return ok({ status: 'online', features: { rerun_page: true } });
+        if (url === '/api/config') return ok({ local_base_url: 'http://127.0.0.1:11434/v1', local_model: '', local_acknowledged: false, retention_days: 7, input_roots: [] });
+        if (url === '/api/about') return ok({ version: '3.2.0a2', licences: [] });
+        if (url === '/api/jobs') return ok([
+            { job_id: alphaId, status: 'done', input_name: 'Alpha.md', filename: 'Alpha.md', needs_review_count: 0 },
+            { job_id: betaId, status: 'done', input_name: 'Beta.md', filename: 'Beta.md', needs_review_count: 0 },
+        ]);
+        if (url === `/api/jobs/${alphaId}/pages`) return ok({
+            job_id: alphaId, filename: 'Alpha.md', status: 'done', total_pages: 2,
+            has_source_preview: true, rerun_available: true,
+            page_details: [{ number: 1, status: 'ok' }, { number: 2, status: 'ok' }],
+        });
+        if (url.startsWith(`/api/jobs/${alphaId}/pages?page=1`)) {
+            return alphaPage1Promise;
+        }
+        if (url.startsWith(`/api/jobs/${alphaId}/page/1/image`)) {
+            return alphaImgPromise;
+        }
+        if (url === `/api/jobs/${betaId}/pages`) return ok({
+            job_id: betaId, filename: 'Beta.md', status: 'done', total_pages: 2,
+            has_source_preview: true, rerun_available: true,
+            page_details: [{ number: 1, status: 'ok' }, { number: 2, status: 'ok' }],
+        });
+        if (url.startsWith(`/api/jobs/${betaId}/pages?page=1`)) {
+            return ok({ markdown: 'BETA ONE', detail: { number: 1, status: 'ok' }, rerun_available: true });
+        }
+        if (url.startsWith(`/api/jobs/${betaId}/pages?page=2`)) {
+            return ok({ markdown: 'BETA TWO', detail: { number: 2, status: 'ok' }, rerun_available: true });
+        }
+        if (url.startsWith(`/api/jobs/${betaId}/page/`)) {
+            return { ok: true, status: 200, blob: async () => ({ job: 'beta' }) };
+        }
+        return ok({});
+    });
+    global.URL.createObjectURL = blob => {
+        const u = `blob:${blob && blob.job ? blob.job : 'other'}-${createdUrls.length}`;
+        createdUrls.push(u);
+        return u;
+    };
+
+    const { state } = frontend.initDoc2MdApp();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+
+    const findBtn = (node, label) => {
+        if (node.tagName === 'BUTTON' && node.textContent && node.textContent.startsWith(label)) return node;
+        for (const c of node.children || []) { const f = findBtn(c, label); if (f) return f; }
+        return null;
+    };
+    const cards = get('history-list').children;
+    assert.equal(cards.length, 2);
+
+    // Open Alpha (page 1 stays in flight).
+    await findBtn(cards[0], 'Review').click();
+    await new Promise(setImmediate);
+    assert.equal(state.review.jobId, alphaId);
+
+    // Close Alpha and open Beta.
+    await get('btn-review-close').click();
+    await findBtn(cards[1], 'Review').click();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    assert.equal(get('review-title').textContent, 'Beta.md');
+    assert.equal(get('review-md-raw').textContent, 'BETA ONE');
+    const betaImgSrc = get('review-page-img').src;
+
+    // Release Alpha's delayed page 1 & image responses.
+    releaseAlphaPage1({
+        ok: true, status: 200,
+        json: async () => ({ markdown: 'ALPHA ONE', detail: { number: 1, status: 'ok' }, rerun_available: true }),
+    });
+    releaseAlphaImg({ ok: true, status: 200, blob: async () => ({ job: 'alpha' }) });
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+
+    // Beta must remain displayed and Alpha must not pollute mdCache or imageCache.
+    assert.equal(get('review-title').textContent, 'Beta.md');
+    assert.equal(get('review-md-raw').textContent, 'BETA ONE');
+    assert.equal(get('review-page-img').src, betaImgSrc);
+    for (const key of state.review.mdCache.keys()) {
+        assert.ok(key.startsWith(`${betaId}:`), `unexpected cache key: ${key}`);
+    }
+
+    // Navigate forward to page 2 and back to page 1: must still show BETA ONE, never ALPHA ONE.
+    await get('btn-page-next').click();
+    await new Promise(setImmediate);
+    assert.equal(get('review-md-raw').textContent, 'BETA TWO');
+    await get('btn-page-prev').click();
+    await new Promise(setImmediate);
+    assert.equal(get('review-title').textContent, 'Beta.md');
+    assert.equal(get('review-md-raw').textContent, 'BETA ONE');
+});
+
+test('delayed pre-rerun page response never overwrites repaired text or re-caches stale content', async () => {
+    const jobId = '4'.repeat(32);
+    let releaseStalePage1;
+    const stalePage1Promise = new Promise(resolve => { releaseStalePage1 = resolve; });
+    let page1Fetches = 0;
+
+    const { get } = makeMockEnv(async (url) => {
+        const ok = obj => ({ ok: true, status: 200, json: async () => obj });
+        if (url === '/api/status') return ok({ status: 'online', features: { rerun_page: true } });
+        if (url === '/api/config') return ok({ local_base_url: 'http://127.0.0.1:11434/v1', local_model: '', local_acknowledged: false, retention_days: 7, input_roots: [] });
+        if (url === '/api/about') return ok({ version: '3.2.0a2', licences: [] });
+        if (url === '/api/jobs') return ok([{
+            job_id: jobId, status: 'done', input_name: 'case.pdf', filename: 'case.md', needs_review_count: 0,
+        }]);
+        if (url === `/api/jobs/${jobId}/pages`) return ok({
+            job_id: jobId, filename: 'case.pdf', status: 'done', total_pages: 2,
+            has_source_preview: true, rerun_available: true,
+            page_details: [{ number: 1, status: 'ok' }, { number: 2, status: 'ok' }],
+        });
+        if (url.startsWith(`/api/jobs/${jobId}/pages?page=1`)) {
+            page1Fetches++;
+            if (page1Fetches === 1) return stalePage1Promise;
+            return ok({ markdown: 'REPAIRED PAGE ONE', detail: { number: 1, status: 'ok' }, rerun_available: true });
+        }
+        if (url.startsWith(`/api/jobs/${jobId}/pages?page=2`)) {
+            return ok({ markdown: 'PAGE TWO', detail: { number: 2, status: 'ok' }, rerun_available: true });
+        }
+        if (url.startsWith(`/api/jobs/${jobId}/page/1/rerun`)) {
+            return ok({
+                force_ocr: true,
+                job: {
+                    job_id: jobId, status: 'done', input_name: 'case.pdf', filename: 'case.md',
+                    failed_pages: [], needs_review_count: 0,
+                    page_details: [{ number: 1, status: 'ok' }, { number: 2, status: 'ok' }],
+                },
+            });
+        }
+        if (url.includes('/image')) return { ok: true, status: 200, blob: async () => ({}) };
+        return ok({});
+    });
+
+    const { state } = frontend.initDoc2MdApp();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+
+    const findBtn = (node, label) => {
+        if (node.tagName === 'BUTTON' && node.textContent && node.textContent.startsWith(label)) return node;
+        for (const c of node.children || []) { const f = findBtn(c, label); if (f) return f; }
+        return null;
+    };
+    // Open job: first page 1 load is delayed.
+    await findBtn(get('history-list').children[0], 'Review').click();
+    await new Promise(setImmediate);
+    assert.equal(page1Fetches, 1);
+
+    // Trigger re-run while initial page 1 load is still pending.
+    await get('btn-rerun-page').click();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    assert.equal(get('review-md-raw').textContent, 'REPAIRED PAGE ONE');
+
+    // Release delayed pre-rerun page 1 response: must be ignored and never cached.
+    releaseStalePage1({
+        ok: true, status: 200,
+        json: async () => ({ markdown: 'OLD PAGE ONE', detail: { number: 1, status: 'ok' }, rerun_available: true }),
+    });
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    assert.equal(get('review-md-raw').textContent, 'REPAIRED PAGE ONE');
+
+    // Navigate away and back: repaired text must remain cached and displayed.
+    await get('btn-page-next').click();
+    await new Promise(setImmediate);
+    await get('btn-page-prev').click();
+    await new Promise(setImmediate);
+    assert.equal(get('review-md-raw').textContent, 'REPAIRED PAGE ONE');
+    for (const val of state.review.mdCache.values()) {
+        assert.notEqual(val.markdown, 'OLD PAGE ONE');
+    }
+});
+
+test('delayed page response never overwrites recovery instruction after failed re-run', async () => {
+    const jobId = '5'.repeat(32);
+    const recoveryMsg = 'Could not replace output file; recovery is pending and will retry on restart.';
+    let releaseStalePage1;
+    const stalePage1Promise = new Promise(resolve => { releaseStalePage1 = resolve; });
+
+    const { get } = makeMockEnv(async (url) => {
+        const ok = obj => ({ ok: true, status: 200, json: async () => obj });
+        if (url === '/api/status') return ok({ status: 'online', features: { rerun_page: true } });
+        if (url === '/api/config') return ok({ local_base_url: 'http://127.0.0.1:11434/v1', local_model: '', local_acknowledged: false, retention_days: 7, input_roots: [] });
+        if (url === '/api/about') return ok({ version: '3.2.0a2', licences: [] });
+        if (url === '/api/jobs') return ok([{
+            job_id: jobId, status: 'done', input_name: 'case.pdf', filename: 'case.md', needs_review_count: 0,
+        }]);
+        if (url === `/api/jobs/${jobId}/pages`) return ok({
+            job_id: jobId, filename: 'case.pdf', status: 'done', total_pages: 1,
+            has_source_preview: true, rerun_available: true,
+            page_details: [{ number: 1, status: 'ok' }],
+        });
+        if (url.startsWith(`/api/jobs/${jobId}/pages?page=1`)) return stalePage1Promise;
+        if (url === `/api/jobs/${jobId}/page/1/rerun`) {
+            return { ok: false, status: 500, json: async () => ({ error: recoveryMsg, recovery_pending: true }) };
+        }
+        if (url === `/api/convert/status/${jobId}`) {
+            return ok({ job_id: jobId, status: 'error', recovery_pending: true, error: recoveryMsg });
+        }
+        return ok({});
+    });
+
+    const { state } = frontend.initDoc2MdApp();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+
+    const findBtn = (node, label) => {
+        if (node.tagName === 'BUTTON' && node.textContent && node.textContent.startsWith(label)) return node;
+        for (const c of node.children || []) { const f = findBtn(c, label); if (f) return f; }
+        return null;
+    };
+    await findBtn(get('history-list').children[0], 'Review').click();
+    await new Promise(setImmediate);
+
+    await get('btn-rerun-page').click();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    assert.match(get('review-md-raw').textContent, /restart/i);
+    assert.ok(get('btn-rerun-page').classList.contains('hidden'));
+
+    // Release delayed page 1 response: must NOT overwrite recovery instruction or re-enable re-run.
+    releaseStalePage1({
+        ok: true, status: 200,
+        json: async () => ({ markdown: 'STALE PAGE ONE', detail: { number: 1, status: 'ok' }, rerun_available: true }),
+    });
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    assert.match(get('review-md-raw').textContent, /restart/i);
+    assert.notEqual(get('review-md-raw').textContent, 'STALE PAGE ONE');
+    assert.equal(state.review.mdCache.size, 0);
+    assert.ok(get('btn-rerun-page').classList.contains('hidden'));
+});
+
+test('delayed chunk response at older offset never overwrites newer offset chunk', async () => {
+    const jobId = '6'.repeat(32);
+    let releaseOffset0;
+    const offset0Promise = new Promise(resolve => { releaseOffset0 = resolve; });
+
+    const { get } = makeMockEnv(async (url) => {
+        const ok = obj => ({ ok: true, status: 200, json: async () => obj });
+        if (url === '/api/status') return ok({ status: 'online', features: { rerun_page: true } });
+        if (url === '/api/config') return ok({ local_base_url: 'http://127.0.0.1:11434/v1', local_model: '', local_acknowledged: false, retention_days: 7, input_roots: [] });
+        if (url === '/api/about') return ok({ version: '3.2.0a2', licences: [] });
+        if (url === '/api/jobs') return ok([{
+            job_id: jobId, status: 'done', input_name: 'notes.txt', filename: 'notes.md', needs_review_count: 0,
+        }]);
+        if (url === `/api/jobs/${jobId}/pages`) return ok({
+            job_id: jobId, filename: 'notes.txt', status: 'done', total_pages: 1,
+            has_source_preview: false, rerun_available: false,
+            page_details: [{ number: 1, status: 'ok' }],
+        });
+        if (url === `/api/jobs/${jobId}/pages?page=1&offset=0`) return offset0Promise;
+        if (url === `/api/jobs/${jobId}/pages?page=1&offset=60000`) {
+            return ok({
+                markdown: 'CHUNK ONE AT 60000',
+                detail: { number: 1, status: 'ok' },
+                offset: 60000,
+                next_offset: null,
+                total_chars: 80000,
+                rerun_available: false,
+            });
+        }
+        return ok({});
+    });
+
+    const { state } = frontend.initDoc2MdApp();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+
+    const findBtn = (node, label) => {
+        if (node.tagName === 'BUTTON' && node.textContent && node.textContent.startsWith(label)) return node;
+        for (const c of node.children || []) { const f = findBtn(c, label); if (f) return f; }
+        return null;
+    };
+    await findBtn(get('history-list').children[0], 'Review').click();
+    await new Promise(setImmediate);
+
+    // Advance chunk to offset 60000 while offset 0 is still in flight.
+    state.review.nextOffset = 60000;
+    await get('btn-chunk-next').click();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    assert.equal(get('review-md-raw').textContent, 'CHUNK ONE AT 60000');
+
+    // Release delayed offset 0 response: must be ignored and not cached.
+    releaseOffset0({
+        ok: true, status: 200,
+        json: async () => ({
+            markdown: 'STALE CHUNK ZERO',
+            detail: { number: 1, status: 'ok' },
+            offset: 0,
+            next_offset: 60000,
+            total_chars: 80000,
+            rerun_available: false,
+        }),
+    });
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    assert.equal(get('review-md-raw').textContent, 'CHUNK ONE AT 60000');
+    for (const val of state.review.mdCache.values()) {
+        assert.notEqual(val.markdown, 'STALE CHUNK ZERO');
+    }
+});
