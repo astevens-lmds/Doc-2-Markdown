@@ -411,6 +411,7 @@ def _inspect_open_pdf(path: Path, copy: Path, fingerprint: _Fingerprint) -> Insp
                     images=len(page.get_images()),
                     kind=tr.kind,
                     triage=tr.triage,
+                    scan_table=tr.kind in ("scan", "faint") and "table_grid" in tr.reasons,
                 ))
             pages = tuple(page_infos)
             metadata = {k: v for k, v in (doc.metadata or {}).items() if v}

@@ -1,6 +1,7 @@
 """Audit a page in its worker. Only small counts and review findings survive the window."""
 from __future__ import annotations
 
+import html
 import re
 import unicodedata
 from collections import Counter
@@ -9,6 +10,17 @@ from dataclasses import dataclass
 
 
 LOSS_THRESHOLD = 0.02
+# Base-14 PDF fonts can map a bullet to a middle dot. Keep decimal middle dots.
+_BULLET = re.compile(r"(?m)^[ \t]*(?:[•●○◦▪▫■□‣⁃∙]|·(?=\s))")
+_NUMERIC_PAIR = re.compile(r"(?=(\d[$/.%]|[$/.%]\d))")
+_PROTECTED_MARGIN = re.compile(
+    r"\b(?:patient|date|d\.?\s*o\.?\s*[bs]|m\.?\s*r\.?\s*n|medical record)(?![a-z])"
+    r"|confidential|protective[\s‐‑–—-]*order|attorneys?['’]?\s+eyes\s+only"
+    r"|\d{4}|\d{1,2}\s*[/.-]\s*\d{1,2}"
+    r"|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[\s.,/-]+\d"
+    r"|\d(?:st|nd|rd|th)?[\s.,/-]+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)",
+    re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -79,11 +91,18 @@ def audit_window(ctx, output, ocr, check_cancel):
 def audit_page(p, source, lines, ctx):
     # Reading order can change across columns or table rows. Count multiplicity
     # rather than charging a whole moved block as missing.
+    source = _BULLET.sub("", source)
+    markdown = html.unescape(p.text)
     expected = Counter(normalize(source))
-    missing = expected - Counter(normalize(p.text))
-    p.audit = dict(source_chars=expected.total(), lost_chars=missing.total(), reasons=[],
-                   pleading_numbers_removed=0, running_lines_removed=0, bates=[])
-    p.audit["bates"] = labels(source, ctx.bates_prefix)
+    missing = expected - Counter(normalize(markdown))
+    digits = sum(count for char, count in missing.items() if char.isdigit())
+    p.audit = dict(source_chars=expected.total(), lost_chars=missing.total(), lost_digits=digits,
+                   reasons=[], reason_codes=[], pleading_numbers_removed=0, running_lines_removed=0)
+    if digits == 1:
+        # Compare actual neighbors before whitespace normalization joins lines.
+        pairs = Counter(_NUMERIC_PAIR.findall(source)) - Counter(_NUMERIC_PAIR.findall(markdown))
+        if any(missing[c] for pair in pairs for c in pair if c.isdigit()):
+            p.audit["_numeric_loss"] = True
     if p.status == "failed":
         p.audit["reasons"].append("OCR or extraction failed")
     if p.fallback:
@@ -99,9 +118,10 @@ def audit_page(p, source, lines, ctx):
         else:
             cells = noisy_cells(p.text)
             if cells:
+                p.audit["reason_codes"].append("ocr_numeric_cells")
                 p.audit["reasons"].append("Unexpected OCR characters in numeric table cells: " + ", ".join(cells))
     if p.number in ctx.untrusted:
-        p.audit["reason_codes"] = ["broken_font", "untrusted_digits"]
+        p.audit["reason_codes"].extend(["broken_font", "untrusted_digits"])
         p.audit["reasons"].append("Unreliable PDF digit mapping. Check the OCR numbers against the original.")
     if p.engine == "docling" and p.text and not source.strip():
         p.audit["reasons"].append("Source text unavailable for comparison")
@@ -112,6 +132,12 @@ def finish_audit(audit):
     audit["lost_ratio"] = ratio
     if ratio >= LOSS_THRESHOLD:
         audit["reasons"].append(f"About {ratio:.0%} of this page's text did not make it into the Markdown")
+    numeric_loss = audit.pop("_numeric_loss", False)
+    if audit["lost_digits"] >= 2 or numeric_loss:
+        audit["reasons"].append("Digits missing from the Markdown. Check numbers against the original.")
+    removed = audit["running_lines_removed"]
+    if removed:
+        audit["reasons"].append(f"{removed} repeated margin line{'s' if removed != 1 else ''} removed")
     audit["needs_review"] = bool(audit["reasons"])
     return audit
 
@@ -121,7 +147,7 @@ def _plain(text):
 
 
 def labels(text, prefix=""):
-    """Use the volume index heuristic, preserving the stamp's separator here."""
+    """Broad matches for protecting margin lines only, never for reporting stamps."""
     from .pdf_engines import _BATES, _NOT_BATES
 
     custom = re.compile(r"(?<![A-Za-z0-9])" + re.escape(prefix) + r"[ _-]?\d+(?!\d)") if prefix else None
@@ -202,18 +228,18 @@ def margin_candidates(page, lines, prefix):
         band = "top" if line.y <= .08 else "bottom" if line.y >= .92 else None
         key = _plain(line.text)
         if (band and key and source_counts[key] == emitted[key] == 1 and not key.startswith("|")
-                and not labels(key, prefix)):
+                and not _PROTECTED_MARGIN.search(key) and not labels(key, prefix)):
             result[key] = band
     return result
 
 
 def repeated_lines(candidates):
-    """Intersect consecutive triples, including runs crossing a checkpoint boundary."""
+    """Keep the first copy in each run, even when a run crosses checkpoints."""
     remove = {}
     for n, lines in candidates.items():
         for key, band in lines.items():
             if all(candidates.get(i, {}).get(key) == band for i in (n + 1, n + 2)):
-                for i in range(n, n + 3):
+                for i in (n + 1, n + 2):
                     remove.setdefault(i, set()).add(key)
     return remove
 
@@ -275,7 +301,7 @@ def finalize(run, windows, audits, sizes, check_cancel):
                 if key in remove.get(n, ()):
                     edits.append((a, b, ""))
                     audits[n]["running_lines_removed"] += 1
-                    audits[n]["source_chars"] -= len(normalize(key))
+                    audits[n]["source_chars"] -= len(normalize(_BULLET.sub("", key)))
                 elif len(sizes) > 1 and row.startswith("## ") and key in headings[n]:
                     edits.append((a, a + 2, "#" * levels(headings[n][key])))
             if edits:

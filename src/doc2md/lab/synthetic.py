@@ -416,7 +416,7 @@ def build_running_pdf(path, pages=4):
             page.insert_text((72, 156), "Keep this repeated body line.", fontsize=12)
             page.insert_text((72, 205), f"Encounter number {n}.", fontsize=12)
             page.insert_text((72, 740), "Confidential copy", fontsize=10)
-            page.insert_text((72, 765), "LMDS-000123    ABC 0001234", fontsize=10)
+            page.insert_text((72, 765), f"LMDS-{122 + n:06d}", fontsize=10)
         doc.save(path)
 
 

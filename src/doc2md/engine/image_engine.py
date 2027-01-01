@@ -55,7 +55,7 @@ def classify_image_triage(path: str, pages: list[int], check_cancel=lambda: None
                 finally:
                     if fixed is not img:
                         fixed.close()
-                out[num] = (tr.kind, tr.triage, (float(w), float(h)))
+                out[num] = (tr.kind, tr.triage, (float(w), float(h)), tr.reasons)
                 page_done(num)
     except CorruptDocument:
         raise
@@ -75,9 +75,10 @@ def inspect_image(path, source_info: SourceInfo) -> InspectReport:
     pages = []
     dims = {}
     for idx in range(1, count + 1):
-        kind, tc, wh = triaged[idx]
+        kind, tc, wh, reasons = triaged[idx]
         dims[idx] = wh
-        pages.append(PageInfo(number=idx, chars=0, images=1, kind=kind, triage=tc))
+        pages.append(PageInfo(number=idx, chars=0, images=1, kind=kind, triage=tc,
+                              scan_table="table_grid" in reasons))
     warnings = []
     mixed = detect_mixed_orientations(dims)
     if mixed:

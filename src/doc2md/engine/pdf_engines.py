@@ -57,7 +57,9 @@ _BATES = re.compile(r"(?<![A-Za-z0-9])((?:[A-Z]|[A-Z][A-Z0-9]{0,10}[A-Z])(?:[_-]
                     r"[ _-]?(\d{5,10})(?![0-9])")
 _NOT_BATES = {"MRN", "DOB", "PAGE", "PG", "ZIP", "FAX", "TEL", "PHONE", "ACCT", "ACCOUNT", "ID", "NPI", "DEA",
               "SSN", "CLAIM", "CASE", "INV", "INVOICE", "PO", "REF", "ICD", "CPT", "NDC", "RX", "LOT", "NO",
-              "DATE", "TIME", "ORDER", "VISIT", "ENC", "FIN", "CSN", "HAR", "EXT"}
+              "DATE", "TIME", "ORDER", "VISIT", "ENC", "FIN", "CSN", "HAR", "EXT", "ACCESSION"}
+_RECORD_PREFIX = re.compile(r"\b(?:accession(?:\s+(?:no\.?|number))?|mrn|dob|npi|acct)[\s:#-]*$", re.I)
+_RANGE_JOIN = re.compile(r"\s*(?:through|to|[-–—])\s*", re.I)
 
 
 def find_bates(text: str):
@@ -71,7 +73,14 @@ def find_bates(text: str):
     for region in (lines[-6:], lines[:4]):
         found = None
         for line in region:
-            for match in _BATES.finditer(line.replace("*", "").replace("`", "")):
+            line = line.replace("*", "").replace("`", "")
+            matches = list(_BATES.finditer(line))
+            # Short pages may put a body citation inside both search regions.
+            if any(_RANGE_JOIN.fullmatch(line[a.end():b.start()]) for a, b in zip(matches, matches[1:])):
+                continue
+            for match in matches:
+                if _RECORD_PREFIX.search(line[:match.start()]):
+                    continue
                 parts = re.split(r"[_-]", match.group(1).upper())
                 if not any(part in _NOT_BATES for part in parts):
                     found = match.group(1) + match.group(0)[len(match.group(1)):].strip(" ")

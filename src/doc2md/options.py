@@ -45,7 +45,7 @@ class ConvertOptions:
     ``include_metadata`` Prepend YAML front matter (title, pages, source...).
     ``wrap_xml``       Wrap the output in ``<document name="...">``.
     ``keep_pleading_numbers`` Preserve a full column of margin numbers.
-    ``strip_repeated_headers_footers`` Remove repeated margin lines except Bates stamps.
+    ``strip_repeated_headers_footers`` Remove later copies of unprotected repeated margin lines.
     ``bates_prefix``   Additional literal prefix for stamps ending in digits.
     ``ai``             Optional :class:`AiOptions`.
     ``checkpoint_store`` Caller-owned AI checkpoint store (``load``/``save``,

@@ -185,6 +185,7 @@ class Markdown(Model):
 class TrustSummary(Model):
     source_chars: int
     lost_chars: int
+    lost_digits: int = 0
     lost_ratio: float
     pages_with_loss: int
     pleading_numbers_removed: int
@@ -198,6 +199,7 @@ class PageDetail(Model):
     status: str
     source_chars: int
     lost_chars: int
+    lost_digits: int = 0
     lost_ratio: float
     pleading_numbers_removed: int
     running_lines_removed: int

@@ -424,6 +424,26 @@ def triage_pil_image(image) -> PageTriage:
         scale = 800.0 / max_side
         gray = gray.resize((max(1, int(w * scale)), max(1, int(h * scale))))
     arr = np.asarray(gray, dtype=np.uint8)
+    return _triage_raster(arr, orientation)
+
+
+def _has_raster_grid(gray) -> bool:
+    """Estimate table work from the existing thumbnail, without changing OCR routing."""
+    import cv2
+    import numpy as np
+
+    def rules(ink, fraction):
+        # Allow a few pixels of skew, then keep long unbroken strokes only.
+        bands = cv2.dilate(ink, np.ones((5, 1), np.uint8))
+        kernel = np.ones((1, max(1, int(ink.shape[1] * fraction))), np.uint8)
+        rows = cv2.morphologyEx(bands, cv2.MORPH_OPEN, kernel).any(axis=1)
+        return np.count_nonzero(np.diff(rows.astype(np.int8), prepend=0) == 1)
+
+    ink = (gray < 160).astype(np.uint8)
+    return rules(ink, .45) >= 4 and rules(ink.T, .20) >= 3
+
+
+def _triage_raster(arr, orientation: str) -> PageTriage:
     is_blank, is_faint, low_contrast, skew_deg, noisy, handwriting = _analyze_grayscale(arr)
     if is_blank:
         return PageTriage(kind="blank", triage=BLANK, orientation=orientation)
@@ -438,17 +458,19 @@ def triage_pil_image(image) -> PageTriage:
         reasons.append("noisy_fax")
     if handwriting:
         reasons.append("handwriting_heavy")
+    # A grid adds processing time, but does not imply poor scan quality.
+    grid = ("table_grid",) if _has_raster_grid(arr) else ()
     if reasons:
         return PageTriage(
             kind="faint" if is_faint else "scan",
             triage=SCAN_HARD,
-            reasons=tuple(reasons),
+            reasons=tuple(reasons) + grid,
             skew_deg=skew_deg,
             low_contrast=low_contrast,
             noisy=noisy,
             orientation=orientation,
         )
-    return PageTriage(kind="scan", triage=SCAN_STANDARD, orientation=orientation)
+    return PageTriage(kind="scan", triage=SCAN_STANDARD, orientation=orientation, reasons=grid)
 
 
 def triage_pdf_page(page, fitz_mod=None) -> PageTriage:
@@ -519,28 +541,4 @@ def _triage_raster_pdf_page(page, fitz_mod, orientation: str) -> PageTriage:
     if pix.is_unicolor and pix.pixel(0, 0) == (255,):
         return PageTriage(kind="blank", triage=BLANK, orientation=orientation)
     arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
-    is_blank, is_faint, low_contrast, skew_deg, noisy, handwriting = _analyze_grayscale(arr)
-    if is_blank:
-        return PageTriage(kind="blank", triage=BLANK, orientation=orientation)
-    reasons = []
-    if is_faint:
-        reasons.append("faint")
-    if low_contrast and not is_faint:
-        reasons.append("low_contrast")
-    if abs(skew_deg) >= 2.0:
-        reasons.append("skewed")
-    if noisy:
-        reasons.append("noisy_fax")
-    if handwriting:
-        reasons.append("handwriting_heavy")
-    if reasons:
-        return PageTriage(
-            kind="faint" if is_faint else "scan",
-            triage=SCAN_HARD,
-            reasons=tuple(reasons),
-            skew_deg=skew_deg,
-            low_contrast=low_contrast,
-            noisy=noisy,
-            orientation=orientation,
-        )
-    return PageTriage(kind="scan", triage=SCAN_STANDARD, orientation=orientation)
+    return _triage_raster(arr, orientation)

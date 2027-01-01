@@ -529,6 +529,7 @@ def test_default_workers_fit_memory(monkeypatch):
     import psutil
     from doc2md.engine import slots
     monkeypatch.delenv("DOC2MD_PAGE_WORKERS", raising=False)
+    monkeypatch.delenv("DOC2MD_MEMORY_GB", raising=False)
     monkeypatch.setattr(slots.os, "cpu_count", lambda: 10)
     for gigabytes, expected in ((16, 4), (24, 6), (64, 8), (4, 1)):
         monkeypatch.setattr(psutil, "virtual_memory", lambda g=gigabytes: types.SimpleNamespace(total=g << 30))

@@ -267,15 +267,15 @@ test('review header matches queue status and zoom has a single Fit control', asy
             ok: true,
             json: async () => ({
                 job_id: jobId, filename: 'redacted.pdf', status: 'done', total_pages: 1,
-                trust_summary: { lost_chars: 12, first_bates: 'LMDS-000123', last_bates: 'ABC 0001234' },
+                trust_summary: { lost_chars: 12, first_bates: 'LMDS-000123', last_bates: 'LMDS-000123' },
                 has_source_preview: true, accounting: '1 pages: ok 1, blank 0, failed 0, skipped 0',
                 screen_findings: { warning_count: 1, summary: { POSSIBLE_FAILED_REDACTION: [1] }, warnings: [{ code: 'POSSIBLE_FAILED_REDACTION', page: 1 }] },
-                page_details: [{ number: 1, status: 'ok', needs_review: true, reasons: ['Possible failed redaction'] }],
+                page_details: [{ number: 1, status: 'ok', needs_review: true, reasons: ['Possible failed redaction'], reason_codes: ['ocr_numeric_cells'] }],
             }),
         };
         if (url.startsWith(`/api/jobs/${jobId}/pages?page=1`)) return {
             ok: true,
-            json: async () => ({ markdown: '[[PAGE_START: 1]]\n\nSynthetic text', detail: { number: 1, status: 'ok', needs_review: true, bates: ['LMDS-000123', 'ABC 0001234'] } }),
+            json: async () => ({ markdown: '[[PAGE_START: 1]]\n\nSynthetic text', detail: { number: 1, status: 'ok', needs_review: true, bates: ['LMDS-000123'] } }),
         };
         if (url.startsWith(`/api/jobs/${jobId}/page/1/image`)) return { ok: true, blob: async () => ({}) };
         if (url === `/api/jobs/${jobId}/page/1/rerun`) {
@@ -322,8 +322,10 @@ test('review header matches queue status and zoom has a single Fit control', asy
     assert.equal(get('review-status-pill').textContent, 'Needs review');
 
     assert.match(get('review-accounting').textContent, /12 missing characters/);
-    assert.match(get('review-accounting').textContent, /LMDS-000123 – ABC 0001234/);
-    assert.deepEqual(get('review-page-badges').children.map(el => el.textContent), ['LMDS-000123', 'ABC 0001234']);
+    assert.match(get('review-accounting').textContent, /Bates LMDS-000123/);
+    assert.deepEqual(get('review-page-badges').children.map(el => el.textContent), ['LMDS-000123']);
+    assert.match(get('review-ocr-banner').textContent, /unreliable on 1 page\./);
+    assert.ok(!get('review-ocr-banner').classList.contains('hidden'));
 
     // Re-running a page refreshes the header pill to Partial when status becomes partial
     get('rerun-mode').value = 'auto';
@@ -333,6 +335,7 @@ test('review header matches queue status and zoom has a single Fit control', asy
     assert.equal(rerunCalled, 1);
     assert.equal(get('review-status-pill').textContent, 'Partial · .partial.md');
     assert.match(get('review-accounting').textContent, /failed 1/);
+    assert.ok(get('review-ocr-banner').classList.contains('hidden'));
 });
 
 test('forced click on hidden Re-run sends no request when the feature is off', async () => {

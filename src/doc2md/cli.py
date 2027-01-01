@@ -52,7 +52,8 @@ def _add_conversion_options(parser):
     group.add_argument("--tika", action="store_true", help="Use a local Apache Tika server (needs Java)")
     group.add_argument("--keep-pleading-numbers", action="store_true", help="Keep pleading-paper line numbers")
     group.add_argument("--strip-repeated-headers-footers", action="store_true",
-                       help="Strip repeated margin lines on 3+ consecutive pages, except Bates labels")
+                       help="Keep the first copy on 3+ consecutive pages. Protect dates, patient identifiers, "
+                            "confidentiality and protective order notices, and Bates labels. Flag removals for review.")
     group.add_argument("--bates-prefix", type=_bates_prefix, default="", help="Also protect this literal prefix followed by digits")
     group.add_argument("--no-headers", action="store_true", help="Do not infer headings from font sizes")
     group.add_argument("--no-metadata", action="store_true", help="Omit the YAML front matter")

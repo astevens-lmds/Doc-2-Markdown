@@ -1281,6 +1281,12 @@ function initDoc2MdApp() {
         $('btn-review-volumes').classList.toggle('hidden', !(job.volumes && job.volumes.length));
         $('btn-review-finder').classList.toggle('hidden', !state.features.reveal_in_finder);
         renderRedactionBanner(statusInput.screen_findings);
+        const noisyPages = details.filter(p => p.reason_codes?.includes('ocr_numeric_cells')).length;
+        const ocrBanner = $('review-ocr-banner');
+        ocrBanner.classList.toggle('hidden', !noisyPages);
+        ocrBanner.textContent = noisyPages
+            ? `OCR numeric table cells may be unreliable on ${noisyPages} page${noisyPages === 1 ? '' : 's'}. Check the original. Values were left unchanged.`
+            : '';
         $('review-filter-all').textContent = `All pages (${meta.total_pages || details.length || 1})`;
         $('review-filter-needs').textContent = `Needs review (${needsCount})`;
         $('review-filter-needs').disabled = needsCount === 0;
@@ -1313,6 +1319,7 @@ function initDoc2MdApp() {
         $('review-md-raw').textContent = '';
         $('review-md-skeleton').classList.remove('hidden');
         $('review-redaction-banner').classList.add('hidden');
+        $('review-ocr-banner').classList.add('hidden');
 
         try {
             const meta = await (await api('/api/jobs/' + encodeURIComponent(jobId) + '/pages')).json();

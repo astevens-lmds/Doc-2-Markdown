@@ -9,11 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [3.3.0a1] - 2027-01-01 — Page review and legal records
 
-- Compare each page with its source text or raw OCR. Report losses, intentional removals and Bates ranges in CLI JSON, MCP jobs and web review. Flag losses of at least 2%.
-- Route unreliable PDF digit mappings to local OCR. Flag unexpected characters in numeric OCR table cells without guessing corrections.
-- Remove verified pleading line numbers by default. Add controls to preserve them and to strip repeated headers and footers while protecting Bates labels. Run these edits before page assembly.
+- Compare each page with its source text or raw OCR, accounting for list bullets and HTML entities. Report missing characters and digits in CLI JSON, MCP jobs and web review. Flag losses of at least 2%, two missing digits, or a missing digit next to `$`, `/`, `.` or `%`.
+- Use the volume index’s validated Bates series for page labels and document ranges. Exclude accession labels and cited ranges.
+- Route unreliable PDF digit mappings to local OCR. Flag unexpected characters in numeric OCR table cells and show the number of affected pages in web review. Cells are never auto-corrected.
+- Remove verified pleading line numbers by default with an option to retain them. Opt-in margin cleanup keeps the first copy in each run and protects dates, patient identifiers, confidentiality and protective order legends, and possible stamps. Flag each affected page with its removal count before assembly.
 - Rank digital Docling headings by font size when reliable. Retain existing scan and single-size headings.
-- Include concurrent model startup in estimates. Web preflight switches to the single-worker estimate with **Use less memory**. Calibrated on 40- and 300-page synthetic scans on Apple Silicon.
+- Include concurrent model startup and extra time for ruled tables on scanned pages in estimates. Web preflight switches to the single-worker estimate with **Use less memory**. Calibrated on synthetic scans on Apple Silicon.
 
 ## [3.2.0a2] - 2026-12-31 — Phase 3b: per-page triage, preprocessing, Docling as default OCR (alpha)
 

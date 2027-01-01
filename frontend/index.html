@@ -225,7 +225,7 @@
                                 <label class="check-row">
                                     <input type="checkbox" id="opt-strip-running">
                                     <span><strong>Strip repeated headers and footers</strong>
-                                        <small>Remove matching margin lines on three or more consecutive pages. Keep Bates labels.</small></span>
+                                        <small>On three or more consecutive pages, keep the first copy and flag later removals for review. Keep dates, patient identifiers, confidentiality and protective order notices, and Bates labels.</small></span>
                                 </label>
                                 <label class="check-row">
                                     <input type="checkbox" id="opt-low-memory">
@@ -428,6 +428,8 @@
                     <div class="redaction-pages" id="review-redaction-pages"></div>
                 </div>
             </div>
+
+            <div class="advice-banner warning hidden" id="review-ocr-banner" role="status"></div>
 
             <!-- Page filter & pager bar -->
             <div class="review-controls">

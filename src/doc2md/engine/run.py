@@ -57,6 +57,8 @@ RATES = {
 SCALING = 0.62
 STARTUP_S = 3.0
 DOCLING_LOAD_S = 17.0
+# Extra Docling table recognition time per ruled scan (300-page lab vs plain scans).
+SCAN_TABLE_EXTRA_S = 0.85
 
 
 @dataclass
@@ -117,7 +119,7 @@ def fingerprint(options) -> dict:
             "page_range": list(options.page_range) if options.page_range else None}
 
 
-def estimate_seconds(kinds, workers: int = 1, *, docling=None, isolated=False) -> float:
+def estimate_seconds(kinds, workers: int = 1, *, docling=None, isolated=False, scan_tables=0) -> float:
     kinds = list(kinds)
     if docling is None:
         docling = any(k in (DIGITAL_COMPLEX, SCAN_STANDARD, SCAN_HARD, "scan", "faint") for k in kinds)
@@ -128,10 +130,11 @@ def estimate_seconds(kinds, workers: int = 1, *, docling=None, isolated=False) -
     startup = STARTUP_S if workers > 1 else 0.0
     if docling:
         startup = DOCLING_LOAD_S if isolated or workers > 1 else 5.0
+        total += scan_tables * SCAN_TABLE_EXTRA_S
     return total / workers ** SCALING + startup
 
 
-def describe_estimate(kinds, workers: int, *, docling=None, isolated=False) -> str:
+def describe_estimate(kinds, workers: int, *, docling=None, isolated=False, scan_tables=0) -> str:
     counts = {}
     for kind in kinds:
         counts[kind] = counts.get(kind, 0) + 1
@@ -140,7 +143,7 @@ def describe_estimate(kinds, workers: int, *, docling=None, isolated=False) -> s
     scanned = (counts.get("scan", 0) + counts.get("faint", 0)
                + counts.get(SCAN_STANDARD, 0) + counts.get(SCAN_HARD, 0))
     blank = counts.get(BLANK, 0)
-    seconds = estimate_seconds(kinds, workers, docling=docling, isolated=isolated)
+    seconds = estimate_seconds(kinds, workers, docling=docling, isolated=isolated, scan_tables=scan_tables)
     when = f"{seconds / 60:.0f} min" if seconds >= 90 else f"{max(1, round(seconds))} s"
     parts = [f"{text:,} text"]
     if complex_digital:
@@ -572,6 +575,8 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
             "triages": triages,
             "mixed_orientations": mixed_list,
             "untrusted": [n for n, item in found.items() if len(item) > 3 and "broken_font" in item[3]],
+            "scan_tables": [n for n, item in found.items() if len(item) > 3
+                            and item[0] in ("scan", "faint") and "table_grid" in item[3]],
         }
         run.write_json("manifest.json", manifest)
 
@@ -626,6 +631,7 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
         estimated = [SCAN_STANDARD if options.force_ocr and t in (DIGITAL_COMPLEX, DIGITAL_CLEAN) else t
                      for t in page_triages.values()]
         estimate = describe_estimate(estimated, workers, docling=uses_docling,
+                                     scan_tables=sum(page_triages[n] != BLANK for n in manifest.get("scan_tables", ())),
                                      isolated=execution.min_parallel_windows <= 1)
         _emit(progress, 0, total, estimate, "estimate")
 
@@ -688,6 +694,9 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
         warnings.extend(page_warnings.get(number, ()))
     method = _doc_method(actual_engines, statuses)
     bates = consistent_bates(bates, len(selected))
+    # Review, summaries and volume indexes must all use the same validated series.
+    for number, label in bates.items():
+        audits[number]["bates"] = [label]
     return PageSet(
         run=run,
         page_count=page_count,

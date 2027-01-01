@@ -23,6 +23,7 @@ class PageReport:
     needs_review: bool = False
     reasons: list = field(default_factory=list)
     reason_codes: list = field(default_factory=list)
+    lost_digits: int = 0
 
     def review(self):
         return {key: value for key, value in asdict(self).items()
@@ -194,7 +195,7 @@ class ConversionResult:
 
     def trust_summary(self) -> dict:
         totals = {key: sum(getattr(p, key) for p in self.pages)
-                  for key in ("source_chars", "lost_chars", "pleading_numbers_removed", "running_lines_removed")}
+                  for key in ("source_chars", "lost_chars", "lost_digits", "pleading_numbers_removed", "running_lines_removed")}
         labels = [label for page in self.pages for label in page.bates]
         return dict(**totals, lost_ratio=totals["lost_chars"] / max(1, totals["source_chars"]),
                     pages_with_loss=sum(bool(p.lost_chars) for p in self.pages),
@@ -237,6 +238,7 @@ class PageInfo:
     images: int
     kind: str              # legacy coarse kind: text | scan | faint | blank
     triage: str = ""       # digital_clean | digital_complex | scan_standard | scan_hard | blank
+    scan_table: bool = False
 
 
 @dataclass(frozen=True)
@@ -278,7 +280,8 @@ class InspectReport:
                               max_workers=workers if uses_docling else None,
                               workers=None if uses_docling else workers)
         planned_workers = execution.worker_count(windows, docling=uses_docling)
-        timing = dict(docling=uses_docling, isolated=min_parallel_windows <= 1)
+        timing = dict(docling=uses_docling, isolated=min_parallel_windows <= 1,
+                      scan_tables=sum(p.scan_table for p in self.pages))
         counts = {kind: kinds.count(kind) for kind in ("text", "scan", "faint", "blank")}
         scanned = counts["scan"] + counts["faint"]
         return {"pages": len(kinds), "text_pages": counts["text"], "scanned_pages": scanned,
