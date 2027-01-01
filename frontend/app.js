@@ -1758,6 +1758,12 @@ function initDoc2MdApp() {
     });
 
     $('btn-copy-page').addEventListener('click', async () => {
+        // Copy only a page whose load finished; a re-run or navigation clears pagePayload,
+        // and the hidden text may still belong to the previous page.
+        if (!state.review.pagePayload) {
+            showToast('This page is not loaded yet.');
+            return;
+        }
         try {
             await navigator.clipboard.writeText($('review-md-raw').textContent || '');
             showToast(`Copied page ${state.review.pageNum} Markdown.`);
@@ -1912,6 +1918,12 @@ function initDoc2MdApp() {
                         }
                     }
                 }
+            } else if (state.review.open && state.review.jobId === jobId) {
+                // The output is unchanged (e.g. 422), but starting the re-run invalidated the
+                // pending page load: load the page on screen again.
+                state.review.revision += 1;
+                state.review.mdCache.clear();
+                await loadReviewPage(state.review.pageNum, state.review.offset || 0);
             }
         } finally {
             state.review.rerunningJobs.delete(jobId);
