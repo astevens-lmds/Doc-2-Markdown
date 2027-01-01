@@ -42,10 +42,12 @@ rag-local = ["lmds-doc2md[rag]", "sentence-transformers>=2.7"]
 # Tika and Tabula need a Java runtime.
 java = ["tika>=2.6.0", "tabula-py>=2.9.0"]
 web = ["flask>=3.0.0"]
-# The legacy desktop app also needs a Python built with Tk.
-gui = ["tkinterdnd2>=0.3.0"]
+# One-click local app with optional native macOS WKWebView window (pywebview is BSD-3-Clause).
+app = ["flask>=3.0.0", "pywebview>=5.0"]
+# The legacy tkinter desktop app also needs a Python built with Tk.
+gui-legacy = ["tkinterdnd2>=0.3.0"]
 dev = ["pytest>=8", "pyflakes>=3", "jsonschema>=4"]
-all = ["lmds-doc2md[rag,rag-local,java,web,gui]"]
+all = ["lmds-doc2md[rag,rag-local,java,web,app,gui-legacy]"]
 
 [project.scripts]
 doc2md = "doc2md.cli:main"

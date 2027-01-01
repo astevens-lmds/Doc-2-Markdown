@@ -1217,21 +1217,108 @@ def _move_aside(stage, folder):
 
 
 
+_SAFE_HTML_TAGS = frozenset({
+    "p", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6",
+    "strong", "b", "em", "i", "code", "pre", "blockquote",
+    "ul", "ol", "li", "table", "thead", "tbody", "tfoot",
+    "tr", "th", "td", "a", "del", "sup", "sub", "span", "div",
+})
+_DANGEROUS_HTML_TAGS = frozenset({
+    "script", "style", "iframe", "object", "embed", "svg",
+    "math", "noscript", "template", "form", "input", "meta",
+    "link", "base", "audio", "video", "source",
+})
+_EXPORT_HTML_CSP = (
+    "default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; "
+    "script-src 'none'; object-src 'none'; frame-src 'none'; "
+    "connect-src 'none'; base-uri 'none'; form-action 'none'"
+)
+
+
+def _safe_href(href: str) -> str | None:
+    """Allow only http(s), mailto, or same-document #fragment anchors."""
+    from urllib.parse import urlsplit
+    if not isinstance(href, str):
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in href):
+        return None
+    cleaned = href.strip()
+    if not cleaned:
+        return None
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme in ("http", "https"):
+        return cleaned if parsed.netloc else None
+    if scheme == "mailto":
+        return cleaned
+    if scheme == "" and parsed.netloc == "" and cleaned.startswith("#"):
+        return cleaned
+    return None
+
+
+def _render_safe_html_body(markdown_content: str) -> str:
+    """Render Markdown to an inert HTML fragment: raw HTML escaped, images stripped, safe links only."""
+    import markdown as md
+    from bs4 import BeautifulSoup, Comment, Declaration, Doctype, ProcessingInstruction
+
+    parser = md.Markdown(extensions=["tables", "fenced_code"])
+    for name in ("html_block",):
+        if name in parser.preprocessors:
+            parser.preprocessors.deregister(name)
+    for name in ("html",):
+        if name in parser.inlinePatterns:
+            parser.inlinePatterns.deregister(name)
+    raw_html = parser.convert(markdown_content or "")
+
+    soup = BeautifulSoup(raw_html, "html.parser")
+    for node in list(soup.find_all(string=lambda s: isinstance(s, (Comment, ProcessingInstruction, Declaration, Doctype)))):
+        node.extract()
+
+    for tag in list(soup.find_all(True)):
+        name = (tag.name or "").lower()
+        if name == "img":
+            alt = str(tag.attrs.get("alt") or "").strip()
+            tag.replace_with(f"[Image: {alt}]" if alt else "[Image]")
+            continue
+        if name in _DANGEROUS_HTML_TAGS:
+            tag.decompose()
+            continue
+        if name not in _SAFE_HTML_TAGS:
+            tag.unwrap()
+            continue
+        if name == "a":
+            safe = _safe_href(tag.attrs.get("href"))
+            if safe is None:
+                tag.unwrap()
+            else:
+                tag.attrs = {"href": safe, "rel": "noopener noreferrer"}
+        elif name in ("th", "td"):
+            kept = {}
+            for attr in ("colspan", "rowspan"):
+                val = str(tag.attrs.get(attr, "")).strip()
+                if val.isdigit() and int(val) >= 1:
+                    kept[attr] = val
+            tag.attrs = kept
+        else:
+            tag.attrs = {}
+
+    return str(soup)
+
+
 class ExportManager:
     """Handles exporting to different formats."""
 
     @staticmethod
     def to_html(markdown_content, output_path):
-        """Convert markdown to HTML."""
+        """Convert markdown to inert, CSP-protected HTML (no scripts, event handlers, or remote loads)."""
         try:
-            import markdown as md
-            html = md.markdown(markdown_content, extensions=['tables', 'fenced_code'])
+            html_body = _render_safe_html_body(markdown_content)
 
-            # Wrap in basic HTML document
             full_html = f"""<!DOCTYPE html>
 <html>
 <head>
     <meta charset="utf-8">
+    <meta http-equiv="Content-Security-Policy" content="{_EXPORT_HTML_CSP}">
     <title>Converted Document</title>
     <style>
         body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
@@ -1241,11 +1328,10 @@ class ExportManager:
         th {{ background-color: #f5f5f5; }}
         code {{ background-color: #f5f5f5; padding: 2px 6px; border-radius: 3px; }}
         pre {{ background-color: #f5f5f5; padding: 15px; border-radius: 5px; overflow-x: auto; }}
-        img {{ max-width: 100%; height: auto; }}
     </style>
 </head>
 <body>
-{html}
+{html_body}
 </body>
 </html>"""
 

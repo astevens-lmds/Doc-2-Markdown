@@ -3,182 +3,495 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Doc-2-Markdown - macOS Edition</title>
+    <title>Doc-2-Markdown</title>
     <meta name="session-token" content="{{ session_token }}">
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
     <link rel="stylesheet" href="index.css">
 </head>
 <body>
-    <div class="app-container">
-        <!-- Sidebar -->
-        <aside class="sidebar">
-            <div class="logo">
-                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
-                    <polyline points="14 2 14 8 20 8"></polyline>
-                    <line x1="16" y1="13" x2="8" y2="13"></line>
-                    <line x1="16" y1="17" x2="8" y2="17"></line>
-                    <polyline points="10 9 9 9 8 9"></polyline>
-                </svg>
-                <span>Doc-2-Markdown</span>
+    <div class="app-shell">
+        <aside class="sidebar" aria-label="Primary navigation">
+            <div class="brand">
+                <div class="brand-mark" aria-hidden="true">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                        <polyline points="14 2 14 8 20 8"></polyline>
+                        <line x1="16" y1="13" x2="8" y2="13"></line>
+                        <line x1="16" y1="17" x2="8" y2="17"></line>
+                    </svg>
+                </div>
+                <div class="brand-text">
+                    <span class="brand-title">Doc-2-Markdown</span>
+                    <span class="local-pill" title="All conversions happen locally on this Mac with zero external network calls.">
+                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true">
+                            <rect x="3" y="11" width="18" height="11" rx="2"></rect>
+                            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+                        </svg>
+                        Local only
+                    </span>
+                </div>
             </div>
-            
-            <nav class="nav-menu">
-                <a href="#" class="nav-item active" id="nav-convert">Convert</a>
-                <a href="#" class="nav-item" id="nav-settings">Settings</a>
+
+            <nav class="nav-list" role="tablist" aria-label="Sections">
+                <button type="button" class="nav-item active" id="nav-convert" role="tab" aria-selected="true" aria-controls="view-convert">
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                        <polyline points="17 8 12 3 7 8"></polyline>
+                        <line x1="12" y1="3" x2="12" y2="15"></line>
+                    </svg>
+                    <span>Convert</span>
+                    <span class="nav-badge hidden" id="nav-queue-badge" aria-label="Active jobs">0</span>
+                </button>
+                <button type="button" class="nav-item" id="nav-history" role="tab" aria-selected="false" aria-controls="view-history">
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                        <circle cx="12" cy="12" r="10"></circle>
+                        <polyline points="12 6 12 12 16 14"></polyline>
+                    </svg>
+                    <span>History</span>
+                    <span class="nav-badge hidden" id="nav-history-badge" aria-label="Saved jobs">0</span>
+                </button>
+                <button type="button" class="nav-item" id="nav-settings" role="tab" aria-selected="false" aria-controls="view-settings">
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                        <circle cx="12" cy="12" r="3"></circle>
+                        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+                    </svg>
+                    <span>Settings</span>
+                </button>
             </nav>
 
-            <div class="sidebar-bottom">
-                <div class="status-indicator">
-                    <span class="dot outline"></span>
-                    <span id="backend-status">Backend Disconnected</span>
+            <div class="sidebar-footer">
+                <div class="status-row" aria-live="polite">
+                    <span class="status-dot" id="status-dot" aria-hidden="true"></span>
+                    <span id="backend-status">Connecting…</span>
                 </div>
+                <p class="shortcuts-hint">
+                    <kbd>⌘O</kbd> Open · <kbd>⌘V</kbd> Paste path · <kbd>Esc</kbd> Close
+                </p>
             </div>
         </aside>
 
-        <!-- Main Content -->
-        <main class="main-content">
-            <!-- Convert View -->
-            <section id="view-convert" class="view-section active">
-                <header class="view-header">
-                    <h1>Convert Document</h1>
-                    <p>Drag and drop a PDF, Word, or Text file to convert it to Markdown.</p>
+        <main class="workspace" id="workspace">
+            <!-- CONVERT VIEW -->
+            <section id="view-convert" class="view active" role="tabpanel" aria-labelledby="nav-convert">
+                <header class="page-header">
+                    <div>
+                        <h1>Convert Documents</h1>
+                        <p class="subtitle">Convert legal and medical records to clean Markdown on this Mac. Nothing ever leaves your computer.</p>
+                    </div>
                 </header>
 
-                <div class="drop-zone" id="drop-zone">
-                    <div class="drop-zone-icon">
-                        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                            <polyline points="17 8 12 3 7 8"></polyline>
-                            <line x1="12" y1="3" x2="12" y2="15"></line>
+                <!-- Drop Zone -->
+                <div class="drop-zone" id="drop-zone" tabindex="0" role="region" aria-label="Drop files or folders to convert">
+                    <div class="drop-zone-icon" aria-hidden="true">
+                        <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                            <polyline points="14 2 14 8 20 8"></polyline>
+                            <path d="M12 18v-6"></path>
+                            <path d="m9 15 3-3 3 3"></path>
                         </svg>
                     </div>
-                    <h3>Drag & Drop documents here</h3>
-                    <p>or click to browse (multi-select supported)</p>
-                    <input type="file" id="file-input" style="display: none;" accept=".pdf,.docx,.txt,.msg,.eml,.epub,.mobi" multiple>
-                </div>
-
-                <div class="conversion-settings">
-                    <label class="toggle-switch">
-                        <input type="checkbox" id="use-ai-toggle">
-                        <span class="slider"></span>
-                        <span class="label-text">Use AI Enhancement</span>
-                    </label>
-                    <label class="toggle-switch">
-                        <input type="checkbox" id="use-ocr-toggle">
-                        <span class="slider"></span>
-                        <span class="label-text">Force OCR (PDF)</span>
-                    </label>
-                </div>
-
-                <div class="upload-model-row" id="upload-model-row">
-                    <label for="upload-model">AI Model</label>
-                    <select id="upload-model"></select>
-                    <span class="model-cost-badge" id="upload-model-cost"></span>
-                </div>
-                <div class="vision-hint hidden" id="vision-hint">
-                    With AI off, OCR uses local Tesseract. With AI on, the selected vision model receives page images.
-                </div>
-
-                <div class="local-path-row">
-                    <label for="local-path">Or convert a file on this computer by path (large records; no upload)</label>
-                    <div class="local-path-controls">
-                        <input id="local-path" type="text" placeholder="/Volumes/Records/client-records.pdf" autocomplete="off" spellcheck="false">
-                        <button class="btn" id="check-path">Check</button>
-                        <button class="btn btn-primary" id="convert-path">Convert</button>
+                    <h2>Drop files or folders here</h2>
+                    <p class="drop-formats" id="supported-formats-text">PDF, Word (.docx), Email (.msg, .eml), eBook (.epub, .mobi), and Text</p>
+                    <div class="drop-actions">
+                        <button type="button" class="btn btn-primary btn-lg" id="btn-choose-files">Choose files…</button>
+                        <button type="button" class="btn btn-secondary btn-lg" id="btn-choose-folder">Choose folder…</button>
                     </div>
-                    <p class="form-hint" id="path-estimate">Only files inside the allowed folders in Settings.</p>
-                </div>
-                <div class="form-group split-row">
-                    <label for="split-pages">Pages per volume (PDF, 0 = one file)</label>
-                    <input id="split-pages" type="number" min="0" max="100000" step="1" value="0">
+                    <input type="file" id="file-input" class="sr-only" accept=".pdf,.docx,.txt,.msg,.eml,.epub,.mobi" multiple>
+                    <input type="file" id="folder-input" class="sr-only" webkitdirectory directory multiple>
                 </div>
 
-                <p class="form-hint" id="destination">Local conversion on this computer</p>
-                <div class="job-card-header">
-                    <h2>Conversion history</h2>
-                    <button class="btn" id="delete-all-jobs">Delete all finished jobs</button>
+                <!-- Convert on this Mac (allowlisted folders, no upload copy) -->
+                <div class="card path-card">
+                    <div class="path-card-header">
+                        <label for="local-path" class="card-label">Convert a file or folder on this Mac</label>
+                        <span class="path-badge">Best for 1,000–5,000 page records · no upload copy</span>
+                    </div>
+                    <div class="path-input-row">
+                        <input id="local-path" type="text" placeholder="/Volumes/Records/client-records.pdf or folder path" autocomplete="off" spellcheck="false" aria-describedby="path-hint">
+                        <button type="button" class="btn btn-secondary" id="btn-inspect-path">Inspect</button>
+                        <button type="button" class="btn btn-primary" id="btn-convert-path">Convert</button>
+                    </div>
+                    <p class="field-hint" id="path-hint">
+                        Reads directly from folders you allow in <button type="button" class="link-btn" id="link-open-roots">Settings → Allowed folders</button>. Press <kbd>⌘V</kbd> anywhere to paste a path.
+                    </p>
                 </div>
-                <div id="jobs-container"></div>
+
+                <!-- Preflight Card (shown when files or a path are staged) -->
+                <div class="card preflight-card hidden" id="preflight-card" aria-live="polite">
+                    <div class="preflight-header">
+                        <div>
+                            <div class="preflight-title-row">
+                                <h3 id="preflight-title">Ready to convert</h3>
+                                <span class="pill" id="preflight-type-pill"></span>
+                            </div>
+                            <p class="preflight-meta" id="preflight-meta"></p>
+                        </div>
+                        <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-staged" aria-label="Clear selected files">Clear</button>
+                    </div>
+                    <div class="skeleton-bar hidden" id="preflight-skeleton" aria-label="Inspecting document…"></div>
+                    <div class="advice-banner hidden" id="preflight-volume-advice">
+                        <span id="preflight-volume-text"></span>
+                        <button type="button" class="btn btn-secondary btn-sm" id="btn-apply-split">Set 500 pages / volume</button>
+                    </div>
+                    <div class="advice-banner warning hidden" id="preflight-memory-advice">
+                        <span id="preflight-memory-text"></span>
+                        <button type="button" class="btn btn-secondary btn-sm" id="btn-apply-low-mem">Use less memory</button>
+                    </div>
+                    <div class="preflight-footer">
+                        <span class="preflight-count" id="preflight-count"></span>
+                        <button type="button" class="btn btn-primary btn-lg" id="btn-start-conversion">Convert now</button>
+                    </div>
+                </div>
+
+                <!-- Simple Choices: 2 Presets + Collapsible Advanced Drawer -->
+                <div class="presets-section">
+                    <div class="section-label-row">
+                        <span class="section-label">Quality preset</span>
+                        <span class="privacy-note" id="destination-note">Runs locally on this Mac</span>
+                    </div>
+                    <div class="preset-grid" role="group" aria-label="Conversion presets">
+                        <button type="button" class="preset-card active" id="preset-fast" data-preset="fast" aria-pressed="true">
+                            <div class="preset-header">
+                                <span class="preset-name">Fast</span>
+                                <span class="preset-tag">Default</span>
+                            </div>
+                            <p class="preset-desc">Uses the existing text layer and runs local OCR only on scanned pages.</p>
+                        </button>
+                        <button type="button" class="preset-card" id="preset-accurate" data-preset="accurate" aria-pressed="false">
+                            <div class="preset-header">
+                                <span class="preset-name">Accurate</span>
+                                <span class="preset-tag">Force OCR</span>
+                            </div>
+                            <p class="preset-desc">Runs local OCR on every PDF page for faxes, poor text layers, and mixed scans.</p>
+                        </button>
+                    </div>
+
+                    <div class="advanced-wrapper">
+                        <button type="button" class="advanced-toggle" id="btn-advanced-toggle" aria-expanded="false" aria-controls="advanced-drawer">
+                            <svg class="chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                                <polyline points="9 18 15 12 9 6"></polyline>
+                            </svg>
+                            <span>Advanced options</span>
+                            <span class="advanced-summary" id="advanced-summary"></span>
+                        </button>
+
+                        <div class="advanced-drawer hidden" id="advanced-drawer">
+                            <div class="advanced-grid">
+                                <div class="field">
+                                    <label for="output-format">Output format</label>
+                                    <select id="output-format">
+                                        <option value="markdown">Markdown (.md)</option>
+                                        <option value="txt">Plain text (.txt)</option>
+                                        <option value="docx">Word document (.docx)</option>
+                                    </select>
+                                </div>
+
+                                <div class="field">
+                                    <label for="split-pages">Pages per volume (PDF)</label>
+                                    <div class="split-input-group">
+                                        <input id="split-pages" type="number" min="0" max="100000" step="1" value="0" aria-describedby="split-hint">
+                                        <button type="button" class="chip-btn" data-split="0">One file</button>
+                                        <button type="button" class="chip-btn" data-split="250">250</button>
+                                        <button type="button" class="chip-btn" data-split="500">500</button>
+                                    </div>
+                                    <span class="field-hint" id="split-hint">0 keeps everything in one file; 500 is ideal for records over 1,000 pages.</span>
+                                </div>
+
+                                <div class="field">
+                                    <label for="page-start">Page range (PDF, optional)</label>
+                                    <div class="range-group">
+                                        <input id="page-start" type="number" min="1" step="1" placeholder="From" aria-label="Start page">
+                                        <span class="range-sep" aria-hidden="true">–</span>
+                                        <input id="page-end" type="number" min="1" step="1" placeholder="To" aria-label="End page">
+                                    </div>
+                                    <span class="field-hint">Leave blank to convert all pages.</span>
+                                </div>
+                            </div>
+
+                            <div class="advanced-checks">
+                                <label class="check-row">
+                                    <input type="checkbox" id="opt-force-ocr">
+                                    <span>
+                                        <strong>Force OCR on every page</strong>
+                                        <small>Re-reads PDF pages as images even if an embedded text layer exists.</small>
+                                    </span>
+                                </label>
+
+                                <label class="check-row">
+                                    <input type="checkbox" id="opt-low-memory">
+                                    <span>
+                                        <strong>Use less memory</strong>
+                                        <small>Uses fewer background workers at once. Helpful on 16 GB Macs or when running large scans alongside other apps.</small>
+                                    </span>
+                                </label>
+
+                                <label class="check-row">
+                                    <input type="checkbox" id="opt-local-ai">
+                                    <span>
+                                        <strong>Use local AI cleanup (Ollama / LM Studio)</strong>
+                                        <small id="local-ai-status-text">Configure a loopback local model in Settings to enable optional AI formatting.</small>
+                                    </span>
+                                </label>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Batch Queue -->
+                <div class="queue-section">
+                    <div class="section-header">
+                        <div>
+                            <h2>Batch Queue</h2>
+                            <p class="section-sub" id="queue-summary">No active conversions</p>
+                        </div>
+                        <div class="section-actions">
+                            <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-download-all-zip">Download all (.zip)</button>
+                        </div>
+                    </div>
+                    <div class="advice-banner warning hidden" id="queue-missing-banner" role="alert">
+                        <span id="queue-missing-text"></span>
+                        <button type="button" class="btn btn-ghost btn-xs" id="btn-dismiss-missing" aria-label="Dismiss notice">Dismiss</button>
+                    </div>
+                    <div id="queue-list" class="job-list" aria-live="polite"></div>
+                    <div class="empty-state" id="queue-empty">
+                        <p>Drop a PDF, Word file, email, or folder above to get started.</p>
+                        <p class="empty-sub">Files process sequentially through the shared worker budget so your Mac stays responsive.</p>
+                    </div>
+                </div>
             </section>
 
-            <!-- Settings View -->
-            <section id="view-settings" class="view-section">
-                <header class="view-header">
-                    <h1>Configuration</h1>
-                    <p>Configure optional AI processing. Leave AI off for standard conversion.</p>
+            <!-- HISTORY VIEW -->
+            <section id="view-history" class="view" role="tabpanel" aria-labelledby="nav-history">
+                <header class="page-header">
+                    <div>
+                        <h1>History</h1>
+                        <p class="subtitle" id="history-retention-note">Recent conversions stored privately on this Mac.</p>
+                    </div>
+                    <button type="button" class="btn btn-danger-outline btn-sm" id="btn-delete-all-jobs">Delete all finished</button>
                 </header>
 
-                <div class="settings-form" id="settings-form">
-                    <div class="form-group">
-                        <label>Default Provider</label>
-                        <select id="setting-provider">
-                            <option value="local">Local (OpenAI-compatible)</option>
-                            {% if cloud %}
-                            <option value="datalab">DataLabs OCR API (High-End)</option>
-                            <option value="openrouter">OpenRouter</option>
-                            <option value="openai">OpenAI</option>
-                            <option value="anthropic">Anthropic</option>
-                            <option value="google">Google Gemini</option>
-                            {% endif %}
-                        </select>
+                <div class="history-toolbar">
+                    <input type="search" id="history-search" placeholder="Search by file name…" aria-label="Search history">
+                    <div class="filter-pills" role="group" aria-label="Filter history by status">
+                        <button type="button" class="filter-pill active" data-filter="all">All</button>
+                        <button type="button" class="filter-pill" data-filter="done">Done</button>
+                        <button type="button" class="filter-pill" data-filter="review">Partial / Review</button>
+                        <button type="button" class="filter-pill" data-filter="failed">Failed / Paused</button>
                     </div>
-                    <div class="form-group">
-                        <label for="local-url">Local API base URL</label>
-                        <input id="local-url" type="text" placeholder="http://127.0.0.1:11434/v1">
-                        <label for="local-model">Installed model ID</label>
-                        <input id="local-model" type="text" placeholder="Enter the exact ID from your local server">
-                        <label><input type="checkbox" id="local-vision"> This model accepts images</label>
-                        <label><input type="checkbox" id="local-acknowledged"> I have verified that this endpoint runs models on this computer with remote forwarding disabled.</label>
-                        <p class="form-hint">Required for local AI. A loopback proxy or tunnel can send documents off this computer undetected. Never use one.</p>
+                </div>
+
+                <div id="history-list" class="job-list"></div>
+                <div class="empty-state hidden" id="history-empty">
+                    <p>No saved conversions match your filter.</p>
+                    <p class="empty-sub">Completed jobs remain here until they expire or you delete them.</p>
+                </div>
+            </section>
+
+            <!-- SETTINGS VIEW -->
+            <section id="view-settings" class="view" role="tabpanel" aria-labelledby="nav-settings">
+                <header class="page-header">
+                    <div>
+                        <h1>Settings</h1>
+                        <p class="subtitle">All settings stay on this Mac. Cloud providers are disabled in this app.</p>
                     </div>
-                    {% if cloud %}
-                    <div class="form-group" id="group-datalab">
-                        <label>DataLabs API Key</label>
-                        <input type="password" id="setting-key-datalab" placeholder="datalabs-...">
+                </header>
+
+                <div class="settings-stack">
+                    <!-- Allowed folders -->
+                    <div class="card">
+                        <h3>Allowed input folders</h3>
+                        <p class="card-desc">Folders Doc-2-Markdown may read directly by path without copying through the browser. Enter one absolute path per line. The root folder (<code>/</code>) and your entire Home folder are blocked for safety.</p>
+                        <div class="field">
+                            <label for="input-roots" class="sr-only">Allowed input folders</label>
+                            <textarea id="input-roots" rows="3" spellcheck="false" placeholder="/Volumes/Records&#10;/Users/name/Documents/CaseFiles"></textarea>
+                        </div>
                     </div>
-                    <div class="form-group" id="group-openrouter">
-                        <label>OpenRouter API Key</label>
-                        <input type="password" id="setting-key-openrouter" placeholder="sk-or-v1-...">
+
+                    <!-- Retention -->
+                    <div class="card">
+                        <h3>Job retention</h3>
+                        <p class="card-desc">Saved outputs, private PDF review copies (<code>.review-source.pdf</code>), and resume checkpoints live in a private folder on this Mac and are permanently deleted when the job expires on startup or when you delete it.</p>
+                        <div class="field inline-field">
+                            <label for="retention-days">Keep jobs for</label>
+                            <input id="retention-days" type="number" min="1" max="365" value="7">
+                            <span>days (1–365)</span>
+                        </div>
                     </div>
-                    <div class="form-group" id="group-openai">
-                        <label>OpenAI API Key</label>
-                        <input type="password" id="setting-key-openai" placeholder="sk-...">
+
+                    <!-- Local AI (loopback only) -->
+                    <div class="card">
+                        <h3>Local AI model <span class="muted-tag">Optional · Loopback only</span></h3>
+                        <p class="card-desc">Connect to a local OpenAI-compatible server running on this Mac (such as Ollama or LM Studio). Only loopback addresses (<code>127.0.0.1</code> / <code>localhost</code>) are accepted.</p>
+                        <div class="settings-grid">
+                            <div class="field">
+                                <label for="local-url">Local server URL</label>
+                                <input id="local-url" type="text" placeholder="http://127.0.0.1:11434/v1" spellcheck="false">
+                            </div>
+                            <div class="field">
+                                <label for="local-model">Installed model ID</label>
+                                <input id="local-model" type="text" placeholder="e.g. qwen2.5:14b" spellcheck="false">
+                            </div>
+                        </div>
+                        <div class="settings-checks">
+                            <label class="check-row compact">
+                                <input type="checkbox" id="local-vision">
+                                <span>This local model accepts page images (vision)</span>
+                            </label>
+                            <label class="check-row compact">
+                                <input type="checkbox" id="local-acknowledged">
+                                <span>I have verified this local endpoint runs models on this Mac with remote forwarding disabled.</span>
+                            </label>
+                        </div>
+                        <div class="test-conn-row">
+                            <button type="button" class="btn btn-secondary" id="btn-test-local-ai">Test connection</button>
+                            <span class="test-conn-result" id="local-ai-test-result" aria-live="polite"></span>
+                        </div>
                     </div>
-                    <div class="form-group" id="group-anthropic">
-                        <label>Anthropic API Key</label>
-                        <input type="password" id="setting-key-anthropic" placeholder="sk-ant-...">
+
+                    <!-- OCR Models -->
+                    <div class="card">
+                        <h3>OCR models</h3>
+                        <p class="card-desc" id="ocr-models-status-text">Checking local OCR status…</p>
+                        <div class="ocr-models-details hidden" id="ocr-models-details"></div>
+                        <div class="ocr-download-box hidden" id="ocr-download-box">
+                            <p class="network-notice">
+                                <strong>Network notice:</strong> Downloading public OCR model weights is the <em>only</em> network action in Doc-2-Markdown. Your documents are never sent anywhere.
+                            </p>
+                            <button type="button" class="btn btn-secondary" id="btn-download-ocr-models">Download OCR models</button>
+                        </div>
                     </div>
-                    <div class="form-group" id="group-google">
-                        <label>Google Gemini API Key</label>
-                        <input type="password" id="setting-key-google" placeholder="AIza...">
+
+                    <div class="settings-save-bar">
+                        <button type="button" class="btn btn-primary btn-lg" id="btn-save-settings">Save settings</button>
+                        <span class="save-status" id="settings-save-status" aria-live="polite"></span>
                     </div>
-                    {% endif %}
-                    <div class="form-group" id="default-model-group">
-                        <label>Default Model (for the selected provider above)</label>
-                        <select id="setting-model"></select>
+
+                    <!-- About & Licences -->
+                    <div class="card about-card">
+                        <div class="about-header">
+                            <div>
+                                <h3>About Doc-2-Markdown</h3>
+                                <p class="about-version" id="about-version">Version {{ version }}</p>
+                            </div>
+                            <span class="local-pill large">Local only — nothing leaves this Mac</span>
+                        </div>
+                        <p class="card-desc">Built for internal law-firm conversion of legal and medical records on Apple Silicon Macs. No telemetry, no analytics, and no cloud uploads.</p>
+                        <ul class="licence-list" id="about-licences">
+                            <li><strong>Doc-2-Markdown</strong> (MIT) — Local-first document conversion.</li>
+                            <li><strong>PyMuPDF / pymupdf4llm</strong> (AGPL-3.0) — Approved for internal firm use. Distribution outside the firm requires counsel review or a commercial licence.</li>
+                            <li><strong>Flask &amp; pywebview</strong> (BSD-3-Clause) — Local loopback server and optional native macOS window.</li>
+                            <li><strong>Tesseract OCR</strong> (Apache-2.0) — Local optical character recognition.</li>
+                        </ul>
+                        <div class="logs-section">
+                            <button type="button" class="link-btn" id="btn-view-logs">View recent server log</button>
+                            <pre id="recent-logs" class="logs-pre hidden"></pre>
+                        </div>
                     </div>
-                    <div class="form-group">
-                        <label for="input-roots">Folders the web app may read by path (one per line)</label>
-                        <textarea id="input-roots" rows="3" spellcheck="false" placeholder="/Volumes/Records"></textarea>
-                        <p class="form-hint">Files inside these folders can be converted without uploading. Leave empty to turn path input off. Not / or your whole home folder.</p>
-                    </div>
-                    <div class="form-group">
-                        <label for="retention-days">Keep web jobs for this many days</label>
-                        <input id="retention-days" type="number" min="1" max="365" value="7" required>
-                        <p class="form-hint">At startup, older results and checkpoints are permanently deleted. Download any files you need to keep.</p>
-                    </div>
-                    <button class="btn btn-primary" id="btn-save-settings" disabled>Save Settings</button>
-                    <pre id="recent-logs" class="hidden"></pre>
-                    <p style="margin-top:24px;font-size:13px;opacity:0.7;">
-                        Server log: <a id="view-logs" href="#" style="color:inherit;text-decoration:underline;">view recent entries</a>
-                    </p>
                 </div>
             </section>
         </main>
     </div>
 
-    <!-- Notification Toast -->
-    <div id="toast" class="toast hidden">Message saved!</div>
+    <!-- SIDE-BY-SIDE REVIEW MODAL -->
+    <div class="modal-backdrop hidden" id="review-modal" role="dialog" aria-modal="true" aria-labelledby="review-title">
+        <div class="review-sheet">
+            <header class="review-topbar">
+                <div class="review-title-group">
+                    <h2 id="review-title">Document Review</h2>
+                    <span class="pill" id="review-status-pill">Done</span>
+                    <span class="review-accounting" id="review-accounting"></span>
+                </div>
+                <div class="review-top-actions">
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-review-copy">Copy Markdown</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-review-finder">Open in Finder</button>
+                    <button type="button" class="btn btn-primary btn-sm" id="btn-review-download">Download</button>
+                    <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-review-volumes">Volumes (.zip)</button>
+                    <button type="button" class="btn btn-ghost btn-sm" id="btn-review-close" aria-label="Close review (Escape)">Close</button>
+                </div>
+            </header>
+
+            <!-- Hidden text / failed redaction banner -->
+            <div class="redaction-banner hidden" id="review-redaction-banner" role="alert">
+                <div class="redaction-banner-body">
+                    <strong id="review-redaction-title">Hidden text or failed redaction flagged</strong>
+                    <p id="review-redaction-desc"></p>
+                    <div class="redaction-pages" id="review-redaction-pages"></div>
+                </div>
+            </div>
+
+            <!-- Page filter & pager bar -->
+            <div class="review-controls">
+                <div class="filter-pills" role="group" aria-label="Filter pages">
+                    <button type="button" class="filter-pill active" id="review-filter-all">All pages</button>
+                    <button type="button" class="filter-pill" id="review-filter-needs">Needs review</button>
+                </div>
+
+                <div class="pager">
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-page-prev" aria-label="Previous page">‹ Prev</button>
+                    <label class="pager-label">
+                        Page
+                        <input type="number" id="review-page-input" min="1" value="1" aria-label="Page number">
+                        <span id="review-page-total">of 1</span>
+                    </label>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-page-next" aria-label="Next page">Next ›</button>
+                </div>
+
+                <div class="review-page-actions">
+                    <span class="page-badges" id="review-page-badges"></span>
+                    <select id="rerun-mode" class="rerun-mode-select hidden" aria-label="Re-run mode">
+                        <option value="auto">Job default</option>
+                        <option value="text">Text layer</option>
+                        <option value="ocr">Force OCR</option>
+                    </select>
+                    <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-rerun-page">Re-run this page</button>
+                </div>
+            </div>
+
+            <!-- Split View -->
+            <div class="review-split">
+                <div class="review-pane left-pane">
+                    <div class="pane-header">
+                        <span>Original page</span>
+                        <div class="zoom-controls" id="zoom-controls">
+                            <button type="button" class="btn btn-ghost btn-xs" id="btn-zoom-out" aria-label="Zoom out">−</button>
+                            <button type="button" class="btn btn-ghost btn-xs zoom-btn-fit" id="btn-zoom-fit" aria-label="Reset zoom to fit">Fit</button>
+                            <button type="button" class="btn btn-ghost btn-xs" id="btn-zoom-in" aria-label="Zoom in">+</button>
+                        </div>
+                    </div>
+                    <div class="pane-body image-pane-body" id="review-image-container">
+                        <div class="skeleton-page hidden" id="review-image-skeleton"></div>
+                        <img id="review-page-img" class="review-page-img hidden" alt="Original PDF page">
+                        <div class="pane-empty hidden" id="review-image-empty">Original page image is only available for PDF files.</div>
+                    </div>
+                </div>
+
+                <div class="review-pane right-pane">
+                    <div class="pane-header">
+                        <span>Converted Markdown</span>
+                        <div class="pane-header-right">
+                            <div class="segmented" role="group" aria-label="Markdown view mode">
+                                <button type="button" class="seg-btn active" id="btn-md-rendered">Formatted</button>
+                                <button type="button" class="seg-btn" id="btn-md-raw">Raw</button>
+                            </div>
+                            <button type="button" class="btn btn-ghost btn-xs" id="btn-copy-page">Copy page</button>
+                        </div>
+                    </div>
+                    <div class="pane-body md-pane-body" id="review-md-container">
+                        <div class="skeleton-text hidden" id="review-md-skeleton"></div>
+                        <div id="review-md-rendered" class="md-rendered"></div>
+                        <pre id="review-md-raw" class="md-raw hidden"></pre>
+                        <div class="chunk-pager hidden" id="review-chunk-pager">
+                            <button type="button" class="btn btn-secondary btn-sm" id="btn-chunk-prev">‹ Earlier text</button>
+                            <span id="review-chunk-info"></span>
+                            <button type="button" class="btn btn-secondary btn-sm" id="btn-chunk-next">More text ›</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
     <script src="app.js"></script>
 </body>
