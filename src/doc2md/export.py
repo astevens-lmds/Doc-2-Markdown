@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ._deps import get_docx
+from ._paths import is_appledouble
 
 def numbered_paths(target):
     yield target
@@ -658,7 +659,6 @@ _STAGE_PREFIX = ".doc2md-stage-"
 _STAGE_NAME = re.compile(r"\.doc2md-stage-([0-9a-f]{32})")
 _SET_DIR = "set"
 _JOURNAL = ".journal"
-_APPLEDOUBLE = b"\x00\x05\x16\x07"
 
 
 class _Stage:
@@ -769,10 +769,7 @@ def _load_journal(stage):
 
 def _is_appledouble(path):
     """True for a macOS ``._name`` metadata file (exFAT keeps extended attributes in them)."""
-    if not path.name.startswith("._"):
-        return False
-    loaded = _read_regular(path, 1 << 20)
-    return loaded is not None and loaded[0][:4] == _APPLEDOUBLE
+    return is_appledouble(path)
 
 
 def _finish_stage(stage):

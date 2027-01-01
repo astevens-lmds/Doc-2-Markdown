@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import AiOptions, ConvertOptions, SUPPORTED_EXTENSIONS, batch, convert, inspect
-from ._paths import is_within, same_folder
+from ._paths import is_appledouble, is_within, same_folder
 from .errors import CloudDisabled, CorruptDocument, EncryptedDocument, InvalidOptions, UnsupportedFormat
 from .export import ExportRecord, file_identity, publish_output, publish_volumes, recover, verify_volume_set
 from .results import ranges
@@ -248,8 +248,8 @@ def plan(policy, args):
             manifests[current] = batch.read_manifest(".", dir_fd=fd)
             for name in sorted(names):
                 source = current / name
-                if source.suffix.lower() not in extensions:
-                    continue
+                if source.suffix.lower() not in extensions or is_appledouble(name, dir_fd=fd):
+                    continue   # macOS ._name metadata companions are not documents
                 entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
                 if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
                     # Keep no usable path to a rejected object in a resumable job.

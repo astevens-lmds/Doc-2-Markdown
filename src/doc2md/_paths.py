@@ -11,6 +11,33 @@ import os
 from pathlib import Path
 
 
+APPLEDOUBLE_MAGIC = b"\x00\x05\x16\x07"
+
+
+def is_appledouble(name, dir_fd=None):
+    """True for a macOS ``._name`` metadata companion (AppleDouble header verified).
+
+    macOS writes one beside every file it copies to exFAT, FAT or SMB volumes to
+    hold extended attributes. It is not a document: ``._record.pdf`` must not be
+    converted as input. A file merely named ``._*`` without the header is kept.
+    """
+    if not os.path.basename(os.fspath(name)).startswith("._"):
+        return False
+    try:
+        fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+    except OSError:
+        return False
+    try:
+        import stat as _stat
+        if not _stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        return os.read(fd, 4) == APPLEDOUBLE_MAGIC
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def identity(path):
     st = os.stat(path)
     return st.st_dev, st.st_ino
