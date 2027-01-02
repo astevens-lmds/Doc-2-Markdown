@@ -50,6 +50,8 @@ def _load_chromadb():
     """Import chromadb on first use and detect its API version."""
     global chromadb, Settings, CHROMADB_NEW_API
     if chromadb is None:
+        from ._hardening import before_onnx_import
+        before_onnx_import()
         import chromadb as _chromadb
         # Detect API version: 0.4+ has PersistentClient, 0.3.x uses Client with Settings
         try:
@@ -1032,6 +1034,8 @@ class LocalEmbeddingClient:
             raise ImportError("Local embeddings need the [rag-local] extra (sentence-transformers).")
 
         _force_hub_offline()
+        from ._hardening import before_onnx_import
+        before_onnx_import()
         from sentence_transformers import SentenceTransformer
 
         self.model_name = model

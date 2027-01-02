@@ -139,6 +139,8 @@ def _check_source(path) -> Path:
         fs.validate(path, missing=True)
         exists, is_file = path.exists(), path.is_file()
     except OSError as error:
+        if error.strerror == fs.UNSUPPORTED_FOLDER:
+            raise SourceUnreadable(error.strerror) from error
         raise SourceUnreadable(f"Cannot read {path.name}") from error
     if not exists:
         raise DocumentNotFound(f"File not found: {path}")

@@ -4165,6 +4165,26 @@ def _open_in_finder(target):
     subprocess.Popen(["open", "-R", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def _show_in_explorer(target):
+    if "," not in str(target):
+        explorer = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "explorer.exe"
+        subprocess.Popen([str(explorer), "/select,", str(target)],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    # Explorer splits unquoted commas even in a single argv element. Pass
+    # the folder and selected item directly to the shell API, with no parser.
+    import pythoncom
+    from win32com.shell import shell
+    pythoncom.CoInitialize()
+    try:
+        item, _ = shell.SHILCreateFromPath(str(target), 0)
+        shell.SHOpenFolderAndSelectItems(item[:-1], (item[-1:],), 0)
+    except pythoncom.com_error as error:
+        raise OSError("Unable to select this item") from error
+    finally:
+        pythoncom.CoUninitialize()
+
+
 @app.post("/api/reveal")
 def reveal_in_finder():
     """Show a verified conversion output or allowlisted path in Finder or Explorer."""
@@ -4181,8 +4201,7 @@ def reveal_in_finder():
         return jsonify(error="Only verified conversion outputs or allowed folders can be shown"), 403
     try:
         if sys.platform == "win32":
-            explorer = Path(os.environ["SystemRoot"]) / "explorer.exe"
-            subprocess.Popen([str(explorer), "/select,", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _show_in_explorer(target)
         else:
             _open_in_finder(target)
     except OSError:

@@ -21,7 +21,11 @@ The model download is a one-time network operation for public weights. For offli
 
 Data defaults to `%LOCALAPPDATA%\Doc-2-Markdown` and models to its `models\docling` subfolder. The independent overrides are `DOC2MD_DATA_DIR` and `DOC2MD_MODELS_DIR`. Keep private storage on local NTFS. Use a new directory so the app can create an owner-only ACL. Use trusted local inputs and outputs. Windows directory pins block renaming, reparse points including junctions are refused, and publishing uses a non-replacing rename. Close editors holding an output open if Windows refuses a move. Existing backups stay in place. Windows flushes checkpoint files before rename but lacks the POSIX directory fsync used here. Crash recovery tests cover process termination, not power loss.
 
-Drive-qualified and UNC paths are supported where the filesystem provides ACLs, final-path checks and locking. Remote shares can transfer data off the machine and have not been qualified for firm use. Avoid sync folders and cloud placeholders. Extended-length paths are used for Win32 file operations. For long paths throughout Python and third-party readers, enable Win32 long paths on the workstation. Device names, alternate data streams, trailing dots and trailing spaces are refused.
+Use a local NTFS folder for inputs and outputs. Mapped network drives, `subst` drives and OneDrive Files On-Demand reparse points are refused in this preview. Copy the file to a local folder first. Support is planned for Phase 6b. Explicit UNC paths require ACLs, final-path checks and locking. Remote shares can transfer data off the machine and have not been qualified for firm use.
+
+Published files, volume sets and newly created output directories inherit the destination folder's Windows permissions. Choose a destination restricted to the intended readers. Stages, private review copies, job data and single-file backups in `.doc2md-replaced` remain owner-only. If a scanner blocks an overwrite, Doc-2-Markdown tries to restore the previous file or volume set without replacing any new arrival. If restoration fails, the error names the saved copy.
+
+Extended-length paths are used for Win32 file operations. For long paths throughout Python and third-party readers, enable Win32 long paths on the workstation. Device names, alternate data streams, trailing dots and trailing spaces are refused.
 
 For Claude Desktop on Windows, edit `%APPDATA%\Claude\claude_desktop_config.json` with your actual absolute paths. Separate Windows roots with a semicolon. For example
 

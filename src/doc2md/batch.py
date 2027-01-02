@@ -136,7 +136,7 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
         # Determine output path
         out_dir = Path(output_dir) if output_dir else input_path.parent / "markdown"
         if fs.WINDOWS:
-            fs.makedirs(out_dir)
+            fs.makedirs(out_dir, private=False)
         else:
             out_dir.mkdir(parents=True, exist_ok=True)
 

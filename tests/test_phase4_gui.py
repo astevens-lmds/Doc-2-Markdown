@@ -803,3 +803,23 @@ def test_show_in_explorer(web, tmp_path, monkeypatch):
     assert web.post("/api/reveal", json={"path": str(doc)}).status_code == 200
     assert web.post("/api/reveal", json={"path": str(tmp_path)}).status_code == 403
     assert opened == [[str(tmp_path / "explorer.exe"), "/select,", str(doc.resolve())]]
+
+
+def test_show_comma_name_in_explorer(web, tmp_path, monkeypatch):
+    if os.name != "nt":
+        import pytest
+        pytest.skip("Uses Windows shell item IDs")
+    from win32com.shell import shell
+
+    target = tmp_path / "Smith,John&sons.txt"
+    target.write_text("synthetic")
+    allow(web, tmp_path)
+    selected = []
+
+    def select(folder, items, flags):
+        item, = items
+        selected.append(Path(shell.SHGetPathFromIDListW(folder + item)))
+
+    monkeypatch.setattr(shell, "SHOpenFolderAndSelectItems", select)
+    assert web.post("/api/reveal", json={"path": str(target)}).status_code == 200
+    assert selected == [target.resolve()]

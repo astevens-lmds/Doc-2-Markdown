@@ -144,7 +144,7 @@ def publish_output(source, target, content, output_format="markdown", *, overwri
     elif not hasattr(content, "iter_markdown"):
         raise ValueError("Conversion produced no content")
     if fs.WINDOWS:
-        fs.makedirs(target.parent)
+        fs.makedirs(target.parent, private=False)
     else:
         target.parent.mkdir(parents=True, exist_ok=True)
     check_name(target.parent, target.name)
@@ -174,7 +174,7 @@ def publish_output(source, target, content, output_format="markdown", *, overwri
             # A preflight existence check alone races concurrent writers.
             for candidate in numbered_paths(target):
                 try:
-                    _install(stage, staged, candidate)
+                    _publish(stage, staged, candidate)
                     return candidate
                 except FileExistsError:
                     if not unique:
@@ -554,6 +554,50 @@ def _empty_entry(path, directory):
 REPLACED_FOLDER = ".doc2md-replaced"
 
 
+def _publish(stage, staged, target, *, directory=False, backup=None, previous=None, record=None):
+    """Install under the destination lock and undo a move-aside only by exclusive rename."""
+    original_acl = None
+    try:
+        if fs.WINDOWS:
+            if backup and not directory:
+                original_acl = fs.export_acl(backup, previous, private=True)
+            identity = file_identity(staged)
+        _install(stage, staged, target, directory=directory)
+    except OSError as error:
+        if not backup:
+            raise
+        restored = False
+        try:
+            if file_identity(backup) == previous:
+                restored = fs.rename_noreplace(backup, target)
+        except OSError:
+            pass  # Busy or occupied. Never remove an entry to make room.
+        if restored:
+            if record is not None:
+                record.backup = None
+            if original_acl is not None:
+                try:
+                    fs.export_acl(target, previous, restore=original_acl)
+                except OSError:
+                    raise PermissionError(errno.EACCES, "Previous export restored with restricted permissions",
+                                          str(target)) from None
+            detail = "The previous export was restored."
+        else:
+            detail = f"The previous export is in {backup}."
+        reason = ("Output appeared while publishing." if isinstance(error, FileExistsError)
+                  else "Could not install the new export. Check permissions and close other programs before retrying.")
+        raise OSError(error.errno or errno.EIO, f"{reason} {detail}", str(target)) from None
+    if fs.WINDOWS:
+        # An ACL failure here is distinct from an install failure. Never roll
+        # back over the newly installed bytes.
+        try:
+            fs.export_acl(target, identity, directory=directory)
+        except OSError:
+            detail = f" The previous export is in {backup}." if backup else ""
+            raise PermissionError(errno.EACCES, "Export installed but could not inherit folder permissions." + detail,
+                                  str(target)) from None
+
+
 def _replace_verified(staged, target, expected, stage, record=None):
     """Replace ``target`` with ``staged`` only if it is still ``expected``.
 
@@ -569,7 +613,7 @@ def _replace_verified(staged, target, expected, stage, record=None):
     if expected is None or not os.path.lexists(target):
         # Nothing was there, or what was there is gone: the new file is created exclusively.
         try:
-            _install(stage, staged, target)
+            _publish(stage, staged, target)
         except FileExistsError:
             raise FileExistsError(errno.EEXIST, "Output changed during conversion", str(target)) from None
         return None
@@ -585,11 +629,7 @@ def _replace_verified(staged, target, expected, stage, record=None):
         # folder, and nothing is installed.
         raise FileExistsError(errno.EEXIST, "Output changed during conversion; the file found at the output "
                               f"name was moved to {backup}", str(target))
-    try:
-        _install(stage, staged, target)
-    except FileExistsError:
-        raise FileExistsError(errno.EEXIST, "Output appeared while publishing; the previous export is "
-                              f"in {backup}", str(target)) from None
+    _publish(stage, staged, target, backup=backup, previous=tuple(expected), record=record)
     _log.info("Moved the previous %s to %s", target.name, backup)
     return backup
 
@@ -602,6 +642,10 @@ def _back_up(stage, target):
     except FileExistsError:
         pass
     info = os.lstat(folder)
+    if fs.WINDOWS:
+        with fs.pin(folder) as pin:
+            if not fs.private(pin, info):
+                raise PermissionError(errno.EACCES, "The backup folder must be private", str(folder))
     if not stat.S_ISDIR(info.st_mode) or not fs.owned(folder, info):
         raise FileExistsError(errno.EEXIST, "The backup folder is not a folder of yours; the export was kept",
                               str(folder))
@@ -1129,7 +1173,7 @@ def publish_volumes(source, target, body, split_pages, output_format="markdown",
     if Path(source).resolve() == target.resolve():
         raise ValueError("Input and output refer to the same file")
     if fs.WINDOWS:
-        fs.makedirs(target.parent)
+        fs.makedirs(target.parent, private=False)
     else:
         target.parent.mkdir(parents=True, exist_ok=True)
     volumes = body.volumes(split_pages)
@@ -1157,16 +1201,19 @@ def publish_volumes(source, target, body, split_pages, output_format="markdown",
         _fsync_dir(built)
         with destination_lock(target.parent):
             recovered += _sweep_stages(target.parent, stage)
-            replaced = refused = None
+            replaced = refused = previous = None
             if overwrite and os.path.lexists(planned):
                 refused = _set_problem(planned, index_name)
                 if refused is None:
+                    previous = file_identity(planned)
                     replaced = _move_aside(stage, planned)
             for folder in numbered_folders(planned):
                 try:
-                    _install(stage, built, folder, directory=True)
+                    _publish(stage, built, folder, directory=True, backup=replaced, previous=previous)
                     break
                 except FileExistsError:
+                    if replaced:
+                        raise
                     continue
             _fsync_dir(target.parent)
         return {"folder": folder, "index": folder / index_name, "volumes": [folder / n for n in names],

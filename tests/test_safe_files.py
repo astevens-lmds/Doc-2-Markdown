@@ -202,3 +202,59 @@ def test_windows_scanned_memory_budget(tmp_path):
                           env=dict(os.environ, DOC2MD_MEMORY_GB="16", DOC2MD_MODELS_DIR=str(host)))
     assert stats["exit_code"] == 0, stats
     assert 0 < stats["peak_rss_mb"] * (1 << 20) < 10_000_000_000, stats
+
+
+def test_onnx_telemetry_disabled_before_in_process_layout(tmp_path, monkeypatch):
+    import doc2md
+    from doc2md import _hardening
+    from doc2md.engine import pdf_engines
+    from tests.test_volume_sets import note_pdf
+    from types import SimpleNamespace
+
+    if fs.WINDOWS:
+        import onnxruntime as ort
+    else:
+        ort = pytest.importorskip("onnxruntime")
+        monkeypatch.setattr(_hardening, "os", SimpleNamespace(name="nt", environ=os.environ))
+    calls = []
+    disable = ort.disable_telemetry_events
+
+    def observe():
+        calls.append((os.getpid(), os.environ.get("ORT_DISABLE_TELEMETRY")))
+        return disable()
+
+    run = pdf_engines.run_window
+    windows = []
+
+    def observe_window(*args, **kwargs):
+        windows.append(calls.copy())
+        return run(*args, **kwargs)
+
+    source = note_pdf(tmp_path / "small.pdf", 1, "Synthetic")
+    monkeypatch.setattr(ort, "disable_telemetry_events", observe)
+    monkeypatch.setattr(pdf_engines, "run_window", observe_window)
+    monkeypatch.setenv("ORT_DISABLE_TELEMETRY", "0")
+    result = doc2md.convert(source, execution=doc2md.Execution(workers=1))
+    try:
+        assert windows and windows[0] and set(windows[0]) == {(os.getpid(), "1")}
+    finally:
+        result.release()
+
+
+@windows
+def test_unsupported_windows_folder_hint(tmp_path, monkeypatch):
+    import doc2md
+    path = tmp_path / "note.txt"
+    path.write_text("synthetic")
+    with monkeypatch.context() as patch:
+        real = fs.wf.GetFinalPathNameByHandle
+        patch.setattr(fs.wf, "GetFinalPathNameByHandle", lambda h, flags: real(h, flags) + "alias")
+        with pytest.raises(PermissionError, match="Copy the file to a local folder"):
+            with fs.pin(tmp_path):
+                pass
+    junction = tmp_path / "link"
+    folder = tmp_path / "records"
+    folder.mkdir()
+    subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(junction), str(folder)], check=True)
+    with pytest.raises(doc2md.SourceUnreadable, match="Copy the file to a local folder"):
+        doc2md.convert(junction / path.name)

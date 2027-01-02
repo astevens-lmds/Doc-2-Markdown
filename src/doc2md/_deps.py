@@ -111,7 +111,11 @@ def get_tabula():
 
 def get_pymupdf4llm():
     """Get pymupdf4llm module (lazy loaded)."""
-    return _lazy_import("pymupdf4llm") if HAS_PYMUPDF4LLM else None
+    if not HAS_PYMUPDF4LLM:
+        return None
+    from ._hardening import before_onnx_import
+    before_onnx_import()
+    return _lazy_import("pymupdf4llm")
 
 def get_tiktoken():
     """Get tiktoken module (lazy loaded)."""

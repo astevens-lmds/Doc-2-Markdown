@@ -262,6 +262,8 @@ def _install_header_capture():
     assembly from the whole document's sizes: the same rule, same result.
     """
     with _install_lock:
+        from .._hardening import before_onnx_import
+        before_onnx_import()
         from pymupdf4llm.helpers import document_layout as layout
         current = layout.update_header_tags
         if getattr(current, "_doc2md", False):

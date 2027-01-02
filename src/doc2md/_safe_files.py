@@ -155,17 +155,22 @@ def owned(path, info):
         close(ref)
 
 
+UNSUPPORTED_FOLDER = ("Network, substituted or cloud-synced folders aren't supported "
+                      "on Windows yet. Copy the file to a local folder.")
+
+
 def _check(handle, path, directory):
     attributes = _call(wf.GetFileInformationByHandle, handle)[0]
-    if (attributes & wc.FILE_ATTRIBUTE_REPARSE_POINT
-            or bool(attributes & wc.FILE_ATTRIBUTE_DIRECTORY) != directory):
+    if attributes & wc.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise PermissionError(errno.EACCES, UNSUPPORTED_FOLDER, str(path))
+    if bool(attributes & wc.FILE_ATTRIBUTE_DIRECTORY) != directory:
         raise PermissionError(errno.EACCES, "Refusing a link or unexpected file type", str(path))
     final = _call(wf.GetFinalPathNameByHandle, handle, 0)
     if os.path.normcase(final.rstrip("\\")) != os.path.normcase(_extended(path).rstrip("\\")):
         # TEMP and the Python launcher may supply an 8.3 short-name alias.
         if "~" in str(path) and os.path.samefile(final, _extended(path)):
             return
-        raise PermissionError(errno.EACCES, "Opened path differs from requested path", str(path))
+        raise PermissionError(errno.EACCES, UNSUPPORTED_FOLDER, str(path))
 
 
 class _Directory:
@@ -211,7 +216,7 @@ def validate(path, *, missing=False):
         for part in [*reversed(p.parents), p]:
             try:
                 if reparse(os.lstat(_extended(part))):
-                    raise PermissionError(errno.EACCES, "Refusing a reparse point", str(part))
+                    raise PermissionError(errno.EACCES, UNSUPPORTED_FOLDER, str(part))
             except FileNotFoundError:
                 if missing:
                     break
@@ -315,14 +320,14 @@ def fwalk(top, *, dir_fd):
             close(child)
 
 
-def mkdir(path, mode=0o777, *, dir_fd=None):
+def mkdir(path, mode=0o777, *, dir_fd=None, private=True):
     if not WINDOWS:
         return os.mkdir(path, mode, dir_fd=dir_fd)
     with _parent(path, dir_fd) as target:
-        _call(wf.CreateDirectory, _extended(target), _attributes(directory=True))
+        _call(wf.CreateDirectory, _extended(target), _attributes(directory=True) if private else None)
 
 
-def makedirs(path):
+def makedirs(path, *, private=True):
     path = Path(path)
     if not WINDOWS:
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -331,13 +336,48 @@ def makedirs(path):
     if not path.is_dir():
         if path == path.parent:
             raise FileNotFoundError(str(path))
-        makedirs(path.parent)
+        makedirs(path.parent, private=private)
         try:
-            mkdir(path, 0o700)
+            mkdir(path, 0o700, private=private)
         except FileExistsError:
             pass
     with pin(path):
         pass
+
+
+def export_acl(path, identity, *, directory=False, private=False, restore=None):
+    """Change only the renamed NTFS object. Return its old descriptor for rollback.
+
+    Same-volume moves retain the source DACL. Unprotecting an empty DACL
+    discards stage permissions and inherits the destination's entries. Windows
+    propagates inheritable entries to the unprotected files of a volume set.
+    """
+    with _parent(path, None) as target:
+        handle = _call(wf.CreateFile, _extended(target), wc.READ_CONTROL | wc.WRITE_DAC | 0x81,
+                       wc.FILE_SHARE_READ | wc.FILE_SHARE_WRITE, None, wc.OPEN_EXISTING,
+                       wc.FILE_FLAG_BACKUP_SEMANTICS | wf.FILE_FLAG_OPEN_REPARSE_POINT, None)
+        try:
+            _check(handle, target, directory)
+            info = os.lstat(_extended(target))
+            if (info.st_dev, info.st_ino) != identity or (not directory and info.st_nlink != 1):
+                raise PermissionError(errno.EACCES, "Export changed before setting permissions", str(path))
+            old = _call(ws.GetSecurityInfo, handle, ws.SE_FILE_OBJECT, ws.DACL_SECURITY_INFORMATION)
+            if restore is not None:
+                acl = restore.GetSecurityDescriptorDacl()
+                protected = restore.GetSecurityDescriptorControl()[0] & ws.SE_DACL_PROTECTED
+            elif private:
+                acl = _attributes().SECURITY_DESCRIPTOR.GetSecurityDescriptorDacl()
+                protected = True
+            else:
+                acl = ws.ACL()
+                protected = False
+            flag = (ws.PROTECTED_DACL_SECURITY_INFORMATION if protected
+                    else ws.UNPROTECTED_DACL_SECURITY_INFORMATION)
+            _call(ws.SetSecurityInfo, handle, ws.SE_FILE_OBJECT, ws.DACL_SECURITY_INFORMATION | flag,
+                  None, None, acl, None)
+            return old
+        finally:
+            handle.Close()
 
 
 def chmod(path, mode, **kwargs):

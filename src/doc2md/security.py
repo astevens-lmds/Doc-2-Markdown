@@ -274,7 +274,7 @@ class PathPolicy:
             for part in path.relative_to(root).parts:
                 if write:
                     try:
-                        fs.mkdir(part, mode=0o700, dir_fd=fd)
+                        fs.mkdir(part, mode=0o700, dir_fd=fd, private=False)
                     except FileExistsError:
                         pass
                 child = fs.open(part, flags, dir_fd=fd)

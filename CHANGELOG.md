@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added Windows 11 support for conversion, batch, CLI, browser UI and MCP stdio. Windows uses local Tesseract CLI for OCR, per-user LocalAppData storage and Show in Explorer.
 - Added shared file operations with Windows handle checks, reparse-point rejection, private ACLs, exclusive publication and process-released locks.
+- Disabled Windows ONNX Runtime telemetry for in-process conversions and optional local retrieval as well as workers.
+- Restore the prior file or volume set after a blocked overwrite when its name is free. Otherwise report where the previous copy was kept.
+- Published files, volume folders and new output directories inherit Windows destination permissions. Private state, staging and single-file backups remain owner-only.
+- Fixed Explorer selection for comma-containing paths and clarified the local-folder requirement for mapped, substituted and cloud-synced paths.
 - Added synthetic Python and frontend CI on Windows and macOS. The Windows installer and double-click launcher are planned separately.
 
 ## [3.3.0a2] - 2027-01-01 — Single-page re-run

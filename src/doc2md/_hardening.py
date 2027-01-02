@@ -25,6 +25,26 @@ LOCAL_ENV = {
 }
 
 
+def local_onnx():
+    """Load ORT only on demand, disabling Windows ETW before any session exists."""
+    os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+    try:
+        import onnxruntime as ort
+    except ModuleNotFoundError as error:
+        if error.name != "onnxruntime":
+            raise
+        return None
+    if os.name == "nt":
+        ort.disable_telemetry_events()
+    return ort
+
+
+def before_onnx_import():
+    """Windows also needs ORT's API switch before importing a library using ORT."""
+    if os.name == "nt":
+        local_onnx()
+
+
 def local_network(event, args):
     """Audit hook: only loopback sockets and lookups."""
     if event in ("socket.connect", "socket.sendto", "socket.getaddrinfo", "socket.gethostbyname"):

@@ -165,12 +165,10 @@ class _Stop(Exception):
 
 def _single_thread_onnx():
     """One ONNX Runtime thread per page worker."""
-    try:
-        import onnxruntime as ort
-    except ImportError:
+    from .._hardening import local_onnx
+    ort = local_onnx()
+    if ort is None:
         return
-    if fs.WINDOWS:
-        ort.disable_telemetry_events()
     original = ort.InferenceSession
     if getattr(original, "_doc2md_single_thread", False):
         return
@@ -298,6 +296,8 @@ class _Runner:
         return self._run_pool(kind, jobs, on_result, on_page)
 
     def _run_here(self, kind, jobs, on_result, on_page):
+        from .._hardening import before_onnx_import
+        before_onnx_import()
         from .pdf_engines import classify_triage, preflight_ocr, run_window
         slots = self._effective_slots() if not self.held else None
         for job in jobs:
