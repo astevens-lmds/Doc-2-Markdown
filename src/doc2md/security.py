@@ -223,10 +223,31 @@ class PathPolicy:
                 raise PathDenied()
         return policy
 
-    def _root(self, path, write):
+    def _root(self, path, write, *, checked=False):
         for root in self.writes if write else self.roots:
-            if (path.is_relative_to(root) and identity(root) == self.ids[root]
-                    and is_within(path, root) and not is_within(path, self.private)):
+            if not path.is_relative_to(root) or identity(root) != self.ids[root]:
+                continue
+            if fs.WINDOWS:
+                if not checked and fs.checked_path(path, missing=write) != path:
+                    raise PathDenied()
+                # The no-follow walk already resolved each component against
+                # its pinned parent. Do not run realpath again on the UNC
+                # spelling. Check the private tree by ID too (e.g. C$).
+                if path.is_relative_to(self.private):
+                    raise PathDenied()
+                try:
+                    private_id = identity(self.private)
+                except FileNotFoundError:
+                    return root
+                for part in (path, *path.parents):
+                    try:
+                        info = fs.entry_info(part)
+                    except FileNotFoundError:
+                        continue  # a prospective output
+                    if (info.st_dev, info.st_ino) == private_id:
+                        raise PathDenied()
+                return root
+            if is_within(path, root) and not is_within(path, self.private):
                 return root
         raise PathDenied()
 
@@ -236,7 +257,7 @@ class PathPolicy:
         try:
             if fs.checked_path(path, missing=True) != path:
                 raise PathDenied()
-            self._root(path, write)
+            self._root(path, write, checked=True)
         except (RuntimeError, OSError):
             raise PathDenied() from None
 
@@ -247,7 +268,8 @@ class PathPolicy:
                 raise PathDenied()
             if fs.WINDOWS and bool(path.drive) != bool(path.root):
                 raise PathDenied()
-            path = self.roots[0] / path
+            if not fs.WINDOWS or not path.is_absolute():
+                path = self.roots[0] / path
             if fs.WINDOWS:
                 path = fs.map_root(path, self.aliases)
                 if not any(path.is_relative_to(root) for root in self.roots):
@@ -255,9 +277,17 @@ class PathPolicy:
             if not fs.WINDOWS and fs.linked(path):
                 raise PathDenied()
             path = fs.checked_path(path, missing=write or missing)
-            self._root(path, write)
-            if path.exists():
-                info = path.lstat()
+            self._root(path, write, checked=True)
+            if fs.WINDOWS:
+                try:
+                    info = fs.entry_info(path)
+                except FileNotFoundError:
+                    if not (write or missing):
+                        raise PathDenied() from None
+                    info = None
+            else:
+                info = path.lstat() if path.exists() else None
+            if info is not None:
                 if directory:
                     if not stat.S_ISDIR(info.st_mode):
                         raise PathDenied()

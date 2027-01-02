@@ -102,11 +102,27 @@ def test_drive_access_and_settings(kind, request, tmp_path, monkeypatch, web):
     policy = PathPolicy(private_dir(tmp_path / "private"), Limits()).for_client([root])
     assert policy.roots and policy.writes
     assert fs.checked_path(source).samefile(local / source.name)
-    assert policy.check(source).samefile(local / source.name)
+    with monkeypatch.context() as patch:
+        def no_realpath(*args, **kwargs):
+            pytest.fail("re-resolved an already checked Windows path")
+        patch.setattr(Path, "resolve", no_realpath)
+        try:
+            authorized = policy.check(source)
+        except PathDenied as error:
+            if error.__context__ is not None:
+                raise error.__context__
+            raise
+    assert authorized.samefile(local / source.name)
     assert policy.check(root / "new.md", write=True).parent.samefile(local)
     assert policy.check(root / "new" / "sub" / "note.md", write=True).parents[2].samefile(local)
     with pytest.raises(PathDenied):
         policy.check(root / "new" / "sub" / "note.md")
+    # Even a local private directory reached by its share or drive alias
+    # stays off limits under a broader operator root.
+    if kind == "unc":
+        monkeypatch.setenv("DOC2MD_ALLOWED_ROOTS", str(drive))
+        with pytest.raises(PathDenied):
+            PathPolicy(policy.private, Limits()).check(drive / "private", directory=True)
     with pytest.raises(PathDenied):
         policy.check(drive / "other.txt")
     with pytest.raises(PathDenied):

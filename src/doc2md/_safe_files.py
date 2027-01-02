@@ -265,6 +265,11 @@ def resolved_directory(path):
     return path.resolve(strict=True)
 
 
+def entry_info(path):
+    """Classify the entry itself in the same namespace as its handle."""
+    return os.lstat(_extended(_absolute(path))) if WINDOWS else path.lstat()
+
+
 def checked_path(path, *, missing=False):
     """Resolve the existing prefix without a second, following realpath on SMB.
 
@@ -307,7 +312,7 @@ def checked_path(path, *, missing=False):
 def map_root(path, aliases):
     """Translate only configured aliases, without probing an untrusted drive."""
     for alias, resolved in aliases.items():
-        if path.is_relative_to(alias):
+        if alias != resolved and path.is_relative_to(alias):
             return resolved / path.relative_to(alias)
     return path
 
