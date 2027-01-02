@@ -97,10 +97,25 @@ def test_published_acl_and_private_backups(tmp_path, monkeypatch):
     ws.SetFileSecurity(str(case), ws.DACL_SECURITY_INFORMATION, sd)
     users = ws.CreateWellKnownSid(ws.WinBuiltinUsersSid, None)
 
-    def inherited(path):
-        acl = ws.GetFileSecurity(str(path), ws.DACL_SECURITY_INFORMATION).GetSecurityDescriptorDacl()
-        assert any(sid == users and flags & 0x10 and mask & 1
-                   for (_, flags), mask, sid in (acl.GetAce(i) for i in range(acl.GetAceCount()))), path
+    def dacl(path):
+        return ws.GetFileSecurity(str(path), ws.DACL_SECURITY_INFORMATION)
+
+    def inherited(path, *, default=None):
+        sd = dacl(path)
+        assert not sd.GetSecurityDescriptorControl()[0] & ws.SE_DACL_PROTECTED, path
+        acl = sd.GetSecurityDescriptorDacl()
+        entries = [acl.GetAce(i) for i in range(acl.GetAceCount())]
+        # New directories follow CreateDirectory's default security. A parent
+        # set with SetFileSecurity can pass on rights without an INHERITED_ACE
+        # marker. Compare the complete DACL to a native sibling at each depth.
+        if default is not None:
+            def describe(descriptor):
+                return ws.ConvertSecurityDescriptorToStringSecurityDescriptor(
+                    descriptor, ws.SDDL_REVISION_1, ws.DACL_SECURITY_INFORMATION)
+            assert describe(sd) == describe(dacl(default)), path
+        required = 3 if default is not None else ws.INHERITED_ACE
+        assert any(sid == users and flags & required == required and mask & 1
+                   for (_, flags), mask, sid in entries), (path, entries)
 
     install = export._install
 
@@ -115,8 +130,10 @@ def test_published_acl_and_private_backups(tmp_path, monkeypatch):
     monkeypatch.setattr(export, "_install", check_stage)
     out = case / "sub" / "output"
     inherited(_publish(out, "Original", False))
-    inherited(out.parent)
-    inherited(out)
+    default = case / "ordinary" / "output"
+    default.mkdir(parents=True)
+    inherited(out.parent, default=default.parent)
+    inherited(out, default=default)
     inherited(_publish(out, "Revised", False))
     replaced = out / export.REPLACED_FOLDER
     backup, = replaced.iterdir()
