@@ -3072,3 +3072,25 @@ def test_codex_r7_rerun_messages_explain_missing_position_and_no_new_labels():
     assert fresh_state == {"accepted": None, "unresolved": True, "reason": fresh_state["reason"]}
     assert "DEF-000102" in fresh_state["reason"]
     assert "convert the whole file again" in fresh_state["reason"]
+
+
+def test_codex_r8_saved_reason_stays_true_after_a_later_miss():
+    """Codex review 8 follow-up: a sighting saved on one re-run must not claim it came from a
+    later re-run that read nothing; the page stays flagged and the reason is worded as past."""
+    from doc2md.engine.trust import reconcile_rerun_bates
+
+    base = PageReport(2, "ok", triage="scan_standard", engine="docling", bates=[])
+    seen, seen_state = reconcile_rerun_bates(
+        base, accepted_bates=None, stamp_candidates=[("DEF-000102", "bottom", 0.69, False)]
+    )
+    assert "was read on a re-run of this page" in seen_state["reason"]
+    assert "this re-run" not in seen_state["reason"]
+
+    missed, missed_state = reconcile_rerun_bates(
+        base, accepted_bates=None, was_unresolved=True,
+        prev_unresolved_reason=seen_state["reason"], stamp_candidates=[],
+    )
+    assert missed.bates == []
+    assert missed_state["unresolved"] is True
+    assert missed_state["reason"] == seen_state["reason"]
+    assert len(seen_state["reason"]) < 200
