@@ -465,3 +465,94 @@ def test_demographics_are_not_standalone_field_candidates():
     assert not audit.get("reason_codes")
     assert not trust._stamps("", [trust.Line("MRN: SYN-77001", .55, .8, .04)], audit)
     assert audit["reason_codes"] == ["unconfirmed_bates"]
+
+
+@pytest.mark.parametrize("gap", [14, 32])
+def test_aligned_index_footer_is_retained_or_flagged(tmp_path, gap):
+    def draw(page, n):
+        for i in range(4):
+            y = 698 + 14 * i
+            page.insert_text((72, y), f"Record set {n}-{i}", fontsize=9)
+            page.insert_text((450, y), f"DEF_{1000 + 50 * n + i:06d}", fontsize=9)
+        page.insert_text((72, 740 + gap), "CONFIDENTIAL", fontsize=9)
+        page.insert_text((450, 740 + gap), f"DEF_{n:06d}", fontsize=9)
+
+    result = doc2md.convert(_document(tmp_path / "index.pdf", 4, draw))
+    try:
+        assert sum("table columns" in w for w in result.warnings) == 1
+        for page in result.pages:
+            if gap == 32:
+                assert page.bates == [f"DEF_{page.number:06d}"]
+                assert "unconfirmed_bates" not in page.reason_codes
+            else:
+                assert not page.bates and page.needs_review
+                assert "unconfirmed_bates" in page.reason_codes
+                assert any("outermost" in reason and "table" in reason for reason in page.reasons)
+    finally:
+        result.release()
+
+
+@pytest.mark.parametrize("kind", ["digital", "scan"])
+def test_two_matching_digit_misreads_do_not_displace_longer_run(tmp_path, monkeypatch, kind):
+    if kind == "scan":
+        _require_docling_models(monkeypatch)
+
+    def draw(page, n):
+        value = 170 + n if n in (5, 6) else 100 + n
+        page.insert_text((450, 760), f"LMDS-{value:06d}", fontsize=12)
+
+    path = _document(tmp_path / "misread.pdf", 10, draw, kind)
+    result = doc2md.convert(path, execution=doc2md.Execution(workers=1, window_pages=5))
+    try:
+        if kind == "scan":
+            assert all(p.engine == "docling" for p in result.pages)
+        assert result.body.bates == {n: f"LMDS-{100 + n:06d}" for n in range(1, 11) if n not in (5, 6)}
+        assert [p.number for p in result.pages if "unconfirmed_bates" in p.reason_codes] == [5, 6]
+        assert all(p.needs_review and not p.bates for p in result.pages[4:6])
+    finally:
+        result.release()
+
+
+@pytest.mark.parametrize("numbers, dropped", [
+    ([900, 901, 101, 102, 103, 104, 105, 106], {1, 2}),
+    ([101, 102, 103, 104, 175, 176, 177, 108, 109, 110], {5, 6, 7}),
+    ([101, 102, 300, 301, 302, 103, 104, 105, 106], {3, 4, 5}),
+])
+def test_heaviest_increasing_sections(numbers, dropped):
+    labels = {n: f"DEF_{v:06d}" for n, v in enumerate(numbers, 1)}
+    assert consistent_bates(labels, len(numbers)) == {n: s for n, s in labels.items() if n not in dropped}
+
+
+@pytest.mark.parametrize("layout", ["inline", "separate", "bare", "inset"])
+def test_review_only_unique_values_on_unlabeled_pages_across_windows(tmp_path, layout):
+    def draw(page, n):
+        value = "E00123456" if n in (1, 4) else f"E001234{60 + 5 * n}"
+        if layout == "inline":
+            page.insert_text((380, 36), f"MRN: {value}")
+        else:
+            if layout == "separate":
+                page.insert_text((390, 36), "MRN:")
+            if layout == "inset":
+                page.insert_text((72, 30), "Progress notes")
+            page.insert_text((450, 82 if layout == "inset" else 36), value)
+        if n in (2, 3):
+            page.insert_text((450, 760), f"LMDS-{n:06d}")
+
+    result = doc2md.convert(_document(tmp_path / "mrn.pdf", 5, draw),
+                            execution=doc2md.Execution(workers=1, window_pages=2))
+    try:
+        assert result.body.bates == {2: "LMDS-000002", 3: "LMDS-000003"}
+        assert [p.number for p in result.pages if "unconfirmed_bates" in p.reason_codes] == [5]
+        assert result.pages[4].needs_review and result.pages[4].reasons
+    finally:
+        result.release()
+
+
+def test_outermost_legend_breaks_continuing_table_even_if_numbers_align():
+    lines = []
+    for i, y in enumerate((.04, .06, .91, .93, .95)):
+        description = "CONFIDENTIAL" if i == 4 else f"Office visit {i}"
+        lines.extend([trust.Line(description, .1, .25, y), trust.Line(f"DEF_{100 + i:06d}", .7, .8, y)])
+    audit = {}
+    assert not trust._stamps("", lines, audit)
+    assert audit["needs_review"] and "table reference" in audit["reasons"][0]

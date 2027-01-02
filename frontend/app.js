@@ -1286,6 +1286,9 @@ function initDoc2MdApp() {
         $('btn-review-volumes').classList.toggle('hidden', !(job.volumes && job.volumes.length));
         $('btn-review-finder').classList.toggle('hidden', !state.features.reveal_in_finder);
         renderRedactionBanner(statusInput.screen_findings);
+        const warnings = $('review-conversion-warnings');
+        warnings.textContent = (meta.warnings || job.warnings || []).join(' ');
+        warnings.classList.toggle('hidden', !warnings.textContent);
         const noisyPages = details.filter(p => p.reason_codes?.includes('ocr_numeric_cells')).length;
         const ocrBanner = $('review-ocr-banner');
         ocrBanner.classList.toggle('hidden', !noisyPages);
@@ -1324,6 +1327,7 @@ function initDoc2MdApp() {
         $('review-md-raw').textContent = '';
         $('review-md-skeleton').classList.remove('hidden');
         $('review-redaction-banner').classList.add('hidden');
+        $('review-conversion-warnings').classList.add('hidden');
         $('review-ocr-banner').classList.add('hidden');
 
         try {

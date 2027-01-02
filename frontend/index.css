@@ -1214,6 +1214,13 @@ textarea {
     max-width: 320px;
 }
 
+#review-conversion-warnings {
+    display: block;
+    max-height: 15vh;
+    overflow: auto;
+    overflow-wrap: anywhere;
+}
+
 .review-accounting {
     font-size: 12px;
     color: var(--text-secondary);

@@ -8,6 +8,7 @@ from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass
+from statistics import median_low
 
 
 LOSS_THRESHOLD = 0.02
@@ -134,11 +135,36 @@ def _citation_cells(rows):
     from .pdf_engines import _BATES
 
     columns = defaultdict(list)
+    descriptions = {}
+    numbers = {}
     for cell, left, _ in rows:
         match = _BATES.fullmatch(cell.text)
         if left and match:
             columns[round(left.left, 2), round(cell.left, 2), match[1]].append(cell)
-    return {cell for column in columns.values() if len(column) >= 3 for cell in column}
+            descriptions[cell] = re.sub(r"\d+", "#", left.text)
+            numbers[cell] = int(match[2])
+    citations = set()
+    continuing = set()
+    for column in columns.values():
+        if len(column) < 3:
+            continue
+        # Rows arrive top to bottom. Never measure the skipped page body as
+        # part of the pitch. A detached edge cell may be a real stamp.
+        gaps = [b.y - a.y for a, b in zip(column, column[1:]) if _stamp_band(a.y) == _stamp_band(b.y)]
+        pitch = median_low(gaps)
+        if _stamp_band(column[1].y) == "top" and column[1].y - column[0].y > 1.5 * pitch:
+            column = column[1:]
+        if _stamp_band(column[-2].y) == "bottom" and column[-1].y - column[-2].y > 1.5 * pitch:
+            column = column[:-1]
+        citations.update(column)
+        # Recognize a continuing chronology only with matching descriptions
+        # and sequential references. A footer legend breaks that pattern.
+        if _stamp_band(column[0].y) != _stamp_band(column[-1].y):
+            for a, b in zip(column, column[1:]):
+                if (_stamp_band(a.y) == _stamp_band(b.y) and descriptions[a] == descriptions[b]
+                        and numbers[b] == numbers[a] + 1):
+                    continuing.update((a, b))
+    return citations, continuing
 
 
 def _flag_stamp(audit, reason):
@@ -148,7 +174,7 @@ def _flag_stamp(audit, reason):
         audit["needs_review"] = True
 
 
-def _stamps(text, lines, audit=None, warnings=None):
+def _stamps(text, lines, audit=None, warnings=None, *, deferred=None):
     from .pdf_engines import _BATES, _CITATION, _RECORD_PREFIX, find_bates, stamp_matches
 
     if not lines:
@@ -156,13 +182,26 @@ def _stamps(text, lines, audit=None, warnings=None):
         return [(label, None, None, False)] if label else []
     found = []
     rows = list(_margin_rows(lines))
-    citations = _citation_cells(rows)
+    citations, continuing = _citation_cells(rows)
     if citations and warnings is not None:
         warnings.append("Bates references in table columns were excluded from stamp detection.")
     top = min(line.y for line in lines)
     bottom = max(line.y for line in lines)
+
+    def outermost(y):
+        return y <= top + .005 if _stamp_band(y) == "top" else y >= bottom - .005
+
+    def report(label, reason):
+        # A standalone page has no document context for filtering record IDs.
+        if deferred is None:
+            _flag_stamp(audit, reason)
+        else:
+            deferred[label.replace(" ", "")] = reason
+
     for cell, left, above in rows:
         if cell in citations:
+            if cell not in continuing and outermost(cell.y):
+                _flag_stamp(audit, "Possible Bates stamp on the outermost line was excluded as a table reference.")
             continue
         source = "".join(s.text for s in cell.spans)
         # A title across the page is not a field label. Only the adjacent
@@ -183,19 +222,18 @@ def _stamps(text, lines, audit=None, warnings=None):
         if inline:
             before = cell.text[:inline.start()].strip()
             if _RECORD_PREFIX.fullmatch(before) or _CITATION.fullmatch(before):
-                _flag_stamp(audit, "Possible Bates stamp appears to be a record field or citation.")
+                report(inline[0], "Possible Bates stamp appears to be a record field or citation.")
         for label, offset, period in stamp_matches(source):
             x, y = _position(cell.spans, offset)
             band = _stamp_band(y)
             if not band:
                 continue
             if field:
-                _flag_stamp(audit, "Possible Bates stamp appears to be a record field or citation.")
+                report(label, "Possible Bates stamp appears to be a record field or citation.")
                 continue
             inner = not _band(y)
-            outermost = y <= top + .005 if band == "top" else y >= bottom - .005
-            if inner and (cell.text.replace(" ", "") != label or not outermost):
-                _flag_stamp(audit, "Possible inset Bates stamp is not isolated on the outermost line.")
+            if inner and (cell.text.replace(" ", "") != label or not outermost(y)):
+                report(label, "Possible inset Bates stamp is not isolated on the outermost line.")
                 continue
             found.append((label, band, x, period or inner or weak))
     return found
@@ -243,8 +281,29 @@ def validated_bates(audits, pages):
             if len(winners) == 1:
                 labels[n] = winners[0]
     validated = consistent_bates(labels, pages)
-    for n in candidates.keys() - validated.keys():
-        _flag_stamp(audits[n], "Possible Bates stamp could not be confirmed.")
+    # Record fields and inset text only need review when they could account
+    # for a missing stamp. Count each value once per page, across windows.
+    suppressed = {n: audit.pop("_suppressed") for n, audit in audits.items() if "_suppressed" in audit}
+    for n, values in suppressed.items():
+        occurrences.update(values.keys() - {s[0] for s in candidates.get(n, ())})
+    # A duplicate within a numbered series is evidence of a missing label.
+    # A constant identifier on its own is not.
+    numbers = {_bates_parts(label) for stamps in candidates.values() for label, *_ in stamps}
+
+    def needs_review(label):
+        if occurrences[label] == 1:
+            return True
+        prefix, width, value = _bates_parts(label)
+        return any((prefix, width, value + step) in numbers for step in (-1, 1))
+
+    for n in (candidates.keys() | suppressed.keys()) - validated.keys():
+        for value, reason in suppressed.get(n, {}).items():
+            if occurrences[value] == 1:
+                _flag_stamp(audits[n], reason)
+                break
+        else:
+            if any(needs_review(label) for label, *_ in candidates.get(n, ())):
+                _flag_stamp(audits[n], "Possible Bates stamp could not be confirmed.")
     return validated
 
 
@@ -286,7 +345,10 @@ def audit_window(ctx, output, ocr, check_cancel):
                 if p.number in digital and page.rotation:
                     # Only stamps use display coordinates. Layout edits use the original PDF axes.
                     stamp_lines = list(pdf_lines(page, display=True))
-                stamps = _stamps(p.text, stamp_lines, p.audit, output.warnings)
+                deferred = {}
+                stamps = _stamps(p.text, stamp_lines, p.audit, output.warnings, deferred=deferred)
+                if deferred:
+                    p.audit["_suppressed"] = deferred
                 if stamps:
                     p.audit["_stamps"] = stamps
 

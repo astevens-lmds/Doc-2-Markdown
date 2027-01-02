@@ -158,28 +158,47 @@ def consistent_bates(labels: dict, pages: int) -> dict:
     offsets = Counter(key for _, _, key in observations)
     supported = [item for item in observations if offsets[item[2]] >= 2 or item == observations[-1]]
     runs = [list(group) for _, group in groupby(supported, key=lambda item: item[2])]
+    sections = [run for run in runs if len(run) >= 2 or run is runs[-1]]
     accepted = {}
     seen = set()
-    previous = []
-    for run in runs:
-        _, value, key = run[0]
-        prefix, width, _ = key
-        final = run is runs[-1]
-        if len(run) == 1 and pages != 1 and not (final and previous):
+    for prefix, group in groupby(sections, key=lambda run: run[0][2][0]):
+        # A new production can restart, but cannot switch back to an old prefix.
+        if prefix in seen:
             continue
-        if previous:
-            _, last, prior = previous[-1]
-            if prefix == prior[0]:
-                if width != prior[1] or value <= last:
-                    continue
-                if final and _suspect_tail(previous, run):
-                    continue
-            elif prefix in seen or len(run) == 1:
-                continue
         seen.add(prefix)
-        accepted.update((number, labels[number]) for number, _, _ in run)
-        previous = run
+        for run in _increasing_sections(list(group), runs[-1], pages):
+            accepted.update((number, labels[number]) for number, _, _ in run)
     return accepted
+
+
+def _increasing_sections(runs, final, pages):
+    """Maximize covered pages. Break ties in favor of resuming the same offset."""
+    scores = []
+    parents = []
+    for i, run in enumerate(runs):
+        _, first, key = run[0]
+        score = (len(run), 0) if len(run) > 1 or pages == 1 else (0, 0)
+        parent = None
+        for j in range(i):
+            previous = runs[j]
+            _, last, prior = previous[-1]
+            if prior[1] != key[1] or last >= first:
+                continue
+            if run is final and _suspect_tail(previous, run):
+                continue
+            count, resumed = scores[j]
+            candidate = (count + len(run), resumed + (prior == key))
+            if candidate > score:
+                score, parent = candidate, j
+        scores.append(score)
+        parents.append(parent)
+
+    i = max(range(len(runs)), key=scores.__getitem__)
+    chain = []
+    while i is not None and scores[i][0]:
+        chain.append(runs[i])
+        i = parents[i]
+    return reversed(chain)
 
 
 # --- triage -------------------------------------------------------------------------------

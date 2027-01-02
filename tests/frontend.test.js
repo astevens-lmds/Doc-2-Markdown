@@ -347,7 +347,9 @@ test('review shows separate ranges and counts for combined productions', async (
         if (url === '/api/status') return { ok: true, json: async () => ({ supported_extensions: ['.pdf'] }) };
         if (url === '/api/jobs') return { ok: true, json: async () => [job] };
         if (url.endsWith('/pages')) return { ok: true, json: async () => ({
-            ...job, total_pages: 5, page_details: [], trust_summary: {
+            ...job, total_pages: 5, page_details: [],
+            warnings: ['Bates references in table columns were excluded from stamp detection.'],
+            trust_summary: {
                 first_bates: 'DEF_000101', last_bates: 'PLTF000002', pages_with_bates: 5, bates_total_pages: 5,
                 bates_ranges: [
                     { first_bates: 'DEF_000101', last_bates: 'DEF_000103', pages_with_bates: 3 },
@@ -363,6 +365,9 @@ test('review shows separate ranges and counts for combined productions', async (
         ? node : (node.children || []).map(findReview).find(Boolean);
     await findReview(get('history-list')).click();
     await new Promise(setImmediate);
+    assert.equal(get('review-conversion-warnings').textContent,
+        'Bates references in table columns were excluded from stamp detection.');
+    assert.ok(!get('review-conversion-warnings').classList.contains('hidden'));
     assert.match(get('review-accounting').textContent,
         /DEF_000101 – DEF_000103 \(3 pages\), PLTF000001 – PLTF000002 \(2 pages\), detected on 5 of 5 pages/);
 });
