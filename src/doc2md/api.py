@@ -14,10 +14,9 @@ import shutil
 import stat
 import time
 from pathlib import Path
-
-from . import _safe_files as fs
 from typing import Callable, Optional
 
+from . import _safe_files as fs
 from . import _clone
 from .errors import (
     Cancelled, CloudDisabled, ConversionFailed, CorruptDocument, Doc2MdError, DocumentNotFound,
@@ -317,7 +316,8 @@ def convert(path, options: Optional[ConvertOptions] = None, *,
     if paged:
         page_count = pageset.page_count
         if fs.WINDOWS and any("TesseractNotFoundError" in w for w in pageset.warnings):
-            pageset.warnings.append("Install Tesseract OCR with English language data and add it to PATH.")
+            from .results import TESSERACT_HELP
+            pageset.warnings.append(TESSERACT_HELP)
         pages = tuple(
             PageReport(
                 n,

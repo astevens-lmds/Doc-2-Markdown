@@ -46,7 +46,7 @@ function plainEnglishError(rawError, job = {}) {
         return 'This file type is not supported yet. Try a PDF, Word (.docx), email (.msg/.eml), eBook, or text file.';
     }
     if (lower.includes('traceback') || lower.includes('exception')) {
-        return 'Conversion could not finish. Check that the file opens normally on your Mac and try again.';
+        return 'Conversion could not finish. Check that the file opens normally on your computer and try again.';
     }
     return firstLine || 'Something went wrong while converting this file. Try again or check the server log in Settings.';
 }
@@ -341,6 +341,9 @@ function initDoc2MdApp() {
                     : 'PDF, Word (.docx), Email (.msg, .eml), eBook (.epub, .mobi), and Text';
             }
             if (data.features) state.features = data.features;
+            if (state.features.show_in_explorer && $('input-roots')) {
+                $('input-roots').placeholder = 'C:\\Records\nD:\\CaseFiles';
+            }
             state.systemMemoryGb = data.system_memory_gb || null;
             state.lowMemoryMachine = Boolean(data.low_memory_machine);
             if (data.version) {

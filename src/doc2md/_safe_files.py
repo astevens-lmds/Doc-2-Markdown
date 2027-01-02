@@ -239,9 +239,16 @@ def open(path, flags, mode=0o777, *, dir_fd=None):
     create = flags & os.O_CREAT
     disposition = (wc.CREATE_NEW if flags & os.O_EXCL else wc.OPEN_ALWAYS) if create else wc.OPEN_EXISTING
     with _parent(path, dir_fd) as target:
-        handle = _call(wf.CreateFile, _extended(target), access | wc.READ_CONTROL,
-                       wc.FILE_SHARE_READ | wc.FILE_SHARE_WRITE | wc.FILE_SHARE_DELETE,
-                       _attributes() if create else None, disposition, wf.FILE_FLAG_OPEN_REPARSE_POINT, None)
+        try:
+            handle = _call(wf.CreateFile, _extended(target), access | wc.READ_CONTROL,
+                           wc.FILE_SHARE_READ | wc.FILE_SHARE_WRITE | wc.FILE_SHARE_DELETE,
+                           _attributes() if create else None, disposition, wf.FILE_FLAG_OPEN_REPARSE_POINT, None)
+        except PermissionError as error:
+            # CREATE_NEW can report ACCESS_DENIED for a directory at a lock
+            # path. Report the collision so the caller classifies it by lstat.
+            if disposition == wc.CREATE_NEW and os.path.lexists(_extended(target)):
+                raise FileExistsError(errno.EEXIST, "File exists", str(target)) from error
+            raise
         try:
             _check(handle, target, False)
             if create and not flags & os.O_EXCL and _call(wf.GetFileInformationByHandle, handle)[7] != 1:

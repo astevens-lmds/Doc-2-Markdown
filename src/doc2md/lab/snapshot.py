@@ -44,7 +44,6 @@ import time
 from pathlib import Path
 
 from .. import _safe_files as fs
-
 from .._paths import is_within
 from . import expect as expect_module
 from . import score as scoring

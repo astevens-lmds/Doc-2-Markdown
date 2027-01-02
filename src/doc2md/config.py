@@ -17,9 +17,9 @@ import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 from . import _safe_files as fs
-from urllib.parse import urlsplit, urlunsplit
 
 
 def _default_data_dir():

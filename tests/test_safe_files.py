@@ -173,3 +173,32 @@ def test_unapproved_share_never_probed(tmp_path, monkeypatch):
         with pytest.raises(PathDenied):
             policy.check(r"\\untrusted.invalid\share\document.txt")
         assert not policy.for_client([r"\\untrusted.invalid\share\records"]).roots
+
+
+def test_windows_ocr_backend_and_install_hint(monkeypatch):
+    from types import SimpleNamespace
+    from doc2md.engine import docling_engine
+    from doc2md.results import ConversionResult, PageReport, TESSERACT_HELP
+
+    monkeypatch.setattr(docling_engine, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(docling_engine.shutil, "which", lambda name: "tesseract.exe")
+    assert docling_engine.choose_ocr_backend() == "tesseract"
+    monkeypatch.setattr(docling_engine.shutil, "which", lambda name: None)
+    assert docling_engine.choose_ocr_backend() == "none"
+    result = ConversionResult("", pages=(PageReport(1, "failed"),), warnings=(TESSERACT_HELP,))
+    assert TESSERACT_HELP in str(result.all_failed())
+
+
+@windows
+def test_windows_scanned_memory_budget(tmp_path):
+    from doc2md import models
+    from doc2md.lab import bench
+    host = models.platform_models_dir()
+    if not models.models_ready(host):
+        pytest.skip("Docling models not installed for the scanned memory test")
+    source = bench.build("scanned", 4, tmp_path / "scans.pdf")
+    stats = bench.run_cli(source, tmp_path / "out", extra=("--window-pages", "1", "--workers", "2"),
+                          data_dir=tmp_path / "data",
+                          env=dict(os.environ, DOC2MD_MEMORY_GB="16", DOC2MD_MODELS_DIR=str(host)))
+    assert stats["exit_code"] == 0, stats
+    assert 0 < stats["peak_rss_mb"] * (1 << 20) < 10_000_000_000, stats

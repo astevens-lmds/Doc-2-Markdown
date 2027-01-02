@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Literal, Optional
 
+TESSERACT_HELP = "Install Tesseract OCR with English language data and add it to PATH."
+
 PageStatus = Literal["ok", "blank", "failed", "skipped"]
 
 
@@ -204,8 +206,10 @@ class ConversionResult:
         """:class:`AllPagesFailed` for this result, with its page accounting."""
         from .errors import AllPagesFailed
         failed = self.failed_pages
-        return AllPagesFailed(f"No page could be converted: pages {ranges(failed)} failed. "
-                              "Nothing was written; review the original (is OCR installed?).",
+        advice = "Nothing was written; review the original (is OCR installed?)."
+        if TESSERACT_HELP in self.warnings:
+            advice = "Nothing was written. " + TESSERACT_HELP
+        return AllPagesFailed(f"No page could be converted: pages {ranges(failed)} failed. {advice}",
                               dict(failed_pages=failed, failed_ranges=ranges(failed),
                                    page_counts=self.page_counts(), trust_summary=self.trust_summary()))
 

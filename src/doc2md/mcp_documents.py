@@ -9,11 +9,11 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import _safe_files as fs
-
 from . import AiOptions, ConvertOptions, IMAGE_EXTENSIONS, SUPPORTED_EXTENSIONS, batch, convert, inspect
 from ._paths import is_appledouble, is_within, same_folder
 from .errors import CloudDisabled, CorruptDocument, EncryptedDocument, InvalidOptions, UnsupportedFormat
-from .export import ExportRecord, file_identity, publish_output, publish_volumes, recover, verify_volume_set
+from .export import (ExportRecord, destination_lock, file_identity, publish_output, publish_volumes,
+                     recover, verify_volume_set)
 from .results import ranges
 from .screen import screen
 from .security import LimitExceeded, PathDenied, opaque, untrusted
@@ -341,7 +341,7 @@ def _publish(policy, spec, item, result):
     actual = target.parent / actual
     with policy.output_directory(dest):
         from .security import _directory_lock
-        with _directory_lock(Path(".")):
+        with (destination_lock(Path(".")) if fs.WINDOWS else _directory_lock(Path("."))):
             batch.record_exports(".", {(target.parent / n).relative_to(dest).as_posix(): d
                                        for n, d in digests.items()})
     return str(actual), volumes, recovered

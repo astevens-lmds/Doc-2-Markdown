@@ -30,7 +30,7 @@ from doc2md import export
 from doc2md.export import publish_output, publish_volumes, verify_volume_set
 
 ROOT = Path(__file__).resolve().parents[1]
-FORK = pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork fault injection. Windows uses test_crashed_stage_and_backup and native rename only.")
+FORK = pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork fault injection. Windows uses test_process_death_during_volume_swap and test_crashed_stage_and_backup.")
 
 
 def note_pdf(path, pages, word):
@@ -679,7 +679,13 @@ def test_appledouble_lock_companions_are_removed_after_publish(tmp_path, monkeyp
     source = tmp_path / "a.txt"
     source.write_text("x")
     publish_output(source, out / "a.md", "synthetic\n")
-    assert sorted(n for n in os.listdir(out) if not n.startswith("._")) == ["a.md"]
+    if os.name == "nt":
+        # Windows never writes AppleDouble files. Preserve the unjournaled arrival.
+        [stage] = stages(out)
+        assert (stage / "._.lock").read_bytes().startswith(b"\x00\x05\x16\x07")
+        assert (out / "a.md").read_text() == "synthetic\n"
+    else:
+        assert sorted(n for n in os.listdir(out) if not n.startswith("._")) == ["a.md"]
 
 
 # -- the destination lock ----------------------------------------------------------------------
@@ -1289,3 +1295,33 @@ def test_resume_recovers_an_interrupted_overwrite_before_trusting_a_recorded_res
     assert sorted(Path(c["target"]).name for c in calls) == ["a.md", "b.md"]
     assert a.read_text() == "synthetic output\n"
     assert [p.read_text() for p in backups(out)] == ["first run output\n"]
+
+
+@pytest.mark.parametrize("after_install", [False, True])
+def test_process_death_during_volume_swap(tmp_path, after_install):
+    """Exercise both sides of the NTFS directory rename without relying on fork."""
+    original = _set(tmp_path, "Original")
+    out = original["folder"].parent
+    script = """
+import os, sys
+from pathlib import Path
+from tests.test_volume_sets import _set, export
+install = export._install
+def crash(stage, source, target, directory=False):
+    install(stage, source, target, directory)
+    if directory and (Path(source).name == "set") == (sys.argv[2] == "True"):
+        os._exit(9)
+export._install = crash
+_set(Path(sys.argv[1]), "Revised", overwrite=True)
+"""
+    env = dict(os.environ, TMPDIR=str(tmp_path), TEMP=str(tmp_path), TMP=str(tmp_path))
+    child = subprocess.run([sys.executable, "-c", script, str(tmp_path), str(after_install)],
+                           env=env, timeout=90)
+    assert child.returncode == 9
+    assert not export.recover(out)
+    assert not stages(out)
+    expected = ["Original", "Revised"] if after_install else ["Original"]
+    assert sorted(complete_generation(folder) for folder in sets(out)) == expected
+    fresh = _set(tmp_path, "Other", overwrite=True)
+    assert complete_generation(fresh["folder"]) == "Other"
+    assert sorted(complete_generation(folder) for folder in sets(out)) == sorted([*expected, "Other"])

@@ -18,9 +18,9 @@ import os
 import secrets
 import stat
 from pathlib import Path
+from typing import Optional, Protocol
 
 from . import _safe_files as fs
-from typing import Optional, Protocol
 
 
 class CheckpointStore(Protocol):
@@ -125,7 +125,8 @@ class FileCheckpointStore:
         try:
             with os.fdopen(fd, "rb") as stream:
                 info = fs.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or (fs.WINDOWS and not fs.private(fd, info))):
                     return None
                 state = json.loads(stream.read().decode("utf-8"))
         except (OSError, ValueError):

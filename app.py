@@ -203,7 +203,7 @@ def get_about():
             {"name": "PyMuPDF / pymupdf4llm", "licence": "AGPL-3.0",
              "note": "Approved for internal firm use. Distribution outside the firm requires counsel review or a commercial licence."},
             {"name": "Flask", "licence": "BSD-3-Clause", "note": "Local loopback web server."},
-            {"name": "pywebview (optional)", "licence": "BSD-3-Clause", "note": "Native macOS WKWebView window."},
+            {"name": "pywebview (optional)", "licence": "BSD-3-Clause", "note": "Optional native window on macOS."},
             {"name": "Tesseract OCR", "licence": "Apache-2.0", "note": "Local optical character recognition."},
         ],
     )
@@ -328,7 +328,15 @@ class InputDenied(Exception):
 
 def _outside_windows_roots(path, roots):
     # Check the spelling before any stat or resolve that could contact a UNC server.
-    return fs.WINDOWS and (".." in path.parts or not any(path.is_relative_to(root) for root in roots))
+    if not fs.WINDOWS:
+        return False
+    if not any(path.is_relative_to(root) for root in roots):
+        return True
+    try:
+        fs.validate(path)
+    except (OSError, ValueError):
+        return True
+    return False
 
 
 def _input_root(value):
@@ -4087,7 +4095,7 @@ def download_batch_zip():
 
 
 def _resolve_reveal_target(job_id=None, part=None, path=None):
-    """Resolve a safe Finder reveal target: only verified doc2md outputs or allowlisted paths."""
+    """Resolve a safe file manager target: only verified doc2md outputs or allowlisted paths."""
     if job_id is not None:
         if not _valid_job_id(job_id):
             raise InputDenied()
@@ -4155,7 +4163,7 @@ def _open_in_finder(target):
 
 @app.post("/api/reveal")
 def reveal_in_finder():
-    """Reveal a verified doc2md output or allowlisted path in macOS Finder."""
+    """Show a verified conversion output or allowlisted path in Finder or Explorer."""
     if sys.platform not in ("darwin", "win32"):
         return jsonify(error="Showing files is available on macOS and Windows"), 400
     payload = request.get_json(silent=True) or {}

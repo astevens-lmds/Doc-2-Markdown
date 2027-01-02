@@ -17,9 +17,9 @@ import struct
 from dataclasses import dataclass, field
 from email.message import EmailMessage
 from pathlib import Path
+from typing import Callable
 
 from .. import _safe_files as fs
-from typing import Callable
 
 PAGE_W, PAGE_H = 612, 792  # US Letter
 

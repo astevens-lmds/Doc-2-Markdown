@@ -40,7 +40,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from . import _safe_files as fs
-
 from ._paths import identity, is_appledouble, is_within
 from .api import SUPPORTED_EXTENSIONS as _SUPPORTED, convert
 from .errors import Doc2MdError

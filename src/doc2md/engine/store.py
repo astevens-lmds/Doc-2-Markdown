@@ -29,10 +29,9 @@ import stat
 import time
 import weakref
 from pathlib import Path
-
-from .. import _safe_files as fs
 from typing import Optional
 
+from .. import _safe_files as fs
 from .model import ENGINE_VERSION, PageResult
 
 _NOFOLLOW = fs.NOFOLLOW

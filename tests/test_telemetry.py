@@ -83,6 +83,9 @@ def test_pdf_conversion_in_a_fresh_home_leaves_no_telemetry(tmp_path, entry):
         folder.mkdir()
     env = dict(CLEAN_ENV, HOME=str(home), TMPDIR=str(tmp), PYTHONPATH=str(ROOT / "src"),
                DOC2MD_DATA_DIR=str(tmp_path / "data"))
+    if os.name == "nt":
+        env.update(USERPROFILE=str(home), TEMP=str(tmp), TMP=str(tmp),
+                   APPDATA=str(home / "Roaming"), LOCALAPPDATA=str(home / "Local"))
     builder = ("from pathlib import Path\n"
                "from doc2md.lab import synthetic\n"
                f"source = synthetic.build(synthetic.BY_NAME['text_pdf'], Path({str(work)!r}))\n")

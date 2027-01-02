@@ -17,9 +17,9 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable, Optional
 
 from . import _safe_files as fs
-from typing import Callable, Optional
 
 
 @dataclass(frozen=True)
@@ -163,6 +163,8 @@ def _validate_models_root(root: Path, *, allow_missing: bool = False) -> tuple[b
     ``models status``, ``models download``, and conversion always agree.
     """
     try:
+        if fs.WINDOWS:
+            fs.validate(root.parent, missing=allow_missing)
         info = os.lstat(root)
     except FileNotFoundError:
         if allow_missing:

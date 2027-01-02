@@ -13,7 +13,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import _safe_files as fs
-
 from ._paths import identity, is_within
 from .errors import CloudDisabled, Doc2MdError
 
@@ -67,8 +66,19 @@ def _snapshot_folder(private):
     with ExitStack() as stack:
         with _directory_lock(private):
             folder = Path(tempfile.mkdtemp(dir=private))
-            stack.enter_context(_directory_lock(folder))
-            stack.callback(shutil.rmtree, folder)
+            if fs.WINDOWS:
+                # Close the inner lock before rmtree. The store lock excludes
+                # sweepers during the close/delete interval.
+                def cleanup():
+                    with _directory_lock(private):
+                        lock.close()
+                        shutil.rmtree(folder)
+                lock = ExitStack()
+                lock.enter_context(_directory_lock(folder))
+                stack.callback(cleanup)
+            else:
+                stack.enter_context(_directory_lock(folder))
+                stack.callback(shutil.rmtree, folder)
         # Only single-task spawned workers take snapshots. Keep the reader's
         # fingerprint copy and Python OCR temporaries under the same lock so
         # crash cleanup never needs to search a shared system temp directory.
@@ -83,8 +93,12 @@ def sweep_snapshots(private):
         for folder in private.iterdir():
             if re.fullmatch(r"tmp[a-z0-9_]{8}", folder.name):
                 # Skip live snapshots, links and folders already cleaned by a worker.
-                with suppress(OSError), _directory_lock(folder, nonblocking=True):
-                    shutil.rmtree(folder)
+                with suppress(OSError):
+                    with _directory_lock(folder, nonblocking=True):
+                        if not fs.WINDOWS:
+                            shutil.rmtree(folder)
+                    if fs.WINDOWS:
+                        shutil.rmtree(folder)
 
 
 def private_file(path):

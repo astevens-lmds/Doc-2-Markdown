@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import _safe_files as fs
-
 from ._deps import get_docx
 
 if not fs.WINDOWS:
@@ -207,7 +206,14 @@ def _write_output(staged, content, output_format):
         text = content if isinstance(content, str) else "".join(content.iter_markdown())
         export = {"html": ExportManager.to_html, "txt": ExportManager.to_txt,
                   "docx": ExportManager.to_docx}[output_format]
-        if not export(text, str(staged)):
+        if fs.WINDOWS:
+            # Hand the exporter the exclusive, checked file, including for ZIP-based DOCX.
+            fd = fs.open(staged, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                success = export(text, stream)
+        else:
+            success = export(text, str(staged))
+        if not success:
             raise ValueError("Export failed")
     if not staged.stat().st_size or (output_format != "docx" and not _has_text(staged)):
         raise ValueError("Export produced an empty file")
@@ -705,6 +711,15 @@ def _write_journal(stage, journal):
     fs.replace(staged, stage / _JOURNAL)
 
 
+def _our_stage(stage, info):
+    if not stat.S_ISDIR(info.st_mode) or fs.reparse(info):
+        return False
+    if fs.WINDOWS:
+        with fs.pin(stage) as ref:
+            return fs.private(ref, info)
+    return fs.owned(stage, info)
+
+
 def _stage_owner(stage):
     """The owner record of a doc2md stage folder, or None if it is not one (never cleaned)."""
     match = _STAGE_NAME.fullmatch(stage.name)
@@ -712,7 +727,7 @@ def _stage_owner(stage):
         return None
     try:
         info = os.lstat(stage)
-        if not stat.S_ISDIR(info.st_mode) or not fs.owned(stage, info):
+        if not _our_stage(stage, info):
             return None
         lock = os.lstat(stage / ".lock")
         if not stat.S_ISREG(lock.st_mode) or lock.st_nlink != 1:
@@ -808,8 +823,12 @@ def _finish_stage(stage):
         except OSError:
             pass
     if _only_metadata(stage, (".lock", _JOURNAL)):
-        for name in sorted(fs.listdir(stage), key=lambda n: (n == ".lock", n == _JOURNAL)):   # .lock last
-            (stage / name).unlink(missing_ok=True)
+        # Do not delete a new arrival between the metadata check and cleanup.
+        for name in (_JOURNAL, ".lock"):
+            try:
+                fs.unlink(stage / name)
+            except FileNotFoundError:
+                pass
         try:
             stage.rmdir()
         except OSError:
@@ -832,7 +851,7 @@ def _only_metadata(folder, ours):
         names = fs.listdir(folder)
     except OSError:
         return False
-    if not all(name in ours or _is_appledouble(folder / name) for name in names):
+    if not all(name in ours or (not fs.WINDOWS and _is_appledouble(folder / name)) for name in names):
         return False
     if not all(_is_regular(folder / name) for name in names):
         return False
@@ -879,7 +898,7 @@ def _remove_empty_stage(stage):
     an empty ``.lock`` (killed before the lock's owner was written): nothing in it has content."""
     try:
         info = os.lstat(stage)
-        if not (_STAGE_NAME.fullmatch(stage.name) and stat.S_ISDIR(info.st_mode) and fs.owned(stage, info)
+        if not (_STAGE_NAME.fullmatch(stage.name) and _our_stage(stage, info)
                 and time.time() - info.st_mtime > ABANDONED_AGE):
             return
         entries = set(fs.listdir(stage))
@@ -1304,6 +1323,14 @@ def _render_safe_html_body(markdown_content: str) -> str:
     return str(soup)
 
 
+def _export_text(output, text):
+    if hasattr(output, "write"):
+        output.write(text.encode("utf-8"))
+    else:
+        with open(output, "w", encoding="utf-8") as stream:
+            stream.write(text)
+
+
 class ExportManager:
     """Handles exporting to different formats."""
 
@@ -1334,8 +1361,7 @@ class ExportManager:
 </body>
 </html>"""
 
-            with open(output_path, 'w', encoding='utf-8') as f:
-                f.write(full_html)
+            _export_text(output_path, full_html)
             return True
         except Exception as e:
             raise Exception(f"HTML export failed: {str(e)}")
@@ -1395,8 +1421,7 @@ class ExportManager:
             text = re.sub(r'^[-*]\s+', '  * ', text, flags=re.MULTILINE)  # Lists
             text = re.sub(r'^\|.*\|$', '', text, flags=re.MULTILINE)  # Tables
 
-            with open(output_path, 'w', encoding='utf-8') as f:
-                f.write(text)
+            _export_text(output_path, text)
             return True
         except Exception as e:
             raise Exception(f"TXT export failed: {str(e)}")

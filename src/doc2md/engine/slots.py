@@ -28,9 +28,9 @@ import math
 import os
 import time
 from pathlib import Path
+from typing import Optional
 
 from .. import _safe_files as fs
-from typing import Optional
 
 _NOFOLLOW = fs.NOFOLLOW
 _LOGGER = logging.getLogger(__name__)

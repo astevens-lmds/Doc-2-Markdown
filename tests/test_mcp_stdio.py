@@ -100,6 +100,12 @@ def session(tmp_path, roots=None, *, killed=False, **settings):
 import os, sys
 def audit(event, args):
     if event in ('socket.connect', 'socket.sendto', 'socket.getaddrinfo', 'socket.gethostbyname'):
+        # Windows asyncio wakes its proactor through Python's TCP socketpair.
+        # Permit only the stdlib helper connecting back to the loopback listener.
+        if os.name == 'nt' and event == 'socket.connect' and args[1][0] in ('127.0.0.1', '::1'):
+            frame = sys._getframe(1)
+            if frame.f_globals.get('__name__') == 'socket' and frame.f_code.co_name == '_fallback_socketpair':
+                return
         with open(os.environ['ATTEMPTS'], 'a') as f:
             f.write(event + '\\n')
         raise PermissionError()
