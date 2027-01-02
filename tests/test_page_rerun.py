@@ -2917,3 +2917,111 @@ def test_codex_r5_stored_header_tall_page_keeps_all_lines_with_note(web, tmp_pat
     assert rr.json["page"]["lost_chars"] == 0
     assert rr.json["page"]["needs_review"] is True
     assert "Re-run page kept its repeated header/footer lines." in rr.json["page"]["reasons"]
+
+
+def _mark_page_failed(job_id, page_num):
+    job_dir = app.TEMP_DIR / job_id
+    rec = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+    total = len(rec["page_details"])
+    rec["status"] = "partial"
+    rec["failed_pages"] = [page_num]
+    rec["failure_notice_pages"] = [page_num]
+    rec["download_name"] = Path(rec["filename"]).stem + ".partial.md"
+    rec["page_counts"] = {"ok": total - 1, "blank": 0, "failed": 1, "skipped": 0}
+    rec["cost_info"]["failed_pages"] = [page_num]
+    detail = rec["page_details"][page_num - 1]
+    detail["status"] = "failed"
+    detail["bates"] = []
+    detail["needs_review"] = True
+    detail["reasons"] = ["OCR or extraction failed"]
+    rec["needs_review_count"] = sum(1 for d in rec["page_details"] if d["needs_review"])
+    rec["record_sha256"] = app._compute_record_digest(rec)
+    (job_dir / "job.json").write_text(json.dumps(rec), encoding="utf-8")
+    _codex_restart()
+    assert app._get_job(job_id)["status"] == "partial"
+
+
+def test_codex_r6_finding1_repaired_failed_page_without_stamp_stays_flagged(web, tmp_path):
+    """Codex review 6 finding 1: a failed page repaired without a readable stamp, in a stamped job,
+    keeps a visible, persistent Bates warning across repeated re-runs and restarts."""
+    pdf = _build_stamped_production_pdf(
+        tmp_path / "failed_unstamped_repair.pdf", ["DEF-000101", "", "DEF-000103", "DEF-000104"]
+    )
+    resp = submit(web, pdf.name, pdf.read_bytes())
+    assert resp.status_code == 200
+    job_id = resp.json["job_id"]
+    settled(web, job_id)
+    _mark_page_failed(job_id, 2)
+
+    for attempt in range(2):
+        rr = web.post(f"/api/jobs/{job_id}/page/2/rerun", json={"force_ocr": False})
+        assert rr.status_code == 200, rr.json
+        page = rr.json["page"]
+        assert page["status"] == "ok"
+        assert page["bates"] == []
+        assert page["needs_review"] is True
+        assert "unconfirmed_bates" in page["reason_codes"]
+        assert any("Check the original" in r for r in page["reasons"])
+        job = rr.json["job"]
+        assert job["needs_review_count"] == 1
+        assert job["trust_summary"]["pages_with_bates"] == 3
+        assert job["bates_state"]["2"]["accepted"] is None
+        assert job["bates_state"]["2"]["unresolved"] is True
+        if attempt == 0:
+            _codex_restart()
+
+
+def test_codex_r6_finding1_unstamped_job_repair_not_flagged_for_bates(web, tmp_path):
+    """Control: repairing a failed page in a document with no Bates stamps raises no Bates warning."""
+    pdf = _build_stamped_production_pdf(tmp_path / "failed_no_stamps.pdf", ["", "", "", ""])
+    resp = submit(web, pdf.name, pdf.read_bytes())
+    assert resp.status_code == 200
+    job_id = resp.json["job_id"]
+    settled(web, job_id)
+    _mark_page_failed(job_id, 2)
+
+    rr = web.post(f"/api/jobs/{job_id}/page/2/rerun", json={"force_ocr": False})
+    assert rr.status_code == 200, rr.json
+    assert rr.json["page"]["bates"] == []
+    assert "unconfirmed_bates" not in rr.json["page"]["reason_codes"]
+    assert rr.json["page"]["needs_review"] is False
+    assert rr.json["job"]["needs_review_count"] == 0
+
+
+def test_codex_r6_finding2_text_only_candidate_never_confirms_label():
+    """Codex review 6 finding 2: a candidate without stamp-band geometry (text-only OCR, body line)
+    cannot confirm a previously accepted label; a measured band candidate can."""
+    from doc2md.engine.trust import reconcile_rerun_bates
+
+    base = PageReport(2, "ok", triage="scan_standard", engine="tesseract", bates=["DEF-000102"])
+
+    text_only, state = reconcile_rerun_bates(
+        base,
+        accepted_bates="DEF-000102",
+        stamp_candidates=[("DEF-000102", None, None, False)],
+    )
+    assert text_only.bates == []
+    assert text_only.needs_review is True
+    assert "unconfirmed_bates" in text_only.reason_codes
+    assert state == {"accepted": "DEF-000102", "unresolved": True, "reason": state["reason"]}
+    assert "DEF-000102" in state["reason"]
+
+    band, band_state = reconcile_rerun_bates(
+        base,
+        accepted_bates="DEF-000102",
+        stamp_candidates=[("DEF-000102", "bottom", 0.7, False)],
+    )
+    assert band.bates == ["DEF-000102"]
+    assert "unconfirmed_bates" not in band.reason_codes
+    assert band_state == {"accepted": "DEF-000102", "unresolved": False, "reason": None}
+
+    # A later text-only reading after an unresolved drop keeps the page flagged.
+    again, again_state = reconcile_rerun_bates(
+        text_only,
+        accepted_bates="DEF-000102",
+        was_unresolved=True,
+        prev_unresolved_reason=state["reason"],
+        stamp_candidates=[("DEF-000102", None, None, False)],
+    )
+    assert again.bates == []
+    assert again_state["unresolved"] is True

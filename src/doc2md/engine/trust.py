@@ -589,6 +589,7 @@ def reconcile_rerun_bates(
     was_unresolved: bool = False,
     prev_unresolved_reason: str | None = None,
     stamp_candidates=(),
+    repaired_failed_page: bool = False,
 ):
     """Confirm or drop a re-run page's previously accepted Bates label. Never discovers or changes labels.
 
@@ -603,6 +604,12 @@ def reconcile_rerun_bates(
 
     candidates = list(stamp_candidates or ())
     candidate_labels = list(dict.fromkeys(c[0] for c in candidates if c and isinstance(c[0], str)))
+    # Only a candidate measured in the top or bottom stamp band can confirm a label. Text-only
+    # candidates (no band or position, e.g. from a body line) may prompt review but never confirm.
+    band_labels = {
+        c[0] for c in candidates
+        if c and isinstance(c[0], str) and len(c) >= 3 and c[1] in ("top", "bottom") and c[2] is not None
+    }
 
     reasons = list(page_report.reasons)
     reason_codes = list(page_report.reason_codes)
@@ -636,7 +643,7 @@ def reconcile_rerun_bates(
         return None
 
     if accepted_bates is not None:
-        if accepted_bates in candidate_labels:
+        if accepted_bates in band_labels:
             final_bates = [accepted_bates]
             _clear_unconfirmed()
             next_state = {"accepted": accepted_bates, "unresolved": False, "reason": None}
@@ -654,11 +661,16 @@ def reconcile_rerun_bates(
     else:
         final_bates = []
         existing_reason = _existing_bates_reason()
-        if was_unresolved or candidate_labels or "unconfirmed_bates" in reason_codes:
+        if was_unresolved or candidate_labels or "unconfirmed_bates" in reason_codes or repaired_failed_page:
             msg = (
                 existing_reason
                 or prev_unresolved_reason
-                or "Possible Bates stamp could not be confirmed. Check the original."
+                or (
+                    "This page could not be read before and no Bates stamp was found after re-run, "
+                    "while other pages are stamped. Check the original."
+                    if repaired_failed_page and not candidate_labels
+                    else "Possible Bates stamp could not be confirmed. Check the original."
+                )
             )
             _set_unconfirmed(msg)
             next_state = {"accepted": None, "unresolved": True, "reason": msg}

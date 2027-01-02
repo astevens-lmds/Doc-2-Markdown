@@ -3726,12 +3726,24 @@ def rerun_job_page(job_id, page_num):
             if isinstance(page_bates_entry.get("reason"), str)
             else None
         )
+        # A page that failed before and is now readable but unstamped, in a job whose other
+        # pages carry Bates labels, must stay visibly flagged rather than silently leave the queue.
+        job_has_stamps = any(
+            isinstance(v, dict) and isinstance(v.get("accepted"), str)
+            for k, v in next_bates_state.items() if k != str(page_num)
+        ) or any(d.get("bates") for d in old_details if d["number"] != page_num)
+        repaired_failed_page = (
+            prev_status == "failed"
+            and page_report.status not in ("failed", "blank", "skipped")
+            and job_has_stamps
+        )
         page_report, updated_bates_entry = reconcile_rerun_bates(
             page_report,
             accepted_bates=accepted_bates,
             was_unresolved=was_unresolved,
             prev_unresolved_reason=prev_unresolved_reason,
             stamp_candidates=stamp_candidates,
+            repaired_failed_page=repaired_failed_page,
         )
         if updated_bates_entry["accepted"] is not None or updated_bates_entry["unresolved"]:
             next_bates_state[str(page_num)] = updated_bates_entry
