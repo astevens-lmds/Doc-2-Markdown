@@ -178,8 +178,10 @@ class _Directory:
         for part in components:
             # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES. Holding only metadata
             # access would not participate in Windows sharing checks.
+            # A rename opens the destination parent for adding a child.
+            # Allow that write, but never share DELETE on a pinned directory.
             handle = _call(wf.CreateFile, _extended(part), 0x81 | wc.READ_CONTROL,
-                           wc.FILE_SHARE_READ, None, wc.OPEN_EXISTING,
+                           wc.FILE_SHARE_READ | wc.FILE_SHARE_WRITE, None, wc.OPEN_EXISTING,
                            wc.FILE_FLAG_BACKUP_SEMANTICS | wf.FILE_FLAG_OPEN_REPARSE_POINT, None)
             self.handles.append(handle)
             _check(handle, part, True)

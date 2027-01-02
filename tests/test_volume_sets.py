@@ -740,7 +740,18 @@ def _plant(path, kind, tmp_path):
             os.chdir(here)
         return server
     old = time.time() - 3600   # aged well past the 60 s abandoned-lock threshold
-    os.utime(path, (old, old), follow_symlinks=False)
+    if os.name == "nt":
+        # Set the age of the link itself. os.utime lacks no-follow support here.
+        import datetime
+        import win32file as wf
+        handle = wf.CreateFile(str(path), 0x100, 7, None, wf.OPEN_EXISTING,
+                               wf.FILE_FLAG_OPEN_REPARSE_POINT | wf.FILE_FLAG_BACKUP_SEMANTICS, None)
+        try:
+            wf.SetFileTime(handle, None, None, datetime.datetime.fromtimestamp(old, datetime.timezone.utc))
+        finally:
+            handle.Close()
+    else:
+        os.utime(path, (old, old), follow_symlinks=False)
 
 
 KIND_WORDS = {"fifo": "FIFO", "symlink": "symbolic link", "dangling": "symbolic link",
