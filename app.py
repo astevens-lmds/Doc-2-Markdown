@@ -245,9 +245,19 @@ def config_api():
             try:
                 if len(changes["input_roots"]) > MAX_INPUT_ROOTS:
                     raise ValueError
-                changes["input_roots"] = list(dict.fromkeys(
-                    _input_root(value) for value in changes["input_roots"]))
+                if fs.WINDOWS:
+                    # Store the spelling for the form, and the approved target
+                    # separately. The latter is never accepted from the client.
+                    targets = {value: _input_root(value) for value in changes["input_roots"]}
+                    changes["input_roots"] = list(targets)
+                    changes["input_root_targets"] = targets
+                else:
+                    changes["input_roots"] = list(dict.fromkeys(
+                        _input_root(value) for value in changes["input_roots"]))
             except (ValueError, OSError, RuntimeError):
+                if fs.WINDOWS:
+                    return jsonify(error="Choose an existing subfolder on a connected drive or share. "
+                                         "Drive roots, your profile, links and junctions are refused."), 400
                 return jsonify(error="Each allowed folder must be an existing absolute folder, "
                                      "not / or your home folder"), 400
         days = changes.get("retention_days", config["retention_days"])
@@ -328,17 +338,20 @@ class InputDenied(Exception):
     """A local path that is not a regular file under an allowed folder."""
 
 
-def _outside_windows_roots(path, roots):
+def _input_path(path, roots):
     # Check the spelling before any stat or resolve that could contact a UNC server.
-    if not fs.WINDOWS:
-        return False
-    if not any(path.is_relative_to(root) for root in roots):
-        return True
+    if not path.is_absolute():
+        raise InputDenied()
+    if fs.WINDOWS:
+        path = fs.map_root(path, roots)
+        if not any(path.is_relative_to(root) for root in roots.values()):
+            raise InputDenied()
     try:
-        fs.validate(path)
-    except (OSError, ValueError):
-        return True
-    return False
+        if fs.linked(fs.validate(path)):
+            raise InputDenied()
+        return path.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        raise InputDenied() from None
 
 
 def _input_root(value):
@@ -348,7 +361,9 @@ def _input_root(value):
     path = Path(value if fs.WINDOWS else value.strip()).expanduser()
     if not path.is_absolute():
         raise ValueError("Folder must be absolute")
-    resolved = fs.validate(path).resolve(strict=True)
+    if fs.WINDOWS and path == path.parent:
+        raise ValueError("Folder too broad")
+    resolved = fs.resolved_directory(path)
     home = Path.home()
     if (not resolved.is_dir() or resolved == resolved.parent
             or (home.is_dir() and resolved.samefile(home))):
@@ -357,12 +372,14 @@ def _input_root(value):
 
 
 def _allowed_roots(config):
-    """Configured roots that still resolve to themselves (no swapped-in links)."""
-    roots = []
+    """Drop links and remapped drives. Old settings already stored resolved names."""
+    roots = {}
+    approved = config.get("input_root_targets", {}) if fs.WINDOWS else {}
     for value in config.get("input_roots") or []:
         try:
-            if _input_root(value) == value:
-                roots.append(Path(value))
+            resolved = _input_root(value)
+            if resolved == approved.get(value, value):
+                roots[Path(value).expanduser()] = Path(resolved)
         except (ValueError, OSError, RuntimeError):
             continue
     return roots
@@ -385,13 +402,8 @@ def _stage_local_input(value, roots, destination, max_bytes):
     if not isinstance(value, str) or not value or "\0" in value:
         raise InputDenied()
     path = Path(value).expanduser()
-    if not path.is_absolute() or _outside_windows_roots(path, roots) or fs.linked(path):
-        raise InputDenied()
-    try:
-        path = fs.validate(path).resolve(strict=True)
-    except (OSError, RuntimeError):
-        raise InputDenied() from None
-    root = next((r for r in roots if path.is_relative_to(r) and path != r), None)
+    path = _input_path(path, roots)
+    root = next((r for r in roots.values() if path.is_relative_to(r) and path != r), None)
     if root is None or path.suffix.lower() not in _input_suffixes():
         raise InputDenied()
     flags = os.O_RDONLY | fs.NOFOLLOW
@@ -2249,13 +2261,8 @@ def _open_allowed_dir(value, roots):
     if not isinstance(value, str) or not value.strip() or "\0" in value:
         raise InputDenied()
     path = Path(value if fs.WINDOWS else value.strip()).expanduser()
-    if not path.is_absolute() or _outside_windows_roots(path, roots) or fs.linked(path):
-        raise InputDenied()
-    try:
-        resolved = fs.validate(path).resolve(strict=True)
-    except (OSError, RuntimeError):
-        raise InputDenied() from None
-    root = next((r for r in roots if resolved == r or resolved.is_relative_to(r)), None)
+    resolved = _input_path(path, roots)
+    root = next((r for r in roots.values() if resolved == r or resolved.is_relative_to(r)), None)
     if root is None or not resolved.is_dir():
         raise InputDenied()
     flags = os.O_RDONLY | fs.NOFOLLOW | fs.DIRECTORY
@@ -2397,8 +2404,11 @@ def inspect_path():
     # Check if the allowed path is a folder first.
     if isinstance(value, str) and value.strip() and "\0" not in value:
         raw_path = Path(value if fs.WINDOWS else value.strip()).expanduser()
-        if (raw_path.is_absolute() and not _outside_windows_roots(raw_path, roots)
-                and not fs.linked(raw_path) and raw_path.is_dir()):
+        try:
+            is_folder = _input_path(raw_path, roots).is_dir()
+        except InputDenied:
+            is_folder = False
+        if is_folder:
             try:
                 folder, files, skipped, total_bytes, truncated = _scan_allowed_folder(value, roots)
             except InputDenied:
@@ -4126,13 +4136,8 @@ def _resolve_reveal_target(job_id=None, part=None, path=None):
         if not roots:
             raise InputDenied()
         raw = Path(path if fs.WINDOWS else path.strip()).expanduser()
-        if not raw.is_absolute() or _outside_windows_roots(raw, roots) or fs.linked(raw):
-            raise InputDenied()
-        try:
-            resolved = fs.validate(raw).resolve(strict=True)
-        except (OSError, RuntimeError):
-            raise InputDenied() from None
-        root = next((r for r in roots if resolved == r or resolved.is_relative_to(r)), None)
+        resolved = _input_path(raw, roots)
+        root = next((r for r in roots.values() if resolved == r or resolved.is_relative_to(r)), None)
         if root is None:
             raise InputDenied()
         flags = os.O_RDONLY | fs.NOFOLLOW

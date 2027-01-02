@@ -67,7 +67,8 @@ def _open_private_dir(path, *, dir_fd=None, create=True):
     info = fs.fstat(fd)
     if (not stat.S_ISDIR(info.st_mode) or not fs.private(fd, info)):
         fs.close(fd)
-        raise PermissionError(errno.EPERM, "Checkpoint folder must be private (0700, owned by you)")
+        raise PermissionError(errno.EPERM, "Checkpoint folder must be private (0700, owned by you)"
+                              + (f" ({path}). {fs.PRIVATE_FOLDER_HINT}" if fs.WINDOWS else ""))
     return fd
 
 

@@ -23,7 +23,7 @@ _os.environ["OTEL_SDK_DISABLED"] = "true"
 
 import logging
 
-__version__ = "3.4.0a1"
+__version__ = "3.4.0a2"
 __version_date__ = "2027-01-02"
 
 logging.getLogger(__name__).addHandler(logging.NullHandler())

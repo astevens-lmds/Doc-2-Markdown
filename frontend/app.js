@@ -342,7 +342,7 @@ function initDoc2MdApp() {
             }
             if (data.features) state.features = data.features;
             if (state.features.show_in_explorer && $('input-roots')) {
-                $('input-roots').placeholder = 'C:\\Records\nD:\\CaseFiles';
+                $('input-roots').placeholder = 'S:\\Clients\\CaseFiles\n\\\\server\\share\\Records';
             }
             state.systemMemoryGb = data.system_memory_gb || null;
             state.lowMemoryMachine = Boolean(data.low_memory_machine);

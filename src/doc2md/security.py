@@ -42,6 +42,8 @@ def private_dir(path):
     with fs.pin(path) as ref:
         safe = stat.S_ISDIR(info.st_mode) and fs.private(ref, info)
     if not safe:
+        if fs.WINDOWS:
+            raise PathDenied(f"Private folder required at {path}. {fs.PRIVATE_FOLDER_HINT}")
         raise PathDenied()
     return path.resolve(strict=True)
 
@@ -157,14 +159,17 @@ class Limits:
         return cls(**values)
 
 
-def _roots(paths):
+def _roots(paths, aliases=None):
     for path in paths:
         try:
             path = Path(path).expanduser()
             if fs.WINDOWS and path.root and path == path.parent:
                 raise PathDenied()
             if path.is_absolute() and fs.validate(path).is_dir():
-                yield path.resolve(strict=True)
+                resolved = fs.resolved_directory(path)
+                if fs.WINDOWS and aliases is not None:
+                    aliases[path] = resolved
+                yield resolved
         except (ValueError, RuntimeError, OSError):
             continue
 
@@ -179,9 +184,10 @@ class PathPolicy:
 
     def __init__(self, private, limits, client_roots=None):
         self.private, self.limits = private, limits
-        roots = tuple(_roots(os.getenv("DOC2MD_ALLOWED_ROOTS", "").split(os.pathsep)))
+        self.aliases = {}
+        roots = tuple(_roots(os.getenv("DOC2MD_ALLOWED_ROOTS", "").split(os.pathsep), self.aliases))
         writes = os.getenv("DOC2MD_WRITE_ROOTS")
-        configured_writes = roots if writes is None else tuple(_roots(writes.split(os.pathsep)))
+        configured_writes = roots if writes is None else tuple(_roots(writes.split(os.pathsep), self.aliases))
         home = Path.home()
         for path in roots + configured_writes:
             if path == path.parent or (home.is_dir() and path.samefile(home)):
@@ -195,8 +201,9 @@ class PathPolicy:
     def _narrow(self, client_roots):
         if fs.WINDOWS:
             # An untrusted roots/list must never provoke a lookup on another SMB server.
-            client_roots = [p for p in client_roots if any(Path(p).drive.lower() == root.drive.lower()
-                                                          for root in self.roots)]
+            mapped = (fs.map_root(Path(p), self.aliases) for p in client_roots)
+            client_roots = [p for p in mapped if any(p.drive.lower() == root.drive.lower()
+                                                     for root in self.roots)]
         client = tuple(_roots(client_roots))
         self.roots = _intersect(self.roots, client)
         self.writes = _intersect(self.writes, client)
@@ -241,8 +248,10 @@ class PathPolicy:
             if fs.WINDOWS and bool(path.drive) != bool(path.root):
                 raise PathDenied()
             path = self.roots[0] / path
-            if fs.WINDOWS and not any(path.is_relative_to(root) for root in self.roots):
-                raise PathDenied()
+            if fs.WINDOWS:
+                path = fs.map_root(path, self.aliases)
+                if not any(path.is_relative_to(root) for root in self.roots):
+                    raise PathDenied()
             fs.validate(path, missing=write or missing)
             if fs.linked(path):
                 raise PathDenied()

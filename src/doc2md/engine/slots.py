@@ -162,7 +162,8 @@ class SlotPool:
         with fs.pin(path) as ref:
             safe = not fs.linked(path) and fs.private(ref, info)
         if not safe:
-            raise PermissionError("Slot folder must be private")
+            raise PermissionError("Slot folder must be private"
+                                  + (f" ({path}). {fs.PRIVATE_FOLDER_HINT}" if fs.WINDOWS else ""))
 
     def _ensure(self):
         self._ensure_dir(self.folder)

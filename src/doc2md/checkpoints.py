@@ -96,7 +96,8 @@ class FileCheckpointStore:
         info = fs.fstat(fd)
         if not fs.private(fd, info, forbidden=0o022):
             fs.close(fd)
-            raise ValueError("Checkpoint folder must be private (owned by you, not group or world writable)")
+            raise ValueError("Checkpoint folder must be private (owned by you, not group or world writable)"
+                             + (f" ({self.folder}). {fs.PRIVATE_FOLDER_HINT}" if fs.WINDOWS else ""))
         self._fd = fd
         return fd
 
