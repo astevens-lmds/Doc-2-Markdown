@@ -47,7 +47,7 @@ tesseract --version
 .\.venv\Scripts\doc2md app           # native Edge WebView2 window (or add --browser)
 ```
 
-The model download is a one-time network operation for public weights. For offline setup use the verified model bundle described below. Run `doc2md convert`, `batch`, or `doc2md-mcp.exe` from the same `Scripts` folder. To build the unsigned installer locally with Inno Setup 6 (`ISCC.exe`), run `.\windows\build_windows_installer.ps1`.
+The model download is a one-time network operation for public weights. For offline setup use the verified model bundle described below. Run `doc2md convert`, `batch`, or `doc2md-mcp.exe` from the same `Scripts` folder. To build the unsigned installer locally with Inno Setup 6 (`ISCC.exe`), run `.\windows\build_windows_installer.ps1` (Inno Setup is used instead of a frozen bundle so worker processes and the isolated Python 3.12 environment match the macOS launcher and stay small and easy to audit). Docling + Tesseract remains the Windows OCR default; see [docs/review/windows-ocr-eval.md](docs/review/windows-ocr-eval.md) for the offline comparison against `Windows.Media.Ocr`.
 
 Use trusted local inputs and outputs. Windows directory pins block renaming, reparse points including junctions are refused, and publishing uses a non-replacing rename. Close editors holding an output open if Windows refuses a move. Existing backups stay in place. Windows flushes checkpoint files before rename but lacks the POSIX directory fsync used here. Crash recovery tests cover process termination, not power loss.
 

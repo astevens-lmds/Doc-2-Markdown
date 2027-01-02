@@ -73,8 +73,9 @@ try {
     Write-Host "3. Starting installed app on 127.0.0.1:$Port ..."
     $stdoutLog = Join-Path $WorkDir "launcher.stdout.log"
     $stderrLog = Join-Path $WorkDir "launcher.stderr.log"
+    $startScript = Join-Path $InstallDir "start_windows.ps1"
     $ServerProc = Start-Process -FilePath "powershell.exe" `
-        -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $InstallDir "start_windows.ps1"), "-NoOpen", "--port", "$Port" `
+        -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$startScript`"", "-NoOpen", "--port", "$Port" `
         -WorkingDirectory $InstallDir `
         -RedirectStandardOutput $stdoutLog `
         -RedirectStandardError $stderrLog `

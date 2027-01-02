@@ -9,16 +9,26 @@
     subfolders. doc2md creates its own private data directories with owner-only
     NTFS ACLs on first write and refuses pre-created folders.
 #>
-[CmdletBinding()]
-param(
-    [switch]$SetupModels,
-    [switch]$NoOpen,
-    [Parameter(ValueFromRemainingArguments = $true)]
-    [string[]]$AppArgs
-)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+# Parse arguments manually without [CmdletBinding()] so both PowerShell-style
+# (-NoOpen, -Browser, -SetupModels, -Port 5055) and CLI-style (--no-open,
+# --browser, --port 5055) flags work identically in Windows PowerShell 5.1 and pwsh 7.
+$SetupModels = $false
+$NoOpen = $false
+$AppArgs = [System.Collections.Generic.List[string]]::new()
+for ($i = 0; $i -lt $args.Count; $i++) {
+    $tok = [string]$args[$i]
+    switch -Regex ($tok) {
+        '^(?i:-SetupModels|--setup-models)$' { $SetupModels = $true; break }
+        '^(?i:-NoOpen|--no-open)$'           { $NoOpen = $true; break }
+        '^(?i:-Browser|--browser)$'          { $AppArgs.Add("--browser"); break }
+        '^(?i:-Port|--port)$'                { $AppArgs.Add("--port"); break }
+        default                              { $AppArgs.Add($tok); break }
+    }
+}
 
 # Local-only: disable telemetry and remote model lookups before any Python import.
 # Never set DOC2MD_ALLOW_CLOUD here.
@@ -188,24 +198,26 @@ if ($SetupModels) {
     exit $LASTEXITCODE
 }
 
-$LaunchArgs = @("-m", "doc2md", "app")
+$LaunchArgs = [System.Collections.Generic.List[string]]::new()
+$LaunchArgs.Add("-m")
+$LaunchArgs.Add("doc2md")
+$LaunchArgs.Add("app")
 $hasPortArg = $false
-if ($AppArgs) {
-    foreach ($arg in $AppArgs) {
-        if ($arg -eq "--port" -or $arg -like "--port=*") {
-            $hasPortArg = $true
-            break
-        }
+foreach ($arg in $AppArgs) {
+    if ($arg -eq "--port" -or $arg -like "--port=*") {
+        $hasPortArg = $true
+        break
     }
 }
 if (-not $hasPortArg -and $env:DOC2MD_PORT -and $env:DOC2MD_PORT.Trim()) {
-    $LaunchArgs += @("--port", $env:DOC2MD_PORT.Trim())
+    $LaunchArgs.Add("--port")
+    $LaunchArgs.Add($env:DOC2MD_PORT.Trim())
 }
 if ($NoOpen) {
-    $LaunchArgs += "--no-open"
+    $LaunchArgs.Add("--no-open")
 }
-if ($AppArgs) {
-    $LaunchArgs += $AppArgs
+foreach ($arg in $AppArgs) {
+    $LaunchArgs.Add($arg)
 }
 
 Write-Host "Starting Doc-2-Markdown (local only - 127.0.0.1)..."

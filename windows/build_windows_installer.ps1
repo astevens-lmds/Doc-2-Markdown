@@ -19,6 +19,8 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 if (-not $OutputDir) {
     $OutputDir = Join-Path $RepoRoot "dist"
+} else {
+    $OutputDir = [System.IO.Path]::GetFullPath($OutputDir)
 }
 
 $InitFile = Join-Path $RepoRoot "src\doc2md\__init__.py"

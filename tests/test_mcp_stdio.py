@@ -172,7 +172,7 @@ def test_stdio_contract_pdf_ocr_resources_and_restart(tmp_path):
                 jsonschema.Draft202012Validator.check_schema(tool[key])
         caps = client.call("get_capabilities")
         assert caps["egress"].startswith("LOCAL ONLY")
-        assert caps["version"] == "3.4.0a1"
+        assert caps["version"] == "3.4.0a3"
         assert client.call("inspect_document", path="doc.pdf")["page_count"] == 2
         client.call("convert_document", path="doc.pdf", mode="cloud_vision", error="CLOUD_DISABLED")
         client.call("convert_document", path="doc.pdf", ai={"provider": "remote"}, error="INVALID_OPTIONS")
