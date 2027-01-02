@@ -169,8 +169,20 @@ _crash_publish(Path(sys.argv[1]), sys.argv[2] == "True", int(sys.argv[3]))
         target = _publish(out, "Original", split)
         child = subprocess.run([sys.executable, "-c", program, str(out), str(split), str(step)], timeout=60)
         assert child.returncode in (0, 9), step
+        # Windows also counts exclusive creates of the Markdown and journal
+        # files. A kill before the hash is committed must leave those bytes.
+        unrecorded = {}
+        for stage in out.glob(".doc2md-stage-*"):
+            recorded = export._load_journal(stage).get("files", {})
+            for path in stage.rglob("*"):
+                if (path.is_file() and path.name not in (".journal", ".lock")
+                        and path.relative_to(stage).as_posix() not in recorded):
+                    unrecorded[path] = path.read_bytes()
         export.publish_output(out / "other.txt", out / "other.md", "unrelated")
-        assert not list(out.glob(".doc2md-stage-*")), step
+        stages = list(out.glob(".doc2md-stage-*"))
+        assert bool(stages) == bool(unrecorded), step
+        assert {p: p.read_bytes() for stage in stages for p in stage.rglob("*")
+                if p.is_file() and p.name not in (".journal", ".lock")} == unrecorded, step
         saved = list(out.glob("record.volumes.replaced-*" if split else ".doc2md-replaced/*.md"))
         if target.exists():
             saved.append(target)

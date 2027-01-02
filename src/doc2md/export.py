@@ -190,12 +190,15 @@ def _report(kept):
 
 def _write_output(staged, content, output_format):
     if output_format == "markdown":
+        # A Windows process running elevated can default to Administrators
+        # ownership even under a private folder. Set the user SID at creation.
+        opener = fs.open if fs.WINDOWS else None
         if isinstance(content, str):
-            with open(staged, "x", encoding="utf-8", newline="") as stream:
+            with open(staged, "x", encoding="utf-8", newline="", opener=opener) as stream:
                 stream.write(content)
         else:
             # Streamed from page checkpoints: the whole text is never in memory.
-            with open(staged, "xb") as stream:
+            with open(staged, "xb", opener=opener) as stream:
                 visible = False
                 for chunk in content.iter_markdown():
                     stream.write(chunk.encode("utf-8"))
@@ -554,14 +557,16 @@ def _empty_entry(path, directory):
 REPLACED_FOLDER = ".doc2md-replaced"
 
 
-def _publish(stage, staged, target, *, directory=False, backup=None, previous=None, record=None):
+def _publish(stage, staged, target, *, members=(), backup=None, previous=None, record=None):
     """Install under the destination lock and undo a move-aside only by exclusive rename."""
+    directory = bool(members)
     original_acl = None
     try:
         if fs.WINDOWS:
             if backup and not directory:
                 original_acl = fs.export_acl(backup, previous, private=True)
             identity = file_identity(staged)
+            children = {name: file_identity(staged / name) for name in members}
         _install(stage, staged, target, directory=directory)
     except OSError as error:
         if not backup:
@@ -592,6 +597,10 @@ def _publish(stage, staged, target, *, directory=False, backup=None, previous=No
         # back over the newly installed bytes.
         try:
             fs.export_acl(target, identity, directory=directory)
+            # Members were created with protected ACLs. Reset just the known
+            # files, by identity, never a recursive walk of a shared folder.
+            for name, child_id in children.items():
+                fs.export_acl(target / name, child_id)
         except OSError:
             detail = f" The previous export is in {backup}." if backup else ""
             raise PermissionError(errno.EACCES, "Export installed but could not inherit folder permissions." + detail,
@@ -748,7 +757,8 @@ class _Stage:
 
 def _write_journal(stage, journal):
     staged = stage / (_JOURNAL + ".new")
-    with fs.pin(stage), open(staged, "x" if fs.WINDOWS else "w", encoding="utf-8") as stream:
+    with fs.pin(stage), open(staged, "x" if fs.WINDOWS else "w", encoding="utf-8",
+                             opener=fs.open if fs.WINDOWS else None) as stream:
         json.dump(journal, stream)
         stream.flush()
         os.fsync(stream.fileno())
@@ -1209,7 +1219,7 @@ def publish_volumes(source, target, body, split_pages, output_format="markdown",
                     replaced = _move_aside(stage, planned)
             for folder in numbered_folders(planned):
                 try:
-                    _publish(stage, built, folder, directory=True, backup=replaced, previous=previous)
+                    _publish(stage, built, folder, members=digests, backup=replaced, previous=previous)
                     break
                 except FileExistsError:
                     if replaced:

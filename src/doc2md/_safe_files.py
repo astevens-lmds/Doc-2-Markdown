@@ -349,8 +349,8 @@ def export_acl(path, identity, *, directory=False, private=False, restore=None):
     """Change only the renamed NTFS object. Return its old descriptor for rollback.
 
     Same-volume moves retain the source DACL. Unprotecting an empty DACL
-    discards stage permissions and inherits the destination's entries. Windows
-    propagates inheritable entries to the unprotected files of a volume set.
+    discards stage permissions and inherits the destination's entries. Members
+    of a volume set start protected and must each be reset separately.
     """
     with _parent(path, None) as target:
         handle = _call(wf.CreateFile, _extended(target), wc.READ_CONTROL | wc.WRITE_DAC | 0x81,
