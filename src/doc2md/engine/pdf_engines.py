@@ -11,6 +11,8 @@ from __future__ import annotations
 import contextlib
 import re
 import threading
+from collections import Counter
+from itertools import groupby
 
 from .docling_engine import DoclingEngine
 from .model import PageResult, WindowContext, WindowOutput, ocr_failed
@@ -57,27 +59,57 @@ _BATES = re.compile(r"(?<![A-Za-z0-9])((?:[A-Z]|[A-Z][A-Z0-9]{0,10}[A-Z])(?:[_-]
                     r"[ _-]?(\d{5,10})(?![0-9])")
 _NOT_BATES = {"MRN", "DOB", "PAGE", "PG", "ZIP", "FAX", "TEL", "PHONE", "ACCT", "ACCOUNT", "ID", "NPI", "DEA",
               "SSN", "CLAIM", "CASE", "INV", "INVOICE", "PO", "REF", "ICD", "CPT", "NDC", "RX", "LOT", "NO",
-              "DATE", "TIME", "ORDER", "VISIT", "ENC", "FIN", "CSN", "HAR", "EXT"}
+              "DATE", "TIME", "ORDER", "VISIT", "ENC", "FIN", "CSN", "HAR", "EXT", "ACCESSION", "SPECIMEN", "SPEC", "ACCN", "ACC", "SAMPLE"}
+_RECORD_PREFIX = re.compile(
+    r"\b(?:accession|specimen|sample|accn|mrn|dob|npi|acct|lab\s+ref|receipt|tracking|encounter|report|(?<!protective )order)"
+    r"(?:\s+(?:no\.?|number|id))?[\s:#-]*$", re.I)
+_RANGE_JOIN = re.compile(r"\s*(?:through|to|[-–—])\s*", re.I)
+_CITATION = re.compile(
+    r"\b(?:see(?: .+ at)?|source|record at|exhibit|ex\.|cited at|refer to|enclosures?)\s*[:#]?\s*$", re.I)
+_STAMP_COMPANION = re.compile(
+    r"page\s+\d+(?:\s+of\s+\d+)?|bates(?:\s+no\.?)?|(?:highly\s+)?confidential(?:ity)?"
+    r"|attorneys?['’]?\s+eyes\s+only|subject\s+to\s+(?:a\s+)?protective\s+order|protective\s+order"
+    r"|(?:produced|electronically\s+signed)\s+by\s+[\w.,'’& -]+|production"
+    r"|(?:printed\s+(?:on\s+)?|print\s+date:\s*)?\d{1,2}/\d{1,2}/\d{2}(?:\d{2})?(?:\s+(?:at\s+)?\d{1,2}:\d{2}(?:\s+[ap]m)?)?"
+    r"|[\w.-]+\.(?:pdf|tiff?|docx?)|[-–—|:#]", re.I)
+
+
+# Restrict extra run-final companions to recognizable facility or caption text.
+_FOOTER_TITLE = re.compile(
+    r"[\w.'’& -]+(?:hospital|clinic|medical (?:center|records))"
+    r"|[\w.'’& -]+ v\.? [\w.'’& -]+,? (?:case )?no\.? [\w-]+", re.I)
+
+
+def stamp_matches(line):
+    """Yield (label, start offset, needs corroboration) in source text order."""
+    matches = list(_BATES.finditer(line))
+    if any(_RANGE_JOIN.fullmatch(line[a.end():b.start()]) for a, b in zip(matches, matches[1:])):
+        return
+    # Two stamps can share a single OCR cell. Keep their separate offsets for
+    # placement checks, but never treat one as the other's companion text.
+    context = _BATES.sub(lambda m: " " * len(m[0]), line) if len(matches) > 1 else line
+    for match in matches:
+        before, after = context[:match.start()].strip(), context[match.end():].strip()
+        if _RECORD_PREFIX.search(before) or _NOT_BATES.intersection(re.split("[_-]", match[1])):
+            continue
+        if _CITATION.search(before) or before.endswith(("(", "[", ",")) or after.startswith((")", "]", ",", ";")):
+            continue
+        period = after == "."
+        if not period and _STAMP_COMPANION.sub("", after).strip():
+            continue
+        if _STAMP_COMPANION.sub("", before).strip() and not (
+                not after and line[:match.start()].endswith("  ") and _FOOTER_TITLE.fullmatch(before)):
+            continue
+        yield match[0].replace(" ", ""), match.start(), period
 
 
 def find_bates(text: str):
-    """The Bates label on a page (``ABC0001234``, ``SMITH-MED 000123``), or None.
-
-    A heuristic: only the last six and first four non-empty lines are
-    searched (Bates stamps sit in a footer or header), common record labels
-    such as MRN or DOB are ignored, and the last match wins.
-    """
-    lines = [line for line in text.splitlines() if line.strip()]
-    for region in (lines[-6:], lines[:4]):
-        found = None
-        for line in region:
-            for match in _BATES.finditer(line.replace("*", "").replace("`", "")):
-                parts = re.split(r"[_-]", match.group(1).upper())
-                if not any(part in _NOT_BATES for part in parts):
-                    found = match.group(1) + match.group(0)[len(match.group(1)):].strip(" ")
-        if found:
-            return found
-    return None
+    """Strict fallback for text without coordinates. Never resolve competing labels by line order."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    labels = {label for line in lines[:4] + lines[-6:]
+              for label, _, period in stamp_matches(line.replace("*", "").replace("`", "").replace("\\_", "_"))
+              if not period}
+    return labels.pop() if len(labels) == 1 else None
 
 
 def _bates_parts(label):
@@ -85,40 +117,88 @@ def _bates_parts(label):
     return (match[1], len(match[2]), int(match[2])) if match else None
 
 
-def consistent_bates(labels: dict, pages: int) -> dict:
-    """Keep only one consistent Bates series: ``{page: label}`` -> the labels that share the
-    most common prefix and digit width and whose numbers rise with the page order.
+def bates_ranges(labels):
+    """Summarize validated labels in page order without spanning two productions."""
+    ranges = {}
+    for label in labels:
+        prefix = _bates_parts(label)[0]
+        item = ranges.setdefault(prefix, dict(prefix=prefix, first_bates=label, pages_with_bates=0))
+        item["last_bates"] = label
+        item["pages_with_bates"] += 1
+    return list(ranges.values())
 
-    A lone label in a multi-page selection is dropped: one match is more likely a
-    record number than a Bates stamp.
-    """
-    import bisect
-    series = {}
-    for number, label in labels.items():
+
+def _suspect_tail(previous, tail):
+    """A short tail can be a digit misread repeated at the same position."""
+    if len(tail) > 2 or len(tail) >= len(previous):
+        return False
+    _, width, offset = previous[-1][2]
+    # Compare with the preceding run without ever substituting predicted labels.
+    changes = set()
+    for n, value, _ in tail:
+        expected = str(n + offset).zfill(width)
+        changed = [i for i, (a, b) in enumerate(zip(expected, str(value).zfill(width))) if a != b]
+        if len(changed) != 1:
+            return False
+        changes.add(changed[0])
+    return len(changes) == 1
+
+
+def consistent_bates(labels: dict, pages: int) -> dict:
+    """Accept ordered, independently numbered excerpts and productions."""
+    counts = Counter(labels.values())
+    observations = []
+    for n, label in sorted(labels.items()):
         parts = _bates_parts(label)
-        if parts is not None:
-            series.setdefault(parts[:2], []).append((number, parts[2]))
-    if not series:
-        return {}
-    best = max(series.values(), key=lambda items: (len(items), -min(n for n, _ in items)))
-    best.sort()
-    # Longest strictly increasing run of Bates numbers in page order.
-    tails, tail_index, previous = [], [], [None] * len(best)
-    for i, (_, value) in enumerate(best):
-        at = bisect.bisect_left(tails, value)
-        if at == len(tails):
-            tails.append(value)
-            tail_index.append(i)
-        else:
-            tails[at], tail_index[at] = value, i
-        previous[i] = tail_index[at - 1] if at else None
-    keep, i = [], tail_index[-1]
-    while i is not None:
-        keep.append(best[i][0])
-        i = previous[i]
-    if len(keep) < 2 and pages > 1:
-        return {}
-    return {number: labels[number] for number in sorted(keep)}
+        if parts and counts[label] == 1:
+            prefix, width, value = parts
+            observations.append((n, value, (prefix, width, value - n)))
+    # Ignore isolated noise in the middle before grouping. An offset appearing
+    # on alternating pages is not a consecutive section.
+    offsets = Counter(key for _, _, key in observations)
+    supported = [item for item in observations if offsets[item[2]] >= 2 or item == observations[-1]]
+    runs = [list(group) for _, group in groupby(supported, key=lambda item: item[2])]
+    sections = [run for run in runs if len(run) >= 2 or run is runs[-1]]
+    accepted = {}
+    seen = set()
+    for prefix, group in groupby(sections, key=lambda run: run[0][2][0]):
+        # A new production can restart, but cannot switch back to an old prefix.
+        if prefix in seen:
+            continue
+        seen.add(prefix)
+        for run in _increasing_sections(list(group), runs[-1], pages):
+            accepted.update((number, labels[number]) for number, _, _ in run)
+    return accepted
+
+
+def _increasing_sections(runs, final, pages):
+    """Maximize covered pages. Break ties in favor of resuming the same offset."""
+    scores = []
+    parents = []
+    for i, run in enumerate(runs):
+        _, first, key = run[0]
+        score = (len(run), 0) if len(run) > 1 or pages == 1 else (0, 0)
+        parent = None
+        for j in range(i):
+            previous = runs[j]
+            _, last, prior = previous[-1]
+            if prior[1] != key[1] or last >= first:
+                continue
+            if run is final and _suspect_tail(previous, run):
+                continue
+            count, resumed = scores[j]
+            candidate = (count + len(run), resumed + (prior == key))
+            if candidate > score:
+                score, parent = candidate, j
+        scores.append(score)
+        parents.append(parent)
+
+    i = max(range(len(runs)), key=scores.__getitem__)
+    chain = []
+    while i is not None and scores[i][0]:
+        chain.append(runs[i])
+        i = parents[i]
+    return reversed(chain)
 
 
 # --- triage -------------------------------------------------------------------------------
@@ -137,7 +217,7 @@ def classify(path: str, pages: list, check_cancel=lambda: None, page_done=lambda
 
 
 def classify_triage(path: str, pages: list, check_cancel=lambda: None, page_done=lambda n: None) -> dict:
-    """Phase 3b per-page triage: ``{number: (legacy_kind, triage_class, (w, h))}``."""
+    """Phase 3b per-page triage: ``{number: (legacy_kind, triage_class, (w, h), reasons)}``."""
     from ..readers.pdf import _library_output_to_log
     reader = converter()
     out = {}
@@ -146,7 +226,7 @@ def classify_triage(path: str, pages: list, check_cancel=lambda: None, page_done
             check_cancel()
             page = doc[number - 1]
             tr = triage_pdf_page(page, reader.fitz)
-            out[number] = (tr.kind, tr.triage, (float(page.rect.width), float(page.rect.height)))
+            out[number] = (tr.kind, tr.triage, (float(page.rect.width), float(page.rect.height)), tr.reasons)
             page_done(number)
     return out
 
@@ -318,12 +398,21 @@ class FastPathEngine:
             triage = ctx.triages.get(number, BLANK if kind == "blank" else DIGITAL_CLEAN)
             results.append(PageResult(number=number, status="blank" if kind == "blank" else "ok",
                                       engine=self.name, text=text, headers=headers, nonempty=nonempty,
-                                      kind=kind, triage=triage, tier="tier0", bates=find_bates(text)))
+                                      kind=kind, triage=triage, tier="tier0"))
             page_done(number)
         return WindowOutput(pages=results)
 
 
 # --- per-page path ------------------------------------------------------------------------
+
+def trusted_ocr(reader, page, number, warnings):
+    """Never fall back to suspect PDF text or tables, even on an OCR failure."""
+    text, error = reader._try_ocr(page)
+    if error or not text.strip():
+        warnings.append(f"Page {number}: local OCR failed ({error or 'empty result'}).")
+        return f"[Page {number} extraction failed. Review the original.]\n", "failed"
+    return text, "ok"
+
 
 class PerPageEngine:
     name = "pymupdf"
@@ -373,7 +462,7 @@ class PerPageEngine:
                     number=number, status=status, engine=self.name, text=text,
                     warnings=warnings, kind="blank" if status == "blank" else kind,
                     triage=BLANK if status == "blank" else triage, tier="legacy",
-                    bates=find_bates(text), retry=ocr_failed(warnings),
+                    retry=ocr_failed(warnings),
                 ))
                 page_done(number)
         return WindowOutput(pages=results)
@@ -404,7 +493,9 @@ class PerPageEngine:
                     page = doc[number - 1]
                     kind = ctx.kinds.get(number, "text")
                     warnings, status, text = [], "ok", ""
-                    if kind == "blank":
+                    if number in ctx.untrusted:
+                        text, status = trusted_ocr(reader, page, number, warnings)
+                    elif kind == "blank":
                         status = "blank"
                     else:
                         preflight = ctx.preflight.get(number)
@@ -413,11 +504,13 @@ class PerPageEngine:
                             detect_headers=ctx.detect_headers, use_ai=False,
                             preflight=tuple(preflight) if preflight is not None else None,
                             warnings=warnings)
-                    text = reader._with_tables(text, tables.get(number - 1))
+                    raw_ocr = text if status == "ok" and (ctx.force_ocr or kind in ("scan", "faint")) else None
+                    if number not in ctx.untrusted:
+                        text = reader._with_tables(text, tables.get(number - 1))
                     triage = ctx.triages.get(number, BLANK if status == "blank" else kind)
                     results.append(PageResult(number=number, status=status, engine=self.name, text=text,
-                                              warnings=warnings, kind=kind, triage=triage, tier="legacy",
-                                              bates=find_bates(text), retry=ocr_failed(warnings)))
+                                              warnings=warnings, kind=kind, triage=triage, tier="legacy", raw_ocr=raw_ocr,
+                                              retry=ocr_failed(warnings)))
                     page_done(number)
         return WindowOutput(pages=results, warnings=window_warnings)
 
@@ -430,4 +523,11 @@ ENGINES = {
 
 
 def run_window(engine: str, ctx: WindowContext, pages: list, check_cancel, page_done) -> WindowOutput:
-    return ENGINES[engine]().run_window(ctx, pages, check_cancel, page_done)
+    from .trust import audit_window
+    worker = ENGINES[engine]()
+    # FastPathEngine produces an entire window at once. Its progress is
+    # reported by the parent once the audit and checkpoint are complete.
+    notify = (lambda n: None) if engine == FastPathEngine.name else page_done
+    output = worker.run_window(ctx, pages, check_cancel, notify)
+    audit_window(ctx, output, getattr(worker, "ocr_lines", {}), check_cancel)
+    return output

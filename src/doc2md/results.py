@@ -14,6 +14,20 @@ class PageReport:
     triage: Optional[str] = None    # digital_clean | digital_complex | scan_standard | scan_hard | blank
     engine: Optional[str] = None    # pymupdf4llm | docling | pymupdf
     fallback: bool = False          # True when Tier 1 fell back to local OCR
+    source_chars: int = 0
+    lost_chars: int = 0
+    lost_ratio: float = 0
+    pleading_numbers_removed: int = 0
+    running_lines_removed: int = 0
+    bates: list = field(default_factory=list)
+    needs_review: bool = False
+    reasons: list = field(default_factory=list)
+    reason_codes: list = field(default_factory=list)
+    lost_digits: int = 0
+
+    def review(self):
+        return {key: value for key, value in asdict(self).items()
+                if key not in ("number", "status", "triage", "engine", "fallback")}
 
 
 @dataclass(frozen=True)
@@ -166,7 +180,7 @@ class ConversionResult:
         return AllPagesFailed(f"No page could be converted: pages {ranges(failed)} failed. "
                               "Nothing was written; review the original (is OCR installed?).",
                               dict(failed_pages=failed, failed_ranges=ranges(failed),
-                                   page_counts=self.page_counts()))
+                                   page_counts=self.page_counts(), trust_summary=self.trust_summary()))
 
     def accounting(self) -> str:
         """One line that accounts for every page, failed ranges collapsed."""
@@ -179,6 +193,21 @@ class ConversionResult:
             line += f" (failed: {ranges(self.failed_pages)})"
         return line
 
+    def trust_summary(self) -> dict:
+        from .engine.pdf_engines import bates_ranges
+
+        totals = {key: sum(getattr(p, key) for p in self.pages)
+                  for key in ("source_chars", "lost_chars", "lost_digits", "pleading_numbers_removed", "running_lines_removed")}
+        selected = [p for p in self.pages if p.status != "skipped"]
+        labeled = [p for p in selected if p.bates]
+        return dict(**totals, lost_ratio=totals["lost_chars"] / max(1, totals["source_chars"]),
+                    pages_with_loss=sum(bool(p.lost_chars) for p in self.pages),
+                    bates_ranges=bates_ranges(p.bates[0] for p in labeled),
+                    pages_with_bates=len(labeled), bates_total_pages=len(selected),
+                    bates_range_incomplete=bool(labeled and (not selected[0].bates or not selected[-1].bates)),
+                    first_bates=labeled[0].bates[0] if labeled else None,
+                    last_bates=labeled[-1].bates[-1] if labeled else None)
+
     def to_dict(self, include_markdown: bool = True) -> dict:
         pages_data = []
         for p in self.pages:
@@ -189,9 +218,10 @@ class ConversionResult:
                 item["engine"] = p.engine
             if p.fallback:
                 item["fallback"] = True
+            item.update(p.review())
             pages_data.append(item)
         data = {"source": asdict(self.source) if self.source else None,
-                "pages": pages_data, "warnings": list(self.warnings),
+                "trust_summary": self.trust_summary(), "pages": pages_data, "warnings": list(self.warnings),
                 "method": self.method, "usage": asdict(self.usage), "elapsed_s": self.elapsed_s,
                 "status": self.status, "page_counts": self.page_counts(),
                 "failed_ranges": ranges(self.failed_pages)}
@@ -215,6 +245,7 @@ class PageInfo:
     images: int
     kind: str              # legacy coarse kind: text | scan | faint | blank
     triage: str = ""       # digital_clean | digital_complex | scan_standard | scan_hard | blank
+    scan_table: bool = False
 
 
 @dataclass(frozen=True)
@@ -239,7 +270,7 @@ class InspectReport:
             counts[cls] = counts.get(cls, 0) + 1
         return counts
 
-    def estimate(self, workers: Optional[int] = None, window_pages: int = 32) -> dict:
+    def estimate(self, workers: Optional[int] = None, window_pages: int = 32, *, min_parallel_windows=3) -> dict:
         """Preflight estimate for a long job: page mix and expected time.
 
         ``workers`` is the cap; the estimate uses what the execution planner would
@@ -252,21 +283,19 @@ class InspectReport:
         triages = [p.triage or p.kind for p in self.pages]
         uses_docling = any(t in TIER1_CLASSES for t in triages) and models.models_ready()
         windows = -(-len(kinds) // max(1, window_pages))
-        if uses_docling:
-            planned_workers = Execution(max_workers=workers, window_pages=window_pages).worker_count(
-                windows, docling=True,
-            )
-        else:
-            planned_workers = Execution(workers=workers, window_pages=window_pages).worker_count(
-                windows, docling=False,
-            )
+        execution = Execution(window_pages=window_pages, min_parallel_windows=min_parallel_windows,
+                              max_workers=workers if uses_docling else None,
+                              workers=None if uses_docling else workers)
+        planned_workers = execution.worker_count(windows, docling=uses_docling)
+        timing = dict(docling=uses_docling, isolated=min_parallel_windows <= 1,
+                      scan_tables=sum(p.scan_table for p in self.pages))
         counts = {kind: kinds.count(kind) for kind in ("text", "scan", "faint", "blank")}
         scanned = counts["scan"] + counts["faint"]
         return {"pages": len(kinds), "text_pages": counts["text"], "scanned_pages": scanned,
                 "blank_pages": counts["blank"],
                 "scanned_share": round(scanned / len(kinds), 3) if kinds else 0.0,
-                "workers": planned_workers, "est_seconds": round(estimate_seconds(triages, planned_workers), 1),
-                "summary": describe_estimate(triages, planned_workers) if kinds else ""}
+                "workers": planned_workers, "est_seconds": round(estimate_seconds(triages, planned_workers, **timing), 1),
+                "summary": describe_estimate(triages, planned_workers, **timing) if kinds else ""}
 
     @property
     def scanned_pages(self) -> list:

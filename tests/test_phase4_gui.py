@@ -743,6 +743,8 @@ def test_phase3b_integration_images_docling_workers_and_rerun_cache_clear(web, t
     insp = web.post("/api/inspect", data={"file": (io.BytesIO(scanned.read_bytes()), "scan120.pdf")}).json
     assert insp["uses_docling"] is True
     assert insp["workers"] == 2
+    assert insp["low_memory_estimate"]["workers"] == 1
+    assert insp["low_memory_estimate"]["est_seconds"] > insp["est_seconds"]
     assert insp["docling_workers"] == 2
     assert insp["triage_counts"]["scan_standard"] == 120
 

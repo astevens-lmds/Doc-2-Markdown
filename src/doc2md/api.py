@@ -316,6 +316,7 @@ def convert(path, options: Optional[ConvertOptions] = None, *,
                 triage=pageset.triages.get(n) or None,
                 engine=pageset.engines.get(n) or None,
                 fallback=bool(pageset.fallbacks.get(n)),
+                **pageset.audits.get(n, {}),
             )
             for n in range(1, page_count + 1)
         )
@@ -410,6 +411,7 @@ def _inspect_open_pdf(path: Path, copy: Path, fingerprint: _Fingerprint) -> Insp
                     images=len(page.get_images()),
                     kind=tr.kind,
                     triage=tr.triage,
+                    scan_table=tr.kind in ("scan", "faint") and "table_grid" in tr.reasons,
                 ))
             pages = tuple(page_infos)
             metadata = {k: v for k, v in (doc.metadata or {}).items() if v}

@@ -529,6 +529,7 @@ def test_default_workers_fit_memory(monkeypatch):
     import psutil
     from doc2md.engine import slots
     monkeypatch.delenv("DOC2MD_PAGE_WORKERS", raising=False)
+    monkeypatch.delenv("DOC2MD_MEMORY_GB", raising=False)
     monkeypatch.setattr(slots.os, "cpu_count", lambda: 10)
     for gigabytes, expected in ((16, 4), (24, 6), (64, 8), (4, 1)):
         monkeypatch.setattr(psutil, "virtual_memory", lambda g=gigabytes: types.SimpleNamespace(total=g << 30))
@@ -758,3 +759,29 @@ def test_older_checkpoints_with_an_ocr_error_are_retried():
            "w": ["Page 3: local OCR failed (TesseractNotFoundError)."]}
     assert PageResult.from_json(old).retry
     assert not PageResult.from_json(dict(old, w=[])).retry
+
+
+@pytest.mark.parametrize("text", [
+    "The treating physician recommended conservative care (Ex. C, LMDS-000654).",
+    "Plaintiff testified that the pain began after the collision (Ex. C, LMDS-000783). ",
+    "Please see the record at LMDS-000441. Sincerely,",
+    "As reflected at LMDS-000441, the patient declined surgery.",
+    "[LMDS-000441]",
+    "Specimen ID S2025000101",
+])
+def test_bates_cited_in_text_is_not_a_stamp(text):
+    from doc2md.engine.pdf_engines import find_bates
+    assert find_bates(f"Body text.\n{text}") is None
+
+
+@pytest.mark.parametrize("line,label", [
+    ("LMDS-000003", "LMDS-000003"),
+    ("CONFIDENTIAL - SUBJECT TO PROTECTIVE ORDER LMDS-000003", "LMDS-000003"),
+    ("Page 3 of 10   LMDS-000003", "LMDS-000003"),
+    ("Highly Confidential - Attorneys' Eyes Only   DEF_00000041", "DEF_00000041"),
+    ("Produced by Defendant   MERCY-HOSP-000041", "MERCY-HOSP-000041"),
+    ("SMITH-MED 000123", "SMITH-MED000123"),
+])
+def test_stamp_lines_with_page_numbers_and_legends(line, label):
+    from doc2md.engine.pdf_engines import find_bates
+    assert find_bates(f"Body text of the record.\n{line}") == label

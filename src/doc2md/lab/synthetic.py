@@ -391,7 +391,37 @@ def build_mobi(path):
     Path(path).write_bytes(database + header + body)
 
 
+PLEADING_LINES = [
+    "IN THE SYNTHETIC CIRCUIT COURT",
+    "Plaintiff requests relief under the following facts.",
+    "On 01/19/2026 the invoice totaled $1,234.56.",
+    "28 tablets were provided at 10 mg each.",
+]
+
+
+def build_pleading_pdf(path, numbers=range(1, 29), x=30):
+    with _fitz().open() as doc:
+        page = doc.new_page(width=PAGE_W, height=PAGE_H)
+        for n in numbers:
+            page.insert_text((x, 48 + 25 * (n - 1)), str(n), fontsize=10)
+        _lines(page, PLEADING_LINES, x=90, y=98, size=12, gap=25)
+        doc.save(path)
+
+
+def build_running_pdf(path, pages=4):
+    with _fitz().open() as doc:
+        for n in range(1, pages + 1):
+            page = doc.new_page(width=PAGE_W, height=PAGE_H)
+            page.insert_text((72, 36), "Synthetic clinic record", fontsize=10)
+            page.insert_text((72, 156), "Keep this repeated body line.", fontsize=12)
+            page.insert_text((72, 205), f"Encounter number {n}.", fontsize=12)
+            page.insert_text((72, 740), "Confidential copy", fontsize=10)
+            page.insert_text((72, 765), f"LMDS-{122 + n:06d}", fontsize=10)
+        doc.save(path)
+
+
 FIXTURES = [
+    Fixture("pleading_pdf", "pleading.pdf", build_pleading_pdf, " ".join(PLEADING_LINES)),
     Fixture("text_pdf", "record.pdf", build_text_pdf, TEXT_REFERENCE),
     Fixture("text_pdf_legacy", "record.pdf", build_text_pdf, TEXT_REFERENCE,
             options={"use_pymupdf4llm": False}),
@@ -518,3 +548,60 @@ class FakeOcr:
         if text is None:
             raise TimeoutError("synthetic OCR timeout")
         return text
+
+
+def build_calibration_pdf(path, pages):
+    """A full-page 180 dpi scan on each sheet, with a distinct Bates stamp."""
+    with _fitz().open() as doc:
+        for number in range(1, pages + 1):
+            pix = _render_bates_page_pixmap(BATES_HEADER, SCAN_BATES_BODY, f"LMDS-{number:06d}")
+            page = doc.new_page(width=PAGE_W, height=PAGE_H)
+            page.insert_image(page.rect, stream=pix.tobytes("jpeg", jpg_quality=85))
+        doc.save(path)
+
+
+def build_bad_digits_pdf(path):
+    """Visible 1234567890, but the embedded ToUnicode swaps 1 and 9."""
+    with _fitz().open() as doc:
+        page = doc.new_page(width=PAGE_W, height=PAGE_H)
+        page.insert_text((72, 120), "Dose 19 mg on 01/19/2026", fontsize=21)
+        font = page.get_fonts()[0][0]
+        cmap = doc.get_new_xref()
+        doc.update_object(cmap, "<<>>")
+        doc.update_stream(cmap, b"""
+/CIDInit /ProcSet findresource begin 12 dict begin begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Test def /CMapType 2 def
+1 begincodespacerange <00> <FF> endcodespacerange
+1 beginbfrange <20> <7E> <0020> endbfrange
+2 beginbfchar <31> <0039> <39> <0031> endbfchar
+endcmap CMapName currentdict /CMap defineresource pop end end""")
+        doc.xref_set_key(font, "ToUnicode", f"{cmap} 0 R")
+        doc.save(path)
+
+
+def build_cid_digits_pdf(path, *, missing_map=False, bad_gid=False):
+    """Embedded Type 0 font with an optional missing ToUnicode stream."""
+    fitz = _fitz()
+    with fitz.open() as doc:
+        page = doc.new_page(width=PAGE_W, height=PAGE_H)
+        font = page.insert_font(fontname="synthetic", fontbuffer=fitz.Font("helv").buffer)
+        page.insert_text((80, 150), "19 mg 12345", fontname="synthetic")
+        if missing_map:
+            doc.xref_set_key(font, "ToUnicode", "null")
+        if bad_gid:
+            descendant = int(doc.xref_get_key(font, "DescendantFonts")[1][1:].split()[0])
+            doc.xref_set_key(descendant, "CIDToGIDMap", "/Invalid")
+        doc.save(path)
+
+
+def build_ranked_headings_pdf(path):
+    """Combine a Docling 16 pt heading with a 15 pt Tier 0 heading."""
+    import io
+    table, text = io.BytesIO(), io.BytesIO()
+    build_table_pdf(table)
+    build_text_pdf(text)
+    fitz = _fitz()
+    with fitz.open(stream=table, filetype="pdf") as doc, fitz.open(stream=text, filetype="pdf") as notes:
+        doc.insert_pdf(notes, from_page=1, to_page=1)
+        doc.save(path)

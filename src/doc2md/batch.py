@@ -128,6 +128,7 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
         converted = convert(input_path, options, execution=execution)
         result["warnings"] = list(converted.warnings)
         result["pages"] = [page.status for page in converted.pages]
+        result["trust_summary"] = converted.trust_summary()
         if converted.outcome == "failed":
             converted.release()
             raise converted.all_failed()  # nothing converted: no output, not even .partial

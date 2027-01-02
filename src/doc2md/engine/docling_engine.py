@@ -127,6 +127,7 @@ def _get_converter(artifacts_path: Path, ocr_backend: str, *, force_full_page_oc
         threads = 2 if os.environ.get("OMP_THREAD_LIMIT") != "1" else 1
         pipeline_options = PdfPipelineOptions(
             artifacts_path=artifacts_path,
+            generate_parsed_pages=do_ocr,
             do_ocr=do_ocr,
             do_table_structure=do_tables,
             do_code_enrichment=False,
@@ -179,8 +180,7 @@ def _export_page_markdown(doc, page_no: int) -> str:
     """Export one 1-based page from a DoclingDocument as clean Markdown.
 
     Includes both ``BODY`` and ``FURNITURE`` content layers so page headers,
-    page footers, and Bates labels are preserved (opt-in header/footer
-    stripping is deferred to Phase 3c).
+    page footers, and Bates labels are available for the document-wide review pass.
     """
     from docling_core.types.doc import ContentLayer
 
@@ -194,7 +194,6 @@ def _export_page_markdown(doc, page_no: int) -> str:
 def _fallback_tesseract_page(reader, doc, number: int, kind: str, triage: str, ctx: WindowContext,
                              tables: dict, reason: str, *, include_page_warning: bool) -> PageResult:
     """Run the legacy Tesseract/PyMuPDF path for a single fallen-back page."""
-    from .pdf_engines import find_bates
 
     page = doc[number - 1]
     warnings: list[str] = []
@@ -206,18 +205,24 @@ def _fallback_tesseract_page(reader, doc, number: int, kind: str, triage: str, c
             kind=kind, triage=triage, tier="tier1_fallback", fallback=True, retry=False,
         )
     preflight = ctx.preflight.get(number)
-    text, status = reader._page_text(
-        page, number, kind, "",
-        use_ocr=ctx.force_ocr, use_vision=False,
-        detect_headers=ctx.detect_headers, use_ai=False,
-        preflight=tuple(preflight) if preflight is not None else None,
-        warnings=warnings,
-    )
-    text = reader._with_tables(text, tables.get(number - 1))
+    if number in ctx.untrusted:
+        from .pdf_engines import trusted_ocr
+        text, status = trusted_ocr(reader, page, number, warnings)
+    else:
+        text, status = reader._page_text(
+            page, number, kind, "",
+            use_ocr=ctx.force_ocr, use_vision=False,
+            detect_headers=ctx.detect_headers, use_ai=False,
+            preflight=tuple(preflight) if preflight is not None else None,
+            warnings=warnings,
+        )
+    raw_ocr = text if status == "ok" and (ctx.force_ocr or kind in ("scan", "faint")) else None
+    if number not in ctx.untrusted:
+        text = reader._with_tables(text, tables.get(number - 1))
     return PageResult(
-        number=number, status=status, engine="pymupdf", text=text,
+        number=number, status=status, engine="pymupdf", text=text, raw_ocr=raw_ocr,
         warnings=warnings, kind=kind, triage=triage, tier="tier1_fallback",
-        bates=find_bates(text), fallback=True, retry=True,
+        fallback=True, retry=True,
     )
 
 
@@ -299,7 +304,6 @@ def _fallback_image_window(ctx: WindowContext, pages: list[int], check_cancel, p
                            reason: str, *, models_missing: bool) -> WindowOutput:
     """Lazily seek and OCR an image window with Tesseract when Docling is unavailable."""
     from PIL import Image
-    from .pdf_engines import find_bates
 
     results: list[PageResult] = []
     fallback_pages: list[int] = []
@@ -344,7 +348,7 @@ def _fallback_image_window(ctx: WindowContext, pages: list[int], check_cancel, p
                 number=num, status=status, engine="pymupdf", text=fb_text,
                 warnings=p_warnings, kind="blank" if status == "blank" else kind,
                 triage=BLANK if status == "blank" else triage,
-                tier="tier1_fallback", bates=find_bates(fb_text),
+                tier="tier1_fallback",
                 fallback=True, retry=True,
             ))
             page_done(num)
@@ -361,6 +365,9 @@ class DoclingEngine:
 
     name = "docling"
 
+    def __init__(self):
+        self.ocr_lines = {}
+
     def _artifacts_path(self, ctx: WindowContext) -> Path:
         return models.models_dir(ctx.models_dir or None)
 
@@ -375,10 +382,13 @@ class DoclingEngine:
     def _run_scanned_batch(self, converter, prep_images: list, batch_pages: list[int]) -> dict[int, str]:
         """Run Docling on preprocessed scanned page images packed as a lossless in-memory PDF."""
         from docling.datamodel.base_models import DocumentStream
+        from .trust import ocr_lines
 
         pdf_bytes = _images_to_pdf_bytes(prep_images)
         stream = DocumentStream(name="window.pdf", stream=io.BytesIO(pdf_bytes))
         result = converter.convert(stream)
+        for page in result.pages:
+            self.ocr_lines[batch_pages[page.page_no - 1]] = list(ocr_lines(page))
         doc = result.document
         return {
             num: _export_page_markdown(doc, idx)
@@ -389,7 +399,6 @@ class DoclingEngine:
         """Lazily seek and convert one window of image frames (TIFF/JPG/PNG) in bounded batches."""
         from PIL import Image
         from ..readers.pdf import _library_output_to_log
-        from .pdf_engines import find_bates
 
         check_cancel()
         artifacts = self._artifacts_path(ctx)
@@ -477,7 +486,7 @@ class DoclingEngine:
                                             results_by_page[num] = PageResult(
                                                 number=num, status="ok", engine="pymupdf", text=fb_text,
                                                 warnings=p_warnings, kind=kind, triage=triage,
-                                                tier="tier1_fallback", bates=find_bates(fb_text),
+                                                tier="tier1_fallback",
                                                 fallback=True, retry=True,
                                             )
                                         else:
@@ -490,7 +499,6 @@ class DoclingEngine:
                                     results_by_page[num] = PageResult(
                                         number=num, status="ok", engine=self.name, text=text,
                                         warnings=p_warnings, kind=kind, triage=triage, tier="tier1",
-                                        bates=find_bates(text),
                                     )
                                 page_done(num)
                         else:
@@ -512,7 +520,7 @@ class DoclingEngine:
                                                 engine=self.name, text=text, warnings=p_warnings,
                                                 kind="blank" if is_blank else kind,
                                                 triage=BLANK if is_blank else triage,
-                                                tier="tier1", bates=find_bates(text),
+                                                tier="tier1",
                                             )
                                             page_done(num)
                                             continue
@@ -537,7 +545,7 @@ class DoclingEngine:
                                         number=num, status=status, engine="pymupdf", text=fb_text,
                                         warnings=p_warnings, kind="blank" if status == "blank" else kind,
                                         triage=BLANK if status == "blank" else triage,
-                                        tier="tier1_fallback", bates=find_bates(fb_text),
+                                        tier="tier1_fallback",
                                         fallback=True, retry=True,
                                     )
                                     page_done(num)
@@ -565,7 +573,7 @@ class DoclingEngine:
         if ctx.source_kind == "image":
             return self._run_image_window(ctx, pages, check_cancel, page_done)
         from ..readers.pdf import _library_output_to_log
-        from .pdf_engines import converter as pdf_reader, find_bates
+        from .pdf_engines import converter as pdf_reader
 
         check_cancel()
         artifacts = self._artifacts_path(ctx)
@@ -637,7 +645,7 @@ class DoclingEngine:
                                     number=num, status="ok", engine=self.name, text=text,
                                     kind=ctx.kinds.get(num, "text"),
                                     triage=ctx.triages.get(num, DIGITAL_COMPLEX),
-                                    tier="tier1", bates=find_bates(text),
+                                    tier="tier1",
                                 )
                             page_done(num)
                     else:
@@ -654,7 +662,7 @@ class DoclingEngine:
                                             number=num, status="ok", engine=self.name, text=text,
                                             kind=ctx.kinds.get(num, "text"),
                                             triage=ctx.triages.get(num, DIGITAL_COMPLEX),
-                                            tier="tier1", bates=find_bates(text),
+                                            tier="tier1",
                                         )
                                         page_done(num)
                                         continue
@@ -741,7 +749,7 @@ class DoclingEngine:
                                             results_by_page[num] = PageResult(
                                                 number=num, status="ok", engine="pymupdf", text=fb_text,
                                                 warnings=p_warnings, kind=kind, triage=triage,
-                                                tier="tier1_fallback", bates=find_bates(fb_text),
+                                                tier="tier1_fallback",
                                                 fallback=True, retry=True,
                                             )
                                         else:
@@ -754,7 +762,6 @@ class DoclingEngine:
                                     results_by_page[num] = PageResult(
                                         number=num, status="ok", engine=self.name, text=text,
                                         warnings=p_warnings, kind=kind, triage=triage, tier="tier1",
-                                        bates=find_bates(text),
                                     )
                                 page_done(num)
                         else:
@@ -775,7 +782,7 @@ class DoclingEngine:
                                                 engine=self.name, text=text, warnings=list(prep.warnings),
                                                 kind="blank" if (not text.strip() and kind == "faint") else kind,
                                                 triage=BLANK if (not text.strip() and kind == "faint") else triage,
-                                                tier="tier1", bates=find_bates(text),
+                                                tier="tier1",
                                             )
                                             page_done(num)
                                             continue
@@ -808,7 +815,6 @@ class DoclingEngine:
                            check_cancel=lambda: None, page_done=lambda n: None) -> WindowOutput:
         """Convert standalone image frames (TIFF, JPG, PNG) through the exact same Tier 1 path."""
         from ..readers.pdf import _library_output_to_log
-        from .pdf_engines import find_bates
 
         artifacts = models.models_dir(models_override or None)
         use_docling = (
@@ -856,7 +862,7 @@ class DoclingEngine:
                         results.append(PageResult(
                             number=num, status="ok", engine=self.name, text=text,
                             warnings=p_warnings, kind=tr.kind, triage=tr.triage,
-                            tier="tier1", bates=find_bates(text),
+                            tier="tier1",
                         ))
                         page_done(num)
                         continue
@@ -868,7 +874,7 @@ class DoclingEngine:
                         results.append(PageResult(
                             number=num, status="ok", engine="pymupdf", text=fb_text,
                             warnings=p_warnings, kind=tr.kind, triage=tr.triage,
-                            tier="tier1_fallback", bates=find_bates(fb_text),
+                            tier="tier1_fallback",
                             fallback=True, retry=True,
                         ))
                     elif tr.kind == "faint":
@@ -914,7 +920,6 @@ class DoclingEngine:
                 warnings=p_warnings, kind="blank" if status == "blank" else tr.kind,
                 triage=BLANK if status == "blank" else tr.triage,
                 tier="tier1_fallback" if is_fb else "legacy",
-                bates=find_bates(fb_text),
                 fallback=is_fb,
                 retry=is_fb or ocr_failed(p_warnings),
             ))

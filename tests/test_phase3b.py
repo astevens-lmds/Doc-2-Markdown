@@ -273,6 +273,7 @@ def test_docling_worker_budget_formula(monkeypatch):
     import psutil
 
     monkeypatch.delenv("DOC2MD_PAGE_WORKERS", raising=False)
+    monkeypatch.delenv("DOC2MD_MEMORY_GB", raising=False)
     monkeypatch.setattr(slots.os, "cpu_count", lambda: 10)
     # Without Docling: 16->4, 24->6, 64->8; With Docling: 8->1, 16->2, 24->3, 32->4, 64->4
     for gb, expected_docling in ((8, 1), (16, 2), (24, 3), (32, 4), (64, 4)):
@@ -449,6 +450,8 @@ def test_docling_preserves_headers_footers_and_bates_across_scan_table_and_tiff(
             assert "Page 1 of 1" in md, name
             assert bates_label in md, name
             assert find_bates(md) == bates_label, name
+            assert res.pages[0].bates == [bates_label]
+            assert res.pages[0].source_chars > 100 and res.pages[0].lost_chars == 0
         finally:
             res.release()
 

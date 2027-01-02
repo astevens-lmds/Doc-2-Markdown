@@ -3,8 +3,8 @@
 Every page is assigned one of five deterministic classes:
 
 * ``digital_clean``   born-digital prose (including clean multi-column layouts) with intact fonts (Tier 0: pymupdf4llm)
-* ``digital_complex`` born-digital with tables (ruled or borderless) or broken font encodings (Tier 1: Docling)
-* ``scan_standard``   scanned raster page with normal contrast and alignment (Tier 1: Docling)
+* ``digital_complex`` born-digital with tables (ruled or borderless) (Tier 1: Docling)
+* ``scan_standard``   scanned raster page or digital page requiring OCR for suspect fonts (Tier 1: Docling)
 * ``scan_hard``       faint, low-contrast, skewed, noisy fax, or handwriting-heavy scan (Tier 1 now; Tier 2 hook for 3c)
 * ``blank``           truly empty or uniformly white page
 
@@ -249,14 +249,83 @@ def _analyze_blocks_fast(page, blocks) -> tuple[bool, bool, int]:
     return multi_col, borderless, body_chars
 
 
-def _has_broken_fonts(text: str) -> bool:
-    """Detect broken ToUnicode/CID font encodings (replacement chars or PUA glyphs)."""
-    stripped = "".join(ch for ch in text if not ch.isspace())
-    if len(stripped) < 20:
+def _has_broken_fonts(text: str, page, fitz) -> bool:
+    """Detect undecodable characters and suspect digit mappings without rendering."""
+    import re
+    import unicodedata
+    if not text.isascii() and any(ch == "\ufffd" or unicodedata.category(ch) == "Co" for ch in text):
+        return True
+    fonts = page.get_fonts()
+    # Base-14 and simple fonts with standard encodings have a usable built-in
+    # map even without a ToUnicode stream. CID fallback can look like ASCII.
+    suspect = []
+    for xref, _, kind, name, _, encoding, *_ in fonts:
+        if not xref:
+            continue
+        key, value = page.parent.xref_get_key(xref, "ToUnicode")
+        composite = kind == "Type0" or "CID" in kind or encoding.startswith("Identity")
+        if key == "null" and not composite and encoding in ("WinAnsiEncoding", "MacRomanEncoding",
+                                                            "StandardEncoding"):
+            continue
+        suspect.append((xref, name.split("+")[-1], composite, key, value))
+    if not suspect:
         return False
-    repl = stripped.count("\ufffd")
-    pua = sum(1 for ch in stripped if 0xE000 <= ord(ch) <= 0xF8FF)
-    return (repl / len(stripped)) > 0.02 or (pua / len(stripped)) > 0.05
+    flags = fitz.TEXTFLAGS_TEXT & ~fitz.TEXT_USE_CID_FOR_UNKNOWN_UNICODE
+    if "\ufffd" in page.get_text(flags=flags):
+        return True
+
+    def font_id(name):
+        # Font descriptors and traces use different separators and subset tags.
+        return "".join(ch for ch in name.split("+")[-1] if ch.isalnum()).casefold()
+
+    traces = page.get_texttrace()
+    for xref, name, composite, key, value in suspect:
+        glyphs = [(code, gid) for span in traces if font_id(span["font"]) == font_id(name)
+                  for code, gid, *_ in span["chars"]]
+        if not glyphs:
+            continue
+        digits = [(code, gid) for code, gid in glyphs if 48 <= code <= 57]
+        if not digits and key == "null" and not composite:
+            continue
+        if any(gid <= 0 for _, gid in digits):
+            return True
+        if composite and digits:
+            # An omitted CIDToGIDMap defaults to Identity. Explicit maps
+            # must be valid pairs of bytes, or the Identity name.
+            _, descendants = page.parent.xref_get_key(xref, "DescendantFonts")
+            ref = re.match(r"\[\s*(\d+)\s+\d+\s+R", descendants)
+            if not ref:
+                return True
+            map_type, mapping = page.parent.xref_get_key(int(ref[1]), "CIDToGIDMap")
+            if map_type == "xref":
+                raw = page.parent.xref_stream(int(mapping.split()[0]))
+                if not raw or len(raw) % 2:
+                    return True
+            elif map_type != "null" and mapping != "/Identity":
+                return True
+        if key == "xref":
+            stream = page.parent.xref_stream(int(value.split()[0])) or b""
+            if b"beginbf" not in stream and b"usecmap" not in stream:
+                return True
+        elif composite or key != "null":
+            return True
+        # A syntactically valid CMap can still swap two digits. Cross-check
+        # glyph IDs against the embedded font's independent Unicode cmap.
+        try:
+            data = page.parent.extract_font(xref)[3]
+            font = fitz.Font(fontbuffer=data) if data else fitz.Font(name)
+        except (RuntimeError, ValueError, TypeError):
+            if key == "null":
+                return True
+            continue
+        expected = {code: font.has_glyph(code) for code in range(48, 58)}
+        digit_ids = set(expected.values()) - {0}
+        for code, gid in glyphs:
+            if code in expected and (expected[code] or key == "null") and gid != expected[code]:
+                return True
+            if gid in digit_ids and code not in expected:
+                return True
+    return False
 
 
 def _analyze_grayscale(gray_np) -> tuple[bool, bool, bool, float, bool, bool]:
@@ -355,6 +424,26 @@ def triage_pil_image(image) -> PageTriage:
         scale = 800.0 / max_side
         gray = gray.resize((max(1, int(w * scale)), max(1, int(h * scale))))
     arr = np.asarray(gray, dtype=np.uint8)
+    return _triage_raster(arr, orientation)
+
+
+def _has_raster_grid(gray) -> bool:
+    """Estimate table work from the existing thumbnail, without changing OCR routing."""
+    import cv2
+    import numpy as np
+
+    def rules(ink, fraction):
+        # Allow a few pixels of skew, then keep long unbroken strokes only.
+        bands = cv2.dilate(ink, np.ones((5, 1), np.uint8))
+        kernel = np.ones((1, max(1, int(ink.shape[1] * fraction))), np.uint8)
+        rows = cv2.morphologyEx(bands, cv2.MORPH_OPEN, kernel).any(axis=1)
+        return np.count_nonzero(np.diff(rows.astype(np.int8), prepend=0) == 1)
+
+    ink = (gray < 160).astype(np.uint8)
+    return rules(ink, .45) >= 4 and rules(ink.T, .20) >= 3
+
+
+def _triage_raster(arr, orientation: str) -> PageTriage:
     is_blank, is_faint, low_contrast, skew_deg, noisy, handwriting = _analyze_grayscale(arr)
     if is_blank:
         return PageTriage(kind="blank", triage=BLANK, orientation=orientation)
@@ -369,17 +458,19 @@ def triage_pil_image(image) -> PageTriage:
         reasons.append("noisy_fax")
     if handwriting:
         reasons.append("handwriting_heavy")
+    # A grid adds processing time, but does not imply poor scan quality.
+    grid = ("table_grid",) if _has_raster_grid(arr) else ()
     if reasons:
         return PageTriage(
             kind="faint" if is_faint else "scan",
             triage=SCAN_HARD,
-            reasons=tuple(reasons),
+            reasons=tuple(reasons) + grid,
             skew_deg=skew_deg,
             low_contrast=low_contrast,
             noisy=noisy,
             orientation=orientation,
         )
-    return PageTriage(kind="scan", triage=SCAN_STANDARD, orientation=orientation)
+    return PageTriage(kind="scan", triage=SCAN_STANDARD, orientation=orientation, reasons=grid)
 
 
 def triage_pdf_page(page, fitz_mod=None) -> PageTriage:
@@ -396,6 +487,15 @@ def triage_pdf_page(page, fitz_mod=None) -> PageTriage:
         if not page.get_bboxlog():
             return PageTriage(kind="blank", triage=BLANK, orientation=orientation)
         return _triage_raster_pdf_page(page, fitz_mod, orientation)
+
+    try:
+        broken = _has_broken_fonts(text, page, fitz_mod)
+    except (RuntimeError, ValueError, TypeError, IndexError):
+        # A damaged font object must not leave a page on the native-text path.
+        broken = True
+    if broken:
+        return PageTriage(kind="scan", triage=SCAN_STANDARD, orientation=orientation,
+                          reasons=("broken_font", "untrusted_digits"))
 
     # Check if this is actually a scanned page with a Bates stamp / header-footer only
     is_scanned = False
@@ -414,9 +514,6 @@ def triage_pdf_page(page, fitz_mod=None) -> PageTriage:
     # preserves their reading order; only tables and broken fonts escalate to Tier 1.
     reasons = []
     complex_reasons = []
-    if _has_broken_fonts(text):
-        reasons.append("broken_font")
-        complex_reasons.append("broken_font")
     if _has_table_grid(page):
         reasons.append("table_grid")
         complex_reasons.append("table_grid")
@@ -444,28 +541,4 @@ def _triage_raster_pdf_page(page, fitz_mod, orientation: str) -> PageTriage:
     if pix.is_unicolor and pix.pixel(0, 0) == (255,):
         return PageTriage(kind="blank", triage=BLANK, orientation=orientation)
     arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
-    is_blank, is_faint, low_contrast, skew_deg, noisy, handwriting = _analyze_grayscale(arr)
-    if is_blank:
-        return PageTriage(kind="blank", triage=BLANK, orientation=orientation)
-    reasons = []
-    if is_faint:
-        reasons.append("faint")
-    if low_contrast and not is_faint:
-        reasons.append("low_contrast")
-    if abs(skew_deg) >= 2.0:
-        reasons.append("skewed")
-    if noisy:
-        reasons.append("noisy_fax")
-    if handwriting:
-        reasons.append("handwriting_heavy")
-    if reasons:
-        return PageTriage(
-            kind="faint" if is_faint else "scan",
-            triage=SCAN_HARD,
-            reasons=tuple(reasons),
-            skew_deg=skew_deg,
-            low_contrast=low_contrast,
-            noisy=noisy,
-            orientation=orientation,
-        )
-    return PageTriage(kind="scan", triage=SCAN_STANDARD, orientation=orientation)
+    return _triage_raster(arr, orientation)

@@ -109,8 +109,11 @@ class Service:
         row = self.store.row(job_id, policy)
         data = _summary(row)
         items = row["spec"]["items"]
-        if files:
+        if files or len(items) == 1:
             results = self.store.results(job_id)
+            if len(items) == 1 and results.get(0, {}).get("trust_summary"):
+                data["trust_summary"] = results[0]["trust_summary"]
+        if files:
             data["files"] = []
             for i in range(offset, min(len(items), offset + limit)):
                 entry = dict(results.get(i, {"status": "pending"}))

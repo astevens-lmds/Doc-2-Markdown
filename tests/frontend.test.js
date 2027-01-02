@@ -260,21 +260,24 @@ test('review header matches queue status and zoom has a single Fit control', asy
             json: async () => [{
                 job_id: jobId, status: 'done', input_name: 'redacted.pdf', filename: 'redacted.md',
                 needs_review_count: 1, screen_findings: { warning_count: 1, summary: { POSSIBLE_FAILED_REDACTION: [1] }, warnings: [{ code: 'POSSIBLE_FAILED_REDACTION', page: 1 }] },
-                accounting: '1 pages: ok 1, blank 0, failed 0, skipped 0',
+                accounting: '2 pages: ok 1, blank 1, failed 0, skipped 0',
             }],
         };
         if (url === `/api/jobs/${jobId}/pages`) return {
             ok: true,
             json: async () => ({
-                job_id: jobId, filename: 'redacted.pdf', status: 'done', total_pages: 1,
-                has_source_preview: true, accounting: '1 pages: ok 1, blank 0, failed 0, skipped 0',
+                job_id: jobId, filename: 'redacted.pdf', status: 'done', total_pages: 2,
+                trust_summary: { lost_chars: 12, first_bates: 'LMDS-000123', last_bates: 'LMDS-000123',
+                    pages_with_bates: 1, bates_total_pages: 2, bates_range_incomplete: true },
+                has_source_preview: true, accounting: '2 pages: ok 1, blank 1, failed 0, skipped 0',
                 screen_findings: { warning_count: 1, summary: { POSSIBLE_FAILED_REDACTION: [1] }, warnings: [{ code: 'POSSIBLE_FAILED_REDACTION', page: 1 }] },
-                page_details: [{ number: 1, status: 'ok', needs_review: true, reasons: ['Possible failed redaction'] }],
+                page_details: [{ number: 1, status: 'ok', needs_review: true, reasons: ['Possible failed redaction'], reason_codes: ['ocr_numeric_cells'] },
+                    { number: 2, status: 'blank' }],
             }),
         };
         if (url.startsWith(`/api/jobs/${jobId}/pages?page=1`)) return {
             ok: true,
-            json: async () => ({ markdown: '[[PAGE_START: 1]]\n\nSynthetic text', detail: { number: 1, status: 'ok', needs_review: true } }),
+            json: async () => ({ markdown: '[[PAGE_START: 1]]\n\nSynthetic text', detail: { number: 1, status: 'ok', needs_review: true, bates: ['LMDS-000123'] } }),
         };
         if (url.startsWith(`/api/jobs/${jobId}/page/1/image`)) return { ok: true, blob: async () => ({}) };
         if (url === `/api/jobs/${jobId}/page/1/rerun`) {
@@ -288,8 +291,8 @@ test('review header matches queue status and zoom has a single Fit control', asy
                     job: {
                         job_id: jobId, status: 'partial', input_name: 'redacted.pdf', filename: 'redacted.md',
                         failed_pages: [1], needs_review_count: 1,
-                        accounting: '1 pages: ok 0, blank 0, failed 1, skipped 0 (failed: 1)',
-                        page_details: [{ number: 1, status: 'failed', needs_review: true }],
+                        accounting: '2 pages: ok 0, blank 1, failed 1, skipped 0 (failed: 1)',
+                        page_details: [{ number: 1, status: 'failed', needs_review: true }, { number: 2, status: 'blank' }],
                     },
                 }),
             };
@@ -320,6 +323,13 @@ test('review header matches queue status and zoom has a single Fit control', asy
     // Header pill must say "Needs review" (matching queue), NOT "Done"
     assert.equal(get('review-status-pill').textContent, 'Needs review');
 
+    assert.match(get('review-accounting').textContent, /12 missing characters/);
+    assert.match(get('review-accounting').textContent, /Bates LMDS-000123/);
+    assert.match(get('review-accounting').textContent, /\(incomplete\), detected on 1 of 2 pages/);
+    assert.deepEqual(get('review-page-badges').children.map(el => el.textContent), ['LMDS-000123']);
+    assert.match(get('review-ocr-banner').textContent, /unreliable on 1 page\./);
+    assert.ok(!get('review-ocr-banner').classList.contains('hidden'));
+
     // Re-running a page refreshes the header pill to Partial when status becomes partial
     get('rerun-mode').value = 'auto';
     await get('btn-rerun-page').click();
@@ -328,6 +338,38 @@ test('review header matches queue status and zoom has a single Fit control', asy
     assert.equal(rerunCalled, 1);
     assert.equal(get('review-status-pill').textContent, 'Partial · .partial.md');
     assert.match(get('review-accounting').textContent, /failed 1/);
+    assert.ok(get('review-ocr-banner').classList.contains('hidden'));
+});
+
+test('review shows separate ranges and counts for combined productions', async () => {
+    const job = { job_id: 'd'.repeat(32), status: 'done', input_name: 'records.pdf', filename: 'records.md' };
+    const { get } = makeMockEnv(async url => {
+        if (url === '/api/status') return { ok: true, json: async () => ({ supported_extensions: ['.pdf'] }) };
+        if (url === '/api/jobs') return { ok: true, json: async () => [job] };
+        if (url.endsWith('/pages')) return { ok: true, json: async () => ({
+            ...job, total_pages: 5, page_details: [],
+            warnings: ['Bates references in table columns were excluded from stamp detection.'],
+            trust_summary: {
+                first_bates: 'DEF_000101', last_bates: 'PLTF000002', pages_with_bates: 5, bates_total_pages: 5,
+                bates_ranges: [
+                    { first_bates: 'DEF_000101', last_bates: 'DEF_000103', pages_with_bates: 3 },
+                    { first_bates: 'PLTF000001', last_bates: 'PLTF000002', pages_with_bates: 2 },
+                ],
+            },
+        }) };
+        return { ok: true, json: async () => ({}) };
+    });
+    frontend.initDoc2MdApp();
+    await new Promise(setImmediate);
+    const findReview = node => node.tagName === 'BUTTON' && node.textContent?.startsWith('Review')
+        ? node : (node.children || []).map(findReview).find(Boolean);
+    await findReview(get('history-list')).click();
+    await new Promise(setImmediate);
+    assert.equal(get('review-conversion-warnings').textContent,
+        'Bates references in table columns were excluded from stamp detection.');
+    assert.ok(!get('review-conversion-warnings').classList.contains('hidden'));
+    assert.match(get('review-accounting').textContent,
+        /DEF_000101 – DEF_000103 \(3 pages\), PLTF000001 – PLTF000002 \(2 pages\), detected on 5 of 5 pages/);
 });
 
 test('forced click on hidden Re-run sends no request when the feature is off', async () => {
@@ -359,4 +401,33 @@ test('forced click on hidden Re-run sends no request when the feature is off', a
     await get('btn-rerun-page').click();
     await new Promise(setImmediate);
     assert.equal(rerunCalled, 0);
+});
+
+test('upload preflight switches estimates without uploading a second time', async () => {
+    let requests = 0;
+    const { get } = makeMockEnv(async url => {
+        if (url === '/api/status') return { ok: true, json: async () => ({ supported_extensions: ['.pdf'] }) };
+        if (url === '/api/inspect') {
+            requests++;
+            return { ok: true, json: async () => ({
+                pages: 300, name: 'scan.pdf', workers: 2, est_seconds: 134,
+                low_memory_estimate: { workers: 1, est_seconds: 197 },
+            }) };
+        }
+        return { ok: true, json: async () => [] };
+    });
+    frontend.initDoc2MdApp();
+    await new Promise(setImmediate);
+    get('file-input').files = [{ name: 'scan.pdf' }];
+    await get('file-input').trigger('change');
+    await new Promise(setImmediate);
+    const meta = get('preflight-meta');
+    assert.match(meta.textContent, /2 workers/);
+    await get('btn-apply-low-mem').trigger('click');
+    assert.match(meta.textContent, /1 worker/);
+    assert.ok(meta.textContent.includes(frontend.formatDuration(197)));
+    get('opt-low-memory').checked = false;
+    await get('opt-low-memory').trigger('change');
+    assert.ok(meta.textContent.includes(frontend.formatDuration(134)));
+    assert.equal(requests, 1);
 });

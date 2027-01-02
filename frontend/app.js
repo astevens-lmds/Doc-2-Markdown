@@ -368,6 +368,8 @@ function initDoc2MdApp() {
     const presetFast = $('preset-fast');
     const presetAccurate = $('preset-accurate');
     const optForceOcr = $('opt-force-ocr');
+    const optKeepPleading = $('opt-keep-pleading');
+    const optStripRunning = $('opt-strip-running');
     const optLowMemory = $('opt-low-memory');
     const optLocalAi = $('opt-local-ai');
     const splitPagesInput = $('split-pages');
@@ -398,6 +400,8 @@ function initDoc2MdApp() {
         if (pageStartInput.value || pageEndInput.value) {
             parts.push(`pp. ${pageStartInput.value || 1}–${pageEndInput.value || '…'}`);
         }
+        if (optKeepPleading.checked) parts.push('Keep line numbers');
+        if (optStripRunning.checked) parts.push('Strip repeated margins');
         if (optLowMemory.checked) parts.push('Low memory');
         if (optLocalAi.checked) parts.push('Local AI');
         $('advanced-summary').textContent = parts.join(' · ');
@@ -406,7 +410,7 @@ function initDoc2MdApp() {
             : 'Runs 100% locally on this Mac';
     }
 
-    [outputFormatSelect, splitPagesInput, pageStartInput, pageEndInput, optLowMemory, optLocalAi].forEach(el => {
+    [outputFormatSelect, splitPagesInput, pageStartInput, pageEndInput, optKeepPleading, optStripRunning, optLowMemory, optLocalAi].forEach(el => {
         el.addEventListener('change', updateAdvancedSummary);
         el.addEventListener('input', updateAdvancedSummary);
     });
@@ -558,7 +562,14 @@ function initDoc2MdApp() {
         return dot >= 0 && PAGED_EXTENSIONS.has(lower.slice(dot));
     }
 
+    let preflight = null;
+    function refreshPreflightEstimate() {
+        if (preflight) renderPreflightInfo(preflight.info, preflight.fileCount);
+    }
+    optLowMemory.addEventListener('change', refreshPreflightEstimate);
+
     function showPreflightLoading(title, subtitle) {
+        preflight = null;
         $('preflight-card').classList.remove('hidden');
         $('preflight-title').textContent = title;
         $('preflight-meta').textContent = subtitle;
@@ -570,6 +581,7 @@ function initDoc2MdApp() {
     }
 
     function renderPreflightInfo(info, fileCount) {
+        preflight = { info, fileCount };
         $('preflight-skeleton').classList.add('hidden');
         const pill = $('preflight-type-pill');
         if (info.is_folder) {
@@ -601,7 +613,11 @@ function initDoc2MdApp() {
         if (info.pages) {
             metaParts.push(`${info.pages.toLocaleString()} page${info.pages === 1 ? '' : 's'}`);
             if (info.scanned_pages > 0) metaParts.push(`${info.scanned_pages.toLocaleString()} scanned`);
-            if (info.est_seconds != null) metaParts.push(`Est. ~${formatDuration(Math.max(1, info.est_seconds))}`);
+            const estimate = optLowMemory.checked && info.low_memory_estimate || info;
+            if (estimate.est_seconds != null) {
+                metaParts.push(`Est. ~${formatDuration(Math.max(1, estimate.est_seconds))}`);
+                if (estimate.workers) metaParts.push(`${estimate.workers} worker${estimate.workers === 1 ? '' : 's'}`);
+            }
         }
         if (info.size_mb != null) metaParts.push(`${info.size_mb} MB`);
         if (info.encrypted) metaParts.push('Password-protected (unlock before converting)');
@@ -630,6 +646,7 @@ function initDoc2MdApp() {
 
     $('btn-apply-low-mem').addEventListener('click', () => {
         optLowMemory.checked = true;
+        refreshPreflightEstimate();
         updateAdvancedSummary();
         showToast('Enabled "Use less memory" (fewer workers at once).');
     });
@@ -670,6 +687,8 @@ function initDoc2MdApp() {
         else fd.append('file', file);
         fd.append('preset', state.preset);
         fd.append('output_format', outputFormatSelect.value || 'markdown');
+        if (optKeepPleading.checked) fd.append('keep_pleading_numbers', 'true');
+        if (optStripRunning.checked) fd.append('strip_repeated_headers_footers', 'true');
         if (optLowMemory.checked) fd.append('low_memory', 'true');
         const splitVal = Number(splitPagesInput.value || 0);
         if (splitVal > 0 && isPagedFilename(file.name) && !optLocalAi.checked) {
@@ -720,6 +739,8 @@ function initDoc2MdApp() {
             path: folderPath,
             preset: state.preset,
             output_format: outputFormatSelect.value || 'markdown',
+            keep_pleading_numbers: optKeepPleading.checked,
+            strip_repeated_headers_footers: optStripRunning.checked,
             low_memory: optLowMemory.checked,
             split_pages: Number(splitPagesInput.value || 0) || 0,
             recursive: true,
@@ -1246,10 +1267,34 @@ function initDoc2MdApp() {
         const pill = $('review-status-pill');
         pill.textContent = st.label;
         pill.className = 'pill ' + st.key;
-        $('review-accounting').textContent = meta.accounting || job.accounting || '';
+        const summary = meta.trust_summary || job.trust_summary;
+        const accounting = [meta.accounting || job.accounting];
+        if (summary?.lost_chars) accounting.push(`${summary.lost_chars.toLocaleString()} missing characters`);
+        if (summary?.pleading_numbers_removed) accounting.push(`${summary.pleading_numbers_removed} line numbers removed`);
+        if (summary?.running_lines_removed) accounting.push(`${summary.running_lines_removed} margin lines removed`);
+        if (summary?.first_bates) {
+            const formatRange = ({ first_bates: first, last_bates: last }) =>
+                last && last !== first ? `${first} – ${last}` : first;
+            const range = summary.bates_ranges?.length > 1
+                ? summary.bates_ranges.map(r => `${formatRange(r)} (${r.pages_with_bates} pages)`).join(', ')
+                : formatRange(summary);
+            const coverage = summary.bates_total_pages
+                ? `, detected on ${summary.pages_with_bates} of ${summary.bates_total_pages} pages` : '';
+            accounting.push('Bates ' + range + (summary.bates_range_incomplete ? ' (incomplete)' : '') + coverage);
+        }
+        $('review-accounting').textContent = accounting.filter(Boolean).join(' · ');
         $('btn-review-volumes').classList.toggle('hidden', !(job.volumes && job.volumes.length));
         $('btn-review-finder').classList.toggle('hidden', !state.features.reveal_in_finder);
         renderRedactionBanner(statusInput.screen_findings);
+        const warnings = $('review-conversion-warnings');
+        warnings.textContent = (meta.warnings || job.warnings || []).join(' ');
+        warnings.classList.toggle('hidden', !warnings.textContent);
+        const noisyPages = details.filter(p => p.reason_codes?.includes('ocr_numeric_cells')).length;
+        const ocrBanner = $('review-ocr-banner');
+        ocrBanner.classList.toggle('hidden', !noisyPages);
+        ocrBanner.textContent = noisyPages
+            ? `OCR numeric table cells may be unreliable on ${noisyPages} page${noisyPages === 1 ? '' : 's'}. Check the original. Values were left unchanged.`
+            : '';
         $('review-filter-all').textContent = `All pages (${meta.total_pages || details.length || 1})`;
         $('review-filter-needs').textContent = `Needs review (${needsCount})`;
         $('review-filter-needs').disabled = needsCount === 0;
@@ -1282,6 +1327,8 @@ function initDoc2MdApp() {
         $('review-md-raw').textContent = '';
         $('review-md-skeleton').classList.remove('hidden');
         $('review-redaction-banner').classList.add('hidden');
+        $('review-conversion-warnings').classList.add('hidden');
+        $('review-ocr-banner').classList.add('hidden');
 
         try {
             const meta = await (await api('/api/jobs/' + encodeURIComponent(jobId) + '/pages')).json();
@@ -1430,7 +1477,10 @@ function initDoc2MdApp() {
         if (detail.status === 'failed') addPill('Failed page', 'pill failed');
         else if (detail.status === 'blank') addPill('Blank', 'pill review');
         else if (detail.low_text) addPill(`Low text (${detail.chars} chars)`, 'pill review');
-        // Phase 3b fields shown automatically when present
+        for (const label of detail.bates || []) addPill(label, 'pill');
+        for (const reason of detail.reasons || []) {
+            if (!/^(Low text|Used fallback OCR|OCR or extraction failed)/.test(reason)) addPill(reason, 'pill review');
+        }
         if (detail.triage) {
             const triageCls = detail.triage === 'scan_hard' ? 'pill review' : 'pill';
             addPill(detail.triage.replace(/_/g, ' '), triageCls);

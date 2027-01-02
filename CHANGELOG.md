@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.3.0a1] - 2027-01-01 — Page review and legal records
+
+- Compare each page with its source text or raw OCR, accounting for list bullets and HTML entities. Report missing characters and digits in CLI JSON, MCP jobs and web review. Flag losses of at least 2%, two missing digits, or a missing digit next to `$`, `/`, `.` or `%`.
+- Detect Bates stamps in displayed page margins, including rotated text layers and stamps sharing a line with a print date, facility name or case caption. For isolated stamps between 8% and about 12% from the page edge, require the outermost line and matching placement and numbering on another page.
+- Keep stamps beside medical titles, court-order legends and patient lines. Keep aligned stamps beyond the last regularly spaced index row. Show the citation warning in web review and flag ambiguous outermost table cells.
+- Choose the increasing sequence of Bates sections covering the most pages in each production. Flag conflicting sections without assigning labels. Show each prefix’s range and page count in web review, job summaries and volume indexes. Leave suspected endpoint errors for review.
+- Exclude repeated identifiers, record fields split across columns or rows, and margin citations. Flag unique unconfirmed fields and inset values only on pages without a validated label. Report how many selected pages have a validated label. Mark ranges incomplete in web review, job summaries and volume indexes when either endpoint is missing.
+- Make the PDF preview available before the web app reports a job as done or partial. Keep the saved preview status accurate if the file move fails.
+- Flag a page when 15 or more characters, or 8 or more including a digit, are lost even below the 2% ratio, so a short dropped dose or allergy line on a dense page is caught.
+- Route unreliable PDF digit mappings to local OCR. Flag unexpected characters in numeric OCR table cells and show the number of affected pages in web review. Cells are never auto-corrected.
+- Remove verified pleading line numbers by default with an option to retain them. Opt-in margin cleanup keeps the first copy in each run and protects dates, patient identifiers, confidentiality and protective order legends, and possible stamps. Flag each affected page with its removal count before assembly.
+- Rank digital Docling headings by font size when reliable. Retain existing scan and single-size headings.
+- Include concurrent model startup and extra time for ruled tables on scanned pages in estimates. Web preflight switches to the single-worker estimate with **Use less memory**. Calibrated on synthetic scans on Apple Silicon.
+
 ## [3.2.0a2] - 2026-12-31 — Phase 3b: per-page triage, preprocessing, Docling as default OCR (alpha)
 
 Clean digital pages (`digital_clean`) remain byte-identical to 3.2.0a1 / 3.1.0a1. Scanned and complex pages now use deterministic local preprocessing and Tier 1 Docling (Heron layout + TableFormer + Apple Vision `ocrmac` on macOS / Tesseract elsewhere).

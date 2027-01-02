@@ -126,7 +126,7 @@ def examine(policy, egress, tool, args):
                         recommended_mode="local_ocr",
                         triage_counts=triage_counts,
                         page_classes=page_classes,
-                        estimate=report.estimate(policy.limits.max_page_workers) if report.pages else None)
+                        estimate=report.estimate(policy.limits.max_page_workers, min_parallel_windows=1) if report.pages else None)
         with pdf(copy, policy.limits) as doc:
             if tool == "screen_hidden_text":
                 return screen(doc, source_id, args["include_text"])
@@ -200,7 +200,10 @@ def plan(policy, args):
     mode = args["mode"]
     if mode not in ("local_ocr", "force_ocr", "local_ai"):
         raise CloudDisabled()
-    spec = dict(mode=mode, items=[], format="markdown")
+    spec = dict(mode=mode, items=[], format="markdown",
+                keep_pleading_numbers=args.get("keep_pleading_numbers", False),
+                strip_repeated_headers_footers=args.get("strip_repeated_headers_footers", False),
+                bates_prefix=args.get("bates_prefix", ""))
     if mode == "local_ai":
         model = os.getenv("DOC2MD_LOCAL_MODEL")
         if not model:
@@ -346,6 +349,14 @@ def _publish(policy, spec, item, result):
     return str(actual), volumes, recovered
 
 
+def _page_detail(page, source):
+    detail = dict(number=page.number, status=page.status, **page.review())
+    # OCR cell values are document content, just like conversion warnings.
+    detail["reasons"] = [untrusted(opaque(source), reason) if "table cells" in reason else reason
+                         for reason in detail["reasons"]]
+    return detail
+
+
 def convert_one(policy, egress, spec, item, token, progress, checkpoint):
     from .engine import Execution
     from .engine.docling_engine import clear_converter_cache
@@ -360,7 +371,10 @@ def convert_one(policy, egress, spec, item, token, progress, checkpoint):
     elif spec["mode"] not in ("local_ocr", "force_ocr"):
         raise CloudDisabled()
     pages = spec.get("pages")
-    options = ConvertOptions(force_ocr=spec["mode"] == "force_ocr", ai=ai, checkpoint_store=checkpoint,
+    options = ConvertOptions(keep_pleading_numbers=spec.get("keep_pleading_numbers", False),
+                             strip_repeated_headers_footers=spec.get("strip_repeated_headers_footers", False),
+                             bates_prefix=spec.get("bates_prefix", ""),
+                             force_ocr=spec["mode"] == "force_ocr", ai=ai, checkpoint_store=checkpoint,
                              page_range=(pages["start"], pages["end"]) if pages else None)
     egress.audit("convert_folder" if spec.get("folder") else "convert_document", source,
                  "local" if ai is None else ai.provider)
@@ -428,6 +442,8 @@ def convert_one(policy, egress, spec, item, token, progress, checkpoint):
     chars = result.markdown_chars
     selected = [p for p in result.pages if p.status != "skipped"]
     return dict(status=result.status, output_path=output, chars=chars,
+                trust_summary=result.trust_summary(),
+                page_details=[_page_detail(p, source) for p in selected],
                 page_count=len(selected), method=result.method, warnings=warnings, info=info,
                 low_text_pages=low, failed_pages=result.failed_pages, blank_pages=result.blank_pages,
                 failed_ranges=ranges(result.failed_pages) or None, page_counts=result.page_counts(),
