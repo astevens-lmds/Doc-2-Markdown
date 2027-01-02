@@ -1961,8 +1961,10 @@ def _run_pages(job_id, job_dir):
                         "Post-commit input cleanup failed (job=%s, type=%s); will retry on restart",
                         job_id, type(cleanup_exc).__name__,
                     )
-        clear_converter_cache()
-        _CANCELS.pop(job_id, None)
+        try:
+            clear_converter_cache()
+        finally:
+            _CANCELS.pop(job_id, None)
 
 
 def _run_queued_job(job_id, target, args):
@@ -4315,6 +4317,10 @@ def convert_status(job_id):
     state = _get_job(job_id)
     if state is None:
         return jsonify({"error": "Unknown job"}), 404
+    # The record commits before checkpoint cleanup. Do not tell a polling
+    # client it can re-run a page while the worker still owns the job.
+    if state.get("status") in {"done", "partial"} and job_id in _CANCELS:
+        state.update(status="running", message="Finishing conversion...")
     return jsonify(_sanitize_json_value(state))
 
 
@@ -4338,12 +4344,11 @@ def estimate():
     filename = secure_filename(file.filename)
     suffix = Path(filename).suffix.lower()
 
-    # Save to a temp file for extraction
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        file.save(tmp.name)
-        tmp_path = tmp.name
-
+    # Write through the exclusive handle, then close it before extraction.
+    fd, tmp_path = fs.mkstemp(dir=TEMP_DIR, prefix=".estimate-", suffix=suffix)
     try:
+        with os.fdopen(fd, "wb") as tmp:
+            file.save(tmp)
         text = ""
         estimated_chars = 0
         page_count = 0
