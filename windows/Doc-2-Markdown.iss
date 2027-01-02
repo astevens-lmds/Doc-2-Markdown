@@ -34,6 +34,7 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 DefaultDirName={localappdata}\Programs\{#MyAppName}
+DisableDirPage=yes
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
@@ -73,11 +74,19 @@ Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Fil
 Filename: "{app}\Doc2MD.cmd"; WorkingDir: "{app}"; Description: "Launch {#MyAppName} now"; Flags: postinstall nowait unchecked skipifsilent
 
 [UninstallDelete]
-; Remove the isolated runtime venv and caches inside the program folder only.
-; NEVER delete %LOCALAPPDATA%\Doc-2-Markdown or user export folders.
+; Remove only launcher/pip-generated environments, caches, and build leftovers.
+; Inno Setup removes the files it installed and any resulting empty folders.
+; NEVER delete {app} wholesale or touch %LOCALAPPDATA%\Doc-2-Markdown or user exports.
 Type: filesandordirs; Name: "{app}\.venv-3.12"
 Type: filesandordirs; Name: "{app}\__pycache__"
-Type: filesandordirs; Name: "{app}"
+Type: filesandordirs; Name: "{app}\src\doc2md\__pycache__"
+Type: filesandordirs; Name: "{app}\src\doc2md\engine\__pycache__"
+Type: filesandordirs; Name: "{app}\src\doc2md\gui\__pycache__"
+Type: filesandordirs; Name: "{app}\src\doc2md\lab\__pycache__"
+Type: filesandordirs; Name: "{app}\src\doc2md\readers\__pycache__"
+Type: filesandordirs; Name: "{app}\build"
+Type: filesandordirs; Name: "{app}\src\*.egg-info"
+Type: files; Name: "{app}\.doc2md-installed"
 
 [Code]
 const
@@ -92,6 +101,115 @@ var
   WebView2Check: TNewCheckBox;
   TesseractCheck: TNewCheckBox;
   PythonCheck: TNewCheckBox;
+
+function NormalizeDir(const Raw: string): string;
+var
+  S: string;
+begin
+  S := Trim(Raw);
+  if (Length(S) >= 2) and (S[1] = '"') and (S[Length(S)] = '"') then
+    S := Copy(S, 2, Length(S) - 2);
+  if S = '' then
+  begin
+    Result := '';
+    Exit;
+  end;
+  Result := LowerCase(RemoveBackslashUnlessRoot(ExpandFileName(S)));
+end;
+
+function IsAncestorOrEqual(const ParentDir, ChildDir: string): Boolean;
+var
+  Prefix: string;
+begin
+  if (ParentDir = '') or (ChildDir = '') then
+  begin
+    Result := False;
+    Exit;
+  end;
+  if ParentDir = ChildDir then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if ParentDir[Length(ParentDir)] = '\' then
+    Prefix := ParentDir
+  else
+    Prefix := ParentDir + '\';
+  Result := Pos(Prefix, ChildDir) = 1;
+end;
+
+function IsForbiddenInstallDir(const CandidateRaw: string; var Reason: string): Boolean;
+var
+  Candidate, DefaultPrivate, EnvData: string;
+begin
+  Result := False;
+  Reason := '';
+  Candidate := NormalizeDir(CandidateRaw);
+  if Candidate = '' then
+    Exit;
+
+  DefaultPrivate := NormalizeDir(ExpandConstant('{localappdata}') + '\Doc-2-Markdown');
+  if IsAncestorOrEqual(DefaultPrivate, Candidate) or IsAncestorOrEqual(Candidate, DefaultPrivate) then
+  begin
+    Reason := 'Cannot install into, inside, or above Doc-2-Markdown''s private data folder (' + DefaultPrivate + ').';
+    Result := True;
+    Exit;
+  end;
+
+  EnvData := NormalizeDir(GetEnv('DOC2MD_DATA_DIR'));
+  if (EnvData <> '') and (IsAncestorOrEqual(EnvData, Candidate) or IsAncestorOrEqual(Candidate, EnvData)) then
+  begin
+    Reason := 'Cannot install into, inside, or above DOC2MD_DATA_DIR (' + EnvData + ').';
+    Result := True;
+    Exit;
+  end;
+end;
+
+function InitializeSetup(): Boolean;
+var
+  I: Integer;
+  Arg, DirArg, Reason: string;
+begin
+  Result := True;
+  for I := 1 to ParamCount do
+  begin
+    Arg := ParamStr(I);
+    if Copy(LowerCase(Arg), 1, 5) = '/dir=' then
+    begin
+      DirArg := Copy(Arg, 6, Length(Arg));
+      if IsForbiddenInstallDir(DirArg, Reason) then
+      begin
+        SuppressibleMsgBox(Reason, mbCriticalError, MB_OK, IDOK);
+        Result := False;
+        Exit;
+      end;
+    end;
+  end;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  Reason: string;
+begin
+  Result := True;
+  if CurPageID = wpSelectDir then
+  begin
+    if IsForbiddenInstallDir(WizardDirValue, Reason) then
+    begin
+      SuppressibleMsgBox(Reason, mbCriticalError, MB_OK, IDOK);
+      Result := False;
+    end;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): string;
+var
+  Reason: string;
+begin
+  Result := '';
+  if IsForbiddenInstallDir(WizardDirValue, Reason) then
+    Result := Reason;
+end;
 
 function IsWebView2Installed(): Boolean;
 var

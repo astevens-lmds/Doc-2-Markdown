@@ -32,6 +32,7 @@ Both engines ran inside the exact same **Docling Tier 1 pipeline** (Heron layout
 ## Methodology & Reproducibility
 
 - **Harness:** [`scripts/eval_windows_ocr.py`](../../scripts/eval_windows_ocr.py)
+- **Raw synthetic results:** [`docs/review/windows-ocr-eval.json`](windows-ocr-eval.json) *(synthetic fixtures only; exact JSON emitted by `--json` on the runner below)*
 - **Runner environment:** Windows Server 2025 (`10.0.26100`), Python `3.12.10` (64-bit), `DOC2MD_MEMORY_GB=16`, `docling-slim`, pinned Heron layout + TableFormer models, Tesseract CLI (`eng` + OSD), PyWinRT (`winrt-Windows.Media.Ocr`, `winrt-Windows.Graphics.Imaging`, `winrt-Windows.Globalization`, `winrt-Windows.Security.Cryptography`, `winrt-Windows.Storage.Streams`).
 - **WinRT local recognizer:** `OcrEngine.available_recognizer_languages = ["en-US"]`, `max_image_dimension = 10000`.
 - **Apples-to-apples integration:** To isolate OCR recognition quality from layout differences, `Windows.Media.Ocr` was plugged directly into Docling's `StandardPdfPipeline` as a `BaseOcrModel` subclass emitting word-level `TextCell` bounding boxes (identical to `TesseractOcrCliModel`), passing through the exact same preprocessing, Heron layout, TableFormer, and `doc2md.engine.trust` Bates validation stages.
@@ -44,10 +45,8 @@ Both engines ran inside the exact same **Docling Tier 1 pipeline** (Heron layout
 
 ## Offline & Privacy Verification
 
-Confirmed **strictly offline** by two independent checks:
-
-1. **Architecture:** `Windows.Media.Ocr.OcrEngine` executes locally via the on-device Windows Optical Character Recognition language packs installed under Windows System32/WinRT (`OcrEngine.available_recognizer_languages` reported `["en-US"]` pre-installed locally on the runner). It has no cloud endpoint, accepts only in-memory `SoftwareBitmap` objects (`GRAY8` / `BGRA8`), and requires no account or network access.
-2. **Runtime network guard:** `scripts/eval_windows_ocr.py` sets all telemetry-off environment variables (`ORT_DISABLE_TELEMETRY=1`, `HF_HUB_OFFLINE=1`, `HF_HUB_DISABLE_TELEMETRY=1`, `HF_HUB_DISABLE_UPDATE_CHECK=1`, `TRANSFORMERS_OFFLINE=1`, `DO_NOT_TRACK=1`, `OTEL_SDK_DISABLED=true`) and monkey-patches `socket.socket.connect` / `connect_ex` to reject and record every non-loopback connection attempt across the entire 19-fixture run. Both `tesseract` and `winrt` recorded **`0` outbound network attempts**.
+- **WinRT local-only architecture:** `Windows.Media.Ocr.OcrEngine` executes on-device using the local Windows OCR language packs installed under Windows (`OcrEngine.available_recognizer_languages` reported `["en-US"]` locally on the runner). It has no cloud endpoint, accepts only in-memory `SoftwareBitmap` objects (`GRAY8` / `BGRA8`), and requires no account or network access.
+- **Python socket guard (and its scope):** `scripts/eval_windows_ocr.py` sets all 7 telemetry-off environment variables (`ORT_DISABLE_TELEMETRY=1`, `HF_HUB_OFFLINE=1`, `HF_HUB_DISABLE_TELEMETRY=1`, `HF_HUB_DISABLE_UPDATE_CHECK=1`, `TRANSFORMERS_OFFLINE=1`, `DO_NOT_TRACK=1`, `OTEL_SDK_DISABLED=true`) and patches `socket.socket.connect` / `connect_ex` to block and record non-loopback Python socket attempts across the entire 19-fixture run. Both `tesseract` and `winrt` recorded **`0` Python outbound socket attempts**. **Scope caveat:** this Python-level guard cannot observe native OS sockets opened inside `tesseract.exe` or native WinRT (`Windows.Media.Ocr`) DLLs; full OS-level offline proof requires running on an air-gapped PC or under Windows Firewall outbound-deny rules.
 
 ---
 

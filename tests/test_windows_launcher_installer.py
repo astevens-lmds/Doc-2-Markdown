@@ -44,9 +44,10 @@ def test_windows_installer_invariants():
     iss = (ROOT / "windows" / "Doc-2-Markdown.iss").read_text(encoding="utf-8")
     build_ps1 = (ROOT / "windows" / "build_windows_installer.ps1").read_text(encoding="utf-8")
 
-    # Per-user, no admin rights.
+    # Per-user, no admin rights, locked install directory page.
     assert "PrivilegesRequired=lowest" in iss
     assert r"DefaultDirName={localappdata}\Programs\{#MyAppName}" in iss
+    assert "DisableDirPage=yes" in iss
 
     # Binding constraint: installer must NEVER pre-create or delete %LOCALAPPDATA%\Doc-2-Markdown.
     assert "[Dirs]" not in iss
@@ -54,6 +55,13 @@ def test_windows_installer_invariants():
     for line in non_comment_lines:
         assert r"{localappdata}\Doc-2-Markdown" not in line, f"Forbidden private data dir reference: {line}"
         assert r"{localappdata}\{#MyAppName}" not in line, f"Forbidden private data dir reference: {line}"
+
+    # Defence in depth: refuse /DIR= into, inside, or above %LOCALAPPDATA%\Doc-2-Markdown or DOC2MD_DATA_DIR.
+    assert "function IsForbiddenInstallDir" in iss
+    assert "function InitializeSetup" in iss
+    assert "function NextButtonClick" in iss
+    assert "function PrepareToInstall" in iss
+    assert "GetEnv('DOC2MD_DATA_DIR')" in iss
 
     # Checks WebView2 (official GUID) and Tesseract, offers official URLs, no silent downloads.
     assert "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" in iss
@@ -65,9 +73,17 @@ def test_windows_installer_invariants():
     assert "not WizardSilent()" in iss
     assert "-SetupModels" in iss and "unchecked skipifsilent" in iss
 
-    # Uninstaller cleans program folder only, never user data or exports.
+    # Uninstaller removes only launcher/pip-generated paths, NEVER {app} wholesale.
     assert "[UninstallDelete]" in iss
-    assert 'Name: "{app}"' in iss
+    uninst_section = iss.split("[UninstallDelete]", 1)[1].split("[Code]", 1)[0]
+    uninst_lines = [
+        line.strip() for line in uninst_section.splitlines()
+        if line.strip() and not line.strip().startswith(";")
+    ]
+    assert not any(re.search(r'Name:\s*"\{app\}"\s*$', line, re.I) for line in uninst_lines), uninst_lines
+    assert any(r'Name: "{app}\.venv-3.12"' in line for line in uninst_lines)
+    assert any(r'Name: "{app}\build"' in line for line in uninst_lines)
+    assert any(r'Name: "{app}\src\*.egg-info"' in line for line in uninst_lines)
 
     # Build script enforces allowlist and refuses reparse points.
     assert "Assert-NotReparsePoint" in build_ps1
@@ -78,16 +94,62 @@ def test_start_windows_refuses_venv_inside_private_data_dir():
     ps1 = (ROOT / "start_windows.ps1").read_text(encoding="utf-8")
     assert "Refusing to place virtual environment inside doc2md's private data folder" in ps1
     assert 'Join-Path $env:LOCALAPPDATA "Doc-2-Markdown"' in ps1
+    assert "$env:DOC2MD_DATA_DIR" in ps1
+
+
+def _make_fake_window():
+    class EventSlot:
+        def __init__(self):
+            self.handlers = []
+
+        def __iadd__(self, fn):
+            self.handlers.append(fn)
+            return self
+
+        def fire(self, *args):
+            for fn in list(self.handlers):
+                fn(*args)
+
+    core_settings = types.SimpleNamespace(IsReputationCheckingRequired=True)
+    native_wv = types.SimpleNamespace(
+        CoreWebView2=types.SimpleNamespace(Settings=core_settings),
+        CoreWebView2InitializationCompleted=EventSlot(),
+    )
+    win = types.SimpleNamespace(
+        events=types.SimpleNamespace(loaded=EventSlot(), closed=EventSlot()),
+        native=types.SimpleNamespace(webview=native_wv),
+        destroyed=False,
+    )
+
+    def _destroy():
+        win.destroyed = True
+
+    win.destroy = _destroy
+    return win, core_settings, native_wv
 
 
 def test_launcher_windows_webview2_native_window(monkeypatch):
     from doc2md import launcher
 
     events = []
+    win, core_settings, _ = _make_fake_window()
     fake_webview = types.ModuleType("webview")
-    fake_webview.settings = {"ALLOW_DOWNLOADS": False}
-    fake_webview.create_window = lambda title, url, **kw: events.append(("create_window", url, kw))
-    fake_webview.start = lambda **kw: events.append(("start", dict(fake_webview.settings), kw))
+    fake_webview.settings = {"ALLOW_DOWNLOADS": False, "ALLOW_FILE_URLS": True}
+    fake_webview.renderer = "edgechromium"
+
+    def fake_create_window(title, url, **kw):
+        events.append(("create_window", url, kw))
+        return win
+
+    def fake_start(**kw):
+        events.append(("start", dict(fake_webview.settings), kw))
+        win.events.loaded.fire()
+        if "func" in kw and kw["func"]:
+            kw["func"]()
+        win.events.closed.fire()
+
+    fake_webview.create_window = fake_create_window
+    fake_webview.start = fake_start
 
     class FakeServer:
         def serve_forever(self):
@@ -100,6 +162,7 @@ def test_launcher_windows_webview2_native_window(monkeypatch):
     monkeypatch.setitem(sys.modules, "webview", fake_webview)
     monkeypatch.setattr(launcher, "has_pywebview", lambda: True)
     monkeypatch.setattr(launcher, "has_webview2", lambda: True)
+    monkeypatch.setattr(launcher, "_pywebview_winforms_renderer", lambda: "edgechromium")
     monkeypatch.setattr(launcher, "_load_flask_app", lambda _d: object())
     monkeypatch.setattr(launcher, "_wait_ready", lambda _u: True)
     monkeypatch.setattr("werkzeug.serving.make_server", lambda host, port, *_a, **_kw: (
@@ -112,8 +175,130 @@ def test_launcher_windows_webview2_native_window(monkeypatch):
     start_events = [e for e in events if e[0] == "start"]
     assert len(start_events) == 1
     assert start_events[0][1]["ALLOW_DOWNLOADS"] is True
+    assert start_events[0][1]["ALLOW_FILE_URLS"] is False
     assert start_events[0][2]["gui"] == "edgechromium"
     assert start_events[0][2]["debug"] is False
+    assert core_settings.IsReputationCheckingRequired is False
+    assert win.destroyed is False
+
+
+@pytest.mark.parametrize("mode", ["precheck_mshtml", "runtime_mshtml"])
+def test_launcher_windows_refuses_mshtml_fallback(monkeypatch, mode, capsys):
+    """Never fall back to legacy IE/MSHTML; fall back to the default browser instead."""
+    import signal
+    from doc2md import launcher
+
+    opened_urls = []
+    created = []
+    win, _, _ = _make_fake_window()
+    fake_webview = types.ModuleType("webview")
+    fake_webview.settings = {"ALLOW_DOWNLOADS": False, "ALLOW_FILE_URLS": True}
+    fake_webview.renderer = "mshtml"
+
+    def fake_create_window(*a, **kw):
+        created.append(a)
+        return win
+
+    def fake_start(**kw):
+        if "func" in kw and kw["func"]:
+            kw["func"]()
+
+    fake_webview.create_window = fake_create_window
+    fake_webview.start = fake_start
+
+    class FakeServer:
+        def serve_forever(self):
+            pass
+
+        def shutdown(self):
+            pass
+
+    def fake_open(url):
+        opened_urls.append(url)
+        signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr(launcher.sys, "platform", "win32")
+    monkeypatch.setitem(sys.modules, "webview", fake_webview)
+    monkeypatch.setattr(launcher, "has_pywebview", lambda: True)
+    monkeypatch.setattr(launcher, "has_webview2", lambda: True)
+    monkeypatch.setattr(
+        launcher,
+        "_pywebview_winforms_renderer",
+        lambda: "mshtml" if mode == "precheck_mshtml" else None,
+    )
+    monkeypatch.setattr(launcher, "_load_flask_app", lambda _d: object())
+    monkeypatch.setattr(launcher, "_wait_ready", lambda _u: True)
+    monkeypatch.setattr(launcher.webbrowser, "open", fake_open)
+    monkeypatch.setattr("werkzeug.serving.make_server", lambda *_a, **_kw: FakeServer())
+
+    rc = launcher.run_app(port=None, browser=False, no_open=False)
+    assert rc == 0
+    assert len(opened_urls) == 1 and opened_urls[0].startswith("http://127.0.0.1:")
+    if mode == "precheck_mshtml":
+        assert created == []
+    else:
+        assert win.destroyed is True
+    assert "default browser" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("failure_kind", ["init_event_failed", "load_timeout"])
+def test_launcher_windows_blank_window_falls_back_to_browser(monkeypatch, failure_kind, capsys):
+    """Detect async WebView2 init failure or blank-window hang and fall back to browser."""
+    import signal
+    import threading
+    from doc2md import launcher
+
+    opened_urls = []
+    win, _, native_wv = _make_fake_window()
+    fake_webview = types.ModuleType("webview")
+    fake_webview.settings = {"ALLOW_DOWNLOADS": False, "ALLOW_FILE_URLS": True}
+    fake_webview.renderer = "edgechromium"
+    fake_webview.create_window = lambda *a, **kw: win
+
+    def fake_start(**kw):
+        t = threading.Thread(target=kw["func"], daemon=True)
+        t.start()
+        if failure_kind == "init_event_failed":
+            # Wait briefly for watchdog to attach CoreWebView2InitializationCompleted.
+            for _ in range(50):
+                if native_wv.CoreWebView2InitializationCompleted.handlers:
+                    break
+                import time
+                time.sleep(0.01)
+            native_wv.CoreWebView2InitializationCompleted.fire(
+                native_wv, types.SimpleNamespace(IsSuccess=False)
+            )
+        t.join(timeout=5)
+
+    fake_webview.start = fake_start
+
+    class FakeServer:
+        def serve_forever(self):
+            pass
+
+        def shutdown(self):
+            pass
+
+    def fake_open(url):
+        opened_urls.append(url)
+        signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr(launcher.sys, "platform", "win32")
+    monkeypatch.setattr(launcher, "_WEBVIEW2_INIT_TIMEOUT_S", 0.15)
+    monkeypatch.setitem(sys.modules, "webview", fake_webview)
+    monkeypatch.setattr(launcher, "has_pywebview", lambda: True)
+    monkeypatch.setattr(launcher, "has_webview2", lambda: True)
+    monkeypatch.setattr(launcher, "_pywebview_winforms_renderer", lambda: "edgechromium")
+    monkeypatch.setattr(launcher, "_load_flask_app", lambda _d: object())
+    monkeypatch.setattr(launcher, "_wait_ready", lambda _u: True)
+    monkeypatch.setattr(launcher.webbrowser, "open", fake_open)
+    monkeypatch.setattr("werkzeug.serving.make_server", lambda *_a, **_kw: FakeServer())
+
+    rc = launcher.run_app(port=None, browser=False, no_open=False)
+    assert rc == 0
+    assert win.destroyed is True
+    assert len(opened_urls) == 1 and opened_urls[0].startswith("http://127.0.0.1:")
+    assert "default browser" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("reason", ["missing_webview2", "start_raises", "browser_flag"])
@@ -148,6 +333,7 @@ def test_launcher_windows_falls_back_to_default_browser(monkeypatch, reason):
     monkeypatch.setitem(sys.modules, "webview", fake_webview)
     monkeypatch.setattr(launcher, "has_pywebview", lambda: True)
     monkeypatch.setattr(launcher, "has_webview2", lambda: reason != "missing_webview2")
+    monkeypatch.setattr(launcher, "_pywebview_winforms_renderer", lambda: "edgechromium")
     monkeypatch.setattr(launcher, "_load_flask_app", lambda _d: object())
     monkeypatch.setattr(launcher, "_wait_ready", lambda _u: True)
     monkeypatch.setattr(launcher.webbrowser, "open", fake_open)
@@ -275,4 +461,24 @@ def test_show_in_explorer_comma_path_retries_on_sta_thread(monkeypatch, tmp_path
     assert len(seen_tids) == 1
     assert seen_tids[0][0] != caller_tid
     assert len(coinit_calls) == 2
+
+
+def test_ocr_eval_raw_json_matches_report():
+    """Committed raw OCR evaluation JSON (synthetic only) matches the report headlines."""
+    import json
+
+    raw = json.loads((ROOT / "docs" / "review" / "windows-ocr-eval.json").read_text(encoding="utf-8"))
+    report = (ROOT / "docs" / "review" / "windows-ocr-eval.md").read_text(encoding="utf-8")
+    by_backend = {b["backend"]: b for b in raw["backends"]}
+    assert set(by_backend) == {"tesseract", "winrt"}
+    assert len(by_backend["tesseract"]["fixtures"]) == 19
+    assert len(by_backend["winrt"]["fixtures"]) == 19
+    assert by_backend["tesseract"]["bates_found"] == 24
+    assert by_backend["tesseract"]["bates_expected"] == 25
+    assert by_backend["tesseract"]["bates_wrong"] == 0
+    assert by_backend["winrt"]["bates_found"] == 14
+    assert by_backend["winrt"]["bates_wrong"] == 4
+    assert "windows-ocr-eval.json" in report
+    assert "two independent checks" not in report.lower()
+
 

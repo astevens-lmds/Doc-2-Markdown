@@ -120,8 +120,8 @@ if (-not $CheckOnly) {
     }
     if (-not $wv2Version) {
         Write-Host "Microsoft Edge WebView2 Runtime displays Doc-2-Markdown in a native Windows window (127.0.0.1 only)."
-        $ans = Read-Host "Open official Microsoft Edge WebView2 Runtime installer page? [y/N]"
-        if ($ans -match "^[Yy]") { Start-Process $WebView2DocsUrl }
+        $ans = Read-Host "Open official Microsoft Edge WebView2 Runtime installer link? [y/N]"
+        if ($ans -match "^[Yy]") { Start-Process $WebView2Url }
     }
     if (-not $tessPath) {
         Write-Host "UB-Mannheim Tesseract OCR runs 100% locally on scanned pages. Select English and Orientation (OSD) data."

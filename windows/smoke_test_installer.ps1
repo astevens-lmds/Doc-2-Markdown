@@ -46,7 +46,74 @@ New-Item -ItemType Directory -Path $ExportDir -Force | Out-Null
 Set-Content -Path $ExportSentinel -Value "# Synthetic user export (must survive uninstall)" -Encoding UTF8
 
 try {
-    Write-Host "1. Installing silently (per-user, no admin)..."
+    Write-Host "0a. Verifying installer refuses /DIR= targeting, inside, or containing $PrivateDataDir ..."
+    foreach ($forbidden in @(
+        $PrivateDataDir,
+        (Join-Path $PrivateDataDir "nested"),
+        $env:LOCALAPPDATA
+    )) {
+        $badProc = Start-Process -FilePath $InstallerPath `
+            -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=`"$forbidden`"" `
+            -Wait -PassThru
+        if ($badProc.ExitCode -eq 0) {
+            throw "Installer accepted forbidden /DIR=$forbidden (expected non-zero exit code)!"
+        }
+        if (Test-Path $PrivateDataDir) {
+            throw "Forbidden /DIR=$forbidden created $PrivateDataDir!"
+        }
+    }
+    Write-Host "   Confirmed: all forbidden /DIR= paths were refused without creating $PrivateDataDir."
+
+    Write-Host "0b. Verifying non-default /DIR= install and uninstall preserves sibling user files..."
+    $CustomDir = Join-Path $WorkDir "custom-install"
+    $SiblingUserFile = Join-Path $CustomDir "existing-user-export.md"
+    $SiblingContent = "# Pre-existing user export in custom install folder"
+    New-Item -ItemType Directory -Path $CustomDir -Force | Out-Null
+    Set-Content -Path $SiblingUserFile -Value $SiblingContent -Encoding UTF8
+
+    $customInstall = Start-Process -FilePath $InstallerPath `
+        -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=`"$CustomDir`"" `
+        -Wait -PassThru
+    if ($customInstall.ExitCode -ne 0) {
+        throw "Custom /DIR= install failed with code $($customInstall.ExitCode)"
+    }
+    if (-not (Test-Path (Join-Path $CustomDir "Doc2MD.cmd") -PathType Leaf)) {
+        throw "Expected Doc2MD.cmd in custom install dir $CustomDir"
+    }
+    # Simulate launcher-created .venv-3.12 to ensure uninstall cleans it while keeping sibling files.
+    New-Item -ItemType Directory -Path (Join-Path $CustomDir ".venv-3.12") -Force | Out-Null
+    Set-Content -Path (Join-Path $CustomDir ".venv-3.12\marker.txt") -Value "venv" -Encoding ASCII
+
+    $customUninst = Start-Process -FilePath (Join-Path $CustomDir "unins000.exe") `
+        -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" `
+        -Wait -PassThru
+    if ($customUninst.ExitCode -ne 0) {
+        throw "Custom /DIR= uninstaller failed with code $($customUninst.ExitCode)"
+    }
+    $customCleanDeadline = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $customCleanDeadline -and (
+        (Test-Path (Join-Path $CustomDir "Doc2MD.cmd")) -or
+        (Test-Path (Join-Path $CustomDir ".venv-3.12"))
+    )) {
+        Start-Sleep -Milliseconds 500
+    }
+    foreach ($removed in @("Doc2MD.cmd", "app.py", "start_windows.ps1", ".venv-3.12")) {
+        if (Test-Path (Join-Path $CustomDir $removed)) {
+            throw "Custom /DIR= uninstall left behind $removed in $CustomDir"
+        }
+    }
+    if (-not (Test-Path $SiblingUserFile -PathType Leaf)) {
+        throw "BLOCKING BUG: Custom /DIR= uninstaller deleted sibling user file $SiblingUserFile!"
+    }
+    if ((Get-Content -Path $SiblingUserFile -Raw).Trim() -ne $SiblingContent) {
+        throw "Sibling user file content was altered during uninstall!"
+    }
+    if (Test-Path $PrivateDataDir) {
+        throw "Custom /DIR= install created $PrivateDataDir!"
+    }
+    Write-Host "   Confirmed: custom /DIR= uninstall removed app & venv while preserving sibling user file."
+
+    Write-Host "1. Installing silently at default path (per-user, no admin)..."
     $installProc = Start-Process -FilePath $InstallerPath `
         -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" `
         -Wait -PassThru
@@ -121,10 +188,18 @@ try {
         throw "Expected doc2md to create $PrivateDataDir on startup."
     }
     $acl = Get-Acl -Path $PrivateDataDir
-    if (-not $acl.AreAccessRulesProtected -or @($acl.Access).Count -ne 1) {
-        throw "Expected owner-only protected ACL on $PrivateDataDir (protected=$($acl.AreAccessRulesProtected), aces=$(@($acl.Access).Count))."
+    $aces = @($acl.Access)
+    if (-not $acl.AreAccessRulesProtected -or $aces.Count -ne 1) {
+        throw "Expected owner-only protected ACL on $PrivateDataDir (protected=$($acl.AreAccessRulesProtected), aces=$($aces.Count))."
     }
-    Write-Host "   Confirmed: $PrivateDataDir created by doc2md with protected owner-only ACL."
+    $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $aceSid = $aces[0].IdentityReference.Translate([System.Security.Principal.SecurityIdentifier])
+    if ($aceSid -ne $currentSid -or
+        $aces[0].AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow -or
+        (($aces[0].FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl) -ne [System.Security.AccessControl.FileSystemRights]::FullControl)) {
+        throw "Expected single FullControl Allow ACE for current user SID ($currentSid); got sid=$aceSid rights=$($aces[0].FileSystemRights) type=$($aces[0].AccessControlType)."
+    }
+    Write-Host "   Confirmed: $PrivateDataDir created by doc2md with protected owner-only ACL for current user ($currentSid)."
 
     $VenvPython = Join-Path $InstallDir ".venv-3.12\Scripts\python.exe"
     if (-not (Test-Path $VenvPython -PathType Leaf)) {
@@ -239,6 +314,9 @@ print("SMOKE_CONVERT_OK", job_id)
     }
     if (-not (Test-Path $PrivateDataDir -PathType Container)) {
         throw "Uninstaller deleted private user data directory: $PrivateDataDir"
+    }
+    if (-not (Test-Path (Join-Path $PrivateDataDir "logs\events.log") -PathType Leaf)) {
+        throw "Uninstaller deleted private data contents (logs\events.log missing under $PrivateDataDir)"
     }
     if (-not (Test-Path $ExportSentinel -PathType Leaf)) {
         throw "Uninstaller deleted user export file: $ExportSentinel"

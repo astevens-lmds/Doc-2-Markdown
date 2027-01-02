@@ -115,11 +115,18 @@ if ($env:DOC2MD_VENV_DIR -and $env:DOC2MD_VENV_DIR.Trim()) {
     $VenvDir = [System.IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA "Doc-2-Markdown-Runtime\.venv-3.12"))
 }
 
-$privatePrefix = $PrivateDataDir.TrimEnd("\") + "\"
-if ($VenvDir.Equals($PrivateDataDir, [System.StringComparison]::OrdinalIgnoreCase) -or
-    $VenvDir.StartsWith($privatePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-    [Console]::Error.WriteLine("Refusing to place virtual environment inside doc2md's private data folder ($PrivateDataDir).")
-    exit 1
+$ProtectedDirs = [System.Collections.Generic.List[string]]::new()
+$ProtectedDirs.Add($PrivateDataDir)
+if ($env:DOC2MD_DATA_DIR -and $env:DOC2MD_DATA_DIR.Trim()) {
+    $ProtectedDirs.Add([System.IO.Path]::GetFullPath($env:DOC2MD_DATA_DIR.Trim()))
+}
+foreach ($protected in $ProtectedDirs) {
+    $protectedPrefix = $protected.TrimEnd("\") + "\"
+    if ($VenvDir.Equals($protected, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $VenvDir.StartsWith($protectedPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        [Console]::Error.WriteLine("Refusing to place virtual environment inside doc2md's private data folder ($protected).")
+        exit 1
+    }
 }
 
 $VenvPython = Join-Path $VenvDir "Scripts\python.exe"
