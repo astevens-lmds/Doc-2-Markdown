@@ -3025,3 +3025,50 @@ def test_codex_r6_finding2_text_only_candidate_never_confirms_label():
     )
     assert again.bates == []
     assert again_state["unresolved"] is True
+
+
+def test_codex_r7_two_page_repair_flags_when_other_stamp_is_unresolved(web, tmp_path):
+    """Codex review 7: in a two-page record the only other stamp is unconfirmed (no second
+    observation). Repairing the failed page without a stamp must still keep it in review."""
+    pdf = _build_stamped_production_pdf(tmp_path / "two_page_repair.pdf", ["DEF-000101", ""])
+    resp = submit(web, pdf.name, pdf.read_bytes())
+    assert resp.status_code == 200
+    job_id = resp.json["job_id"]
+    state = settled(web, job_id)
+    page1 = state["page_details"][0]
+    assert page1["bates"] == [] and "unconfirmed_bates" in page1["reason_codes"]
+    _mark_page_failed(job_id, 2)
+
+    for attempt in range(2):
+        rr = web.post(f"/api/jobs/{job_id}/page/2/rerun", json={"force_ocr": False})
+        assert rr.status_code == 200, rr.json
+        page = rr.json["page"]
+        assert page["bates"] == []
+        assert page["needs_review"] is True
+        assert "unconfirmed_bates" in page["reason_codes"]
+        assert any("convert the whole file again" in r for r in page["reasons"])
+        assert rr.json["job"]["needs_review_count"] == 2
+        assert rr.json["job"]["bates_state"]["2"]["unresolved"] is True
+        if attempt == 0:
+            _codex_restart()
+
+
+def test_codex_r7_rerun_messages_explain_missing_position_and_no_new_labels():
+    from doc2md.engine.trust import reconcile_rerun_bates
+
+    base = PageReport(2, "ok", triage="scan_standard", engine="tesseract", bates=[])
+    text_only, _ = reconcile_rerun_bates(
+        base, accepted_bates="DEF-000102", stamp_candidates=[("DEF-000102", None, None, False)]
+    )
+    assert any("without its position on the page" in r for r in text_only.reasons)
+
+    # A band candidate on a page that never had an accepted label is reported, never accepted.
+    fresh, fresh_state = reconcile_rerun_bates(
+        base, accepted_bates=None, repaired_failed_page=True, was_unresolved=True,
+        prev_unresolved_reason="This page could not be read before and no Bates stamp was found after re-run.",
+        stamp_candidates=[("DEF-000102", "bottom", 0.69, False)],
+    )
+    assert fresh.bates == []
+    assert fresh_state == {"accepted": None, "unresolved": True, "reason": fresh_state["reason"]}
+    assert "DEF-000102" in fresh_state["reason"]
+    assert "convert the whole file again" in fresh_state["reason"]

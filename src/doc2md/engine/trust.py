@@ -649,7 +649,12 @@ def reconcile_rerun_bates(
             next_state = {"accepted": accepted_bates, "unresolved": False, "reason": None}
         else:
             final_bates = []
-            if candidate_labels:
+            if accepted_bates in candidate_labels:
+                msg = (
+                    f"Previous Bates label {accepted_bates} was read on this re-run only as text, "
+                    "without its position on the page, so it could not be confirmed. Check the original."
+                )
+            elif candidate_labels:
                 msg = (
                     f"Previous Bates label {accepted_bates} did not match after re-run; "
                     "label dropped. Check the original."
@@ -662,16 +667,21 @@ def reconcile_rerun_bates(
         final_bates = []
         existing_reason = _existing_bates_reason()
         if was_unresolved or candidate_labels or "unconfirmed_bates" in reason_codes or repaired_failed_page:
-            msg = (
-                existing_reason
-                or prev_unresolved_reason
-                or (
-                    "This page could not be read before and no Bates stamp was found after re-run, "
-                    "while other pages are stamped. Check the original."
-                    if repaired_failed_page and not candidate_labels
-                    else "Possible Bates stamp could not be confirmed. Check the original."
-                )
+            no_new_label = (
+                "A single-page re-run cannot assign a new Bates label; convert the whole file again "
+                "to reassess it. Check the original."
             )
+            if existing_reason:
+                msg = existing_reason
+            elif candidate_labels:
+                msg = f"A possible Bates stamp ({candidate_labels[0]}) was read on this re-run. {no_new_label}"
+            elif repaired_failed_page and not was_unresolved:
+                msg = (
+                    "This page could not be read before and no Bates stamp was found after re-run, "
+                    f"while other pages have Bates stamps. {no_new_label}"
+                )
+            else:
+                msg = prev_unresolved_reason or "Possible Bates stamp could not be confirmed. Check the original."
             _set_unconfirmed(msg)
             next_state = {"accepted": None, "unresolved": True, "reason": msg}
         else:
