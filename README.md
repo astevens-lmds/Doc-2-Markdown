@@ -377,8 +377,8 @@ Emails are converted with metadata headers and attachment listings:
 
 | Field   | Value                              |
 |---------|------------------------------------|
-| From    | opposing.counsel@lawfirm.com       |
-| To      | andrew@lmdslaw.com                 |
+| From    | opposing.counsel@example.invalid   |
+| To      | counsel@example.invalid            |
 | Date    | January 15, 2025 3:42 PM           |
 | Subject | Re: Discovery Response — Smith v. Jones |
 
