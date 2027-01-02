@@ -130,7 +130,7 @@ def run_app(*, port: int | None = None, browser: bool = False, no_open: bool = F
         print("doc2md: Timed out waiting for the local server to start.", file=sys.stderr)
         return 1
 
-    print(f"Doc-2-Markdown running locally at {url} (local only — nothing leaves this Mac)", file=sys.stderr)
+    print(f"Doc-2-Markdown running locally at {url} (local only — nothing leaves this computer)", file=sys.stderr)
 
     stop_event = threading.Event()
 

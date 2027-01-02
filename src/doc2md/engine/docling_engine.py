@@ -97,6 +97,8 @@ def _get_converter(artifacts_path: Path, ocr_backend: str, *, force_full_page_oc
             gc.collect()
 
         models.force_offline_environment()
+        from .._hardening import before_onnx_import
+        before_onnx_import()
         _silence_library_noise()
 
         from docling.datamodel.accelerator_options import AcceleratorDevice, AcceleratorOptions

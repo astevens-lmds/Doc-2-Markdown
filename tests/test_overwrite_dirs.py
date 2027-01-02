@@ -1,4 +1,5 @@
 """--overwrite must never replace or delete a folder (PR #9 third review, blocker 1)."""
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -22,7 +23,8 @@ def _setup(tmp_path):
 
 def _cli(*args):
     return subprocess.run([sys.executable, "-m", "doc2md", *args], capture_output=True, text=True,
-                          cwd=ROOT, env={"PYTHONPATH": str(ROOT / "src"), "PATH": "/usr/bin:/bin"})
+                          cwd=ROOT, env={**{k: os.environ[k] for k in ("SystemRoot", "TEMP", "USERPROFILE", "LOCALAPPDATA") if k in os.environ},
+                                         "PYTHONPATH": str(ROOT / "src"), "PATH": os.environ["PATH"]})
 
 
 @pytest.mark.parametrize("command", ["batch", "convert"])

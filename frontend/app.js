@@ -46,7 +46,7 @@ function plainEnglishError(rawError, job = {}) {
         return 'This file type is not supported yet. Try a PDF, Word (.docx), email (.msg/.eml), eBook, or text file.';
     }
     if (lower.includes('traceback') || lower.includes('exception')) {
-        return 'Conversion could not finish. Check that the file opens normally on your Mac and try again.';
+        return 'Conversion could not finish. Check that the file opens normally on your computer and try again.';
     }
     return firstLine || 'Something went wrong while converting this file. Try again or check the server log in Settings.';
 }
@@ -329,7 +329,7 @@ function initDoc2MdApp() {
         try {
             const data = await (await api('/api/status')).json();
             if (data.status === 'online') {
-                $('backend-status').textContent = 'Ready on this Mac';
+                $('backend-status').textContent = 'Ready on this computer';
                 $('status-dot').classList.add('online');
             }
             if (Array.isArray(data.supported_extensions) && data.supported_extensions.length) {
@@ -341,6 +341,9 @@ function initDoc2MdApp() {
                     : 'PDF, Word (.docx), Email (.msg, .eml), eBook (.epub, .mobi), and Text';
             }
             if (data.features) state.features = data.features;
+            if (state.features.show_in_explorer && $('input-roots')) {
+                $('input-roots').placeholder = 'C:\\Records\nD:\\CaseFiles';
+            }
             state.systemMemoryGb = data.system_memory_gb || null;
             state.lowMemoryMachine = Boolean(data.low_memory_machine);
             if (data.version) {
@@ -413,8 +416,8 @@ function initDoc2MdApp() {
         if (optLocalAi.checked) parts.push('Local AI');
         $('advanced-summary').textContent = parts.join(' · ');
         $('destination-note').textContent = optLocalAi.checked && state.config && state.config.local_model
-            ? `Local AI (${state.config.local_model}) on this Mac`
-            : 'Runs 100% locally on this Mac';
+            ? `Local AI (${state.config.local_model}) on this computer`
+            : 'Runs 100% locally on this computer';
     }
 
     [outputFormatSelect, splitPagesInput, pageStartInput, pageEndInput, optKeepPleading, optStripRunning, optLowMemory, optLocalAi].forEach(el => {
@@ -531,7 +534,7 @@ function initDoc2MdApp() {
         state.stagedFiles = [];
         state.stagedPath = path;
         state.stagedIsFolder = false;
-        showPreflightLoading(path.split('/').pop() || path, 'Inspecting on this Mac…');
+        showPreflightLoading(path.split(/[\\/]/).pop() || path, 'Inspecting on this computer…');
         try {
             const info = await (await api('/api/inspect', {
                 method: 'POST',
@@ -676,7 +679,7 @@ function initDoc2MdApp() {
             if (isFolder) {
                 await submitFolderPath(path);
             } else {
-                await submitOne({ name: path.split('/').pop() || path }, path);
+                await submitOne({ name: path.split(/[\\/]/).pop() || path }, path);
             }
             return;
         }
@@ -879,11 +882,11 @@ function initDoc2MdApp() {
             copyBtn.addEventListener('click', () => copyJobMarkdown(job.job_id));
             actions.appendChild(copyBtn);
 
-            if (state.features.reveal_in_finder) {
+            if (state.features.reveal_in_finder || state.features.show_in_explorer) {
                 const finderBtn = document.createElement('button');
                 finderBtn.type = 'button';
                 finderBtn.className = 'btn btn-secondary btn-sm';
-                finderBtn.textContent = 'Open in Finder';
+                finderBtn.textContent = state.features.show_in_explorer ? 'Show in Explorer' : 'Open in Finder';
                 finderBtn.addEventListener('click', () => revealJobInFinder(job.job_id));
                 actions.appendChild(finderBtn);
             }
@@ -1122,7 +1125,7 @@ function initDoc2MdApp() {
     }
 
     async function deleteJob(jobId) {
-        if (!confirm('Permanently delete this job and its saved files from this Mac?')) return;
+        if (!confirm('Permanently delete this job and its saved files from this computer?')) return;
         try {
             await api('/api/jobs/' + encodeURIComponent(jobId), { method: 'DELETE' });
             state.jobs.delete(jobId);
@@ -1244,7 +1247,7 @@ function initDoc2MdApp() {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ job_id: jobId }),
             });
-            showToast('Opened in Finder.');
+            showToast(state.features.show_in_explorer ? 'Shown in Explorer.' : 'Opened in Finder.');
         } catch (err) {
             showToast(plainEnglishError(err.message));
         }
@@ -1308,7 +1311,8 @@ function initDoc2MdApp() {
         }
         $('review-accounting').textContent = accounting.filter(Boolean).join(' · ');
         $('btn-review-volumes').classList.toggle('hidden', !(job.volumes && job.volumes.length));
-        $('btn-review-finder').classList.toggle('hidden', !state.features.reveal_in_finder);
+        $('btn-review-finder').textContent = state.features.show_in_explorer ? 'Show in Explorer' : 'Open in Finder';
+        $('btn-review-finder').classList.toggle('hidden', !(state.features.reveal_in_finder || state.features.show_in_explorer));
         renderRedactionBanner(statusInput.screen_findings);
         const warnings = $('review-conversion-warnings');
         warnings.textContent = (meta.warnings || job.warnings || []).join(' ');
@@ -1955,7 +1959,7 @@ function initDoc2MdApp() {
             localVision.checked = Boolean(cfg.local_vision);
             localAcknowledged.checked = Boolean(cfg.local_acknowledged);
             $('history-retention-note').textContent =
-                `Recent conversions stored privately on this Mac for ${cfg.retention_days || 7} days.`;
+                `Recent conversions stored privately on this computer for ${cfg.retention_days || 7} days.`;
             syncLocalAiAvailability();
         } catch (err) {
             showToast(plainEnglishError(err.message));
@@ -2114,7 +2118,7 @@ function initDoc2MdApp() {
         const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
         if (tag === 'input' || tag === 'textarea' || state.review.open) return;
         const pasted = (e.clipboardData && e.clipboardData.getData('text')) || '';
-        if (pasted.trim().startsWith('/') || pasted.trim().startsWith('~')) {
+        if (/^(?:[a-z]:[\\/]|\\\\|\/|~)/i.test(pasted.trim())) {
             e.preventDefault();
             switchView('convert');
             localPathInput.value = pasted.trim();

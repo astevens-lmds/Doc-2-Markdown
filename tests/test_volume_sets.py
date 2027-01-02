@@ -30,7 +30,7 @@ from doc2md import export
 from doc2md.export import publish_output, publish_volumes, verify_volume_set
 
 ROOT = Path(__file__).resolve().parents[1]
-FORK = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+FORK = pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork fault injection. Windows uses test_process_death_during_volume_swap and test_crashed_stage_and_backup.")
 
 
 def note_pdf(path, pages, word):
@@ -306,6 +306,7 @@ SINGLE_WRITE_KILL = textwrap.dedent("""
 """)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX placeholder fallback only. Windows always uses exclusive rename.")
 def test_exfat_copy_never_writes_bytes_under_the_final_name(tmp_path):
     """Review 3, blocker 2 as reproduced: on exFAT the fallback copied into note.md, a kill left
     a 65,536-byte file, and the next publish deleted the saved original."""
@@ -384,7 +385,8 @@ def test_a_refused_install_leaves_the_previous_export_in_the_backup_folder(tmp_p
     source.write_text("x")
     record = export.ExportRecord()
     publish_output(source, out / "record.vol01.md", "my synthetic export\n" * 100, record=record)
-    monkeypatch.setattr(export, "_rename_noreplace", lambda s, t: False)   # exFAT
+    if os.name != "nt":
+        monkeypatch.setattr(export, "_rename_noreplace", lambda s, t: False)   # exFAT
     real_install = export._install
 
     def occupied(stage, src, target, directory=False):
@@ -434,6 +436,9 @@ def test_edit_through_an_open_descriptor_after_any_check_is_kept(tmp_path, monke
             replaced = True
         except FileExistsError:
             replaced = False
+        except PermissionError:
+            assert os.name == "nt"  # editor denied delete sharing
+            replaced = False
         monkeypatch.setattr(export.hashlib, "file_digest", real_digest)
         editor.close()
         if seen[0] < k:
@@ -442,7 +447,7 @@ def test_edit_through_an_open_descriptor_after_any_check_is_kept(tmp_path, monke
         assert "synthetic original\nMY EDIT\n" in texts.values(), (k, texts)   # never lost
         if replaced:
             moved.append((out, proof, inode))
-    assert k > 2 and moved   # the check under the lock was reached, and an overwrite went through
+    assert k > 2 and (moved or os.name == "nt")   # the check under the lock was reached, and an overwrite went through
     for out, proof, inode in moved:
         assert (out / "note.md").read_text() == "synthetic replacement\n"
         assert proof.backup.stat().st_ino == inode and "MY EDIT" in proof.backup.read_text()
@@ -674,7 +679,13 @@ def test_appledouble_lock_companions_are_removed_after_publish(tmp_path, monkeyp
     source = tmp_path / "a.txt"
     source.write_text("x")
     publish_output(source, out / "a.md", "synthetic\n")
-    assert sorted(n for n in os.listdir(out) if not n.startswith("._")) == ["a.md"]
+    if os.name == "nt":
+        # Windows never writes AppleDouble files. Preserve the unjournaled arrival.
+        [stage] = stages(out)
+        assert (stage / "._.lock").read_bytes().startswith(b"\x00\x05\x16\x07")
+        assert (out / "a.md").read_text() == "synthetic\n"
+    else:
+        assert sorted(n for n in os.listdir(out) if not n.startswith("._")) == ["a.md"]
 
 
 # -- the destination lock ----------------------------------------------------------------------
@@ -701,6 +712,8 @@ def test_publish_lock_from_a_dead_process_is_broken_and_a_foreign_one_is_not(tmp
 
 
 def _plant(path, kind, tmp_path):
+    if os.name == "nt" and kind in ("fifo", "socket"):
+        pytest.skip("POSIX special file. NTFS reparse cases run separately.")
     if kind == "fifo":
         try:
             os.mkfifo(path)
@@ -727,7 +740,18 @@ def _plant(path, kind, tmp_path):
             os.chdir(here)
         return server
     old = time.time() - 3600   # aged well past the 60 s abandoned-lock threshold
-    os.utime(path, (old, old), follow_symlinks=False)
+    if os.name == "nt":
+        # Set the age of the link itself. os.utime lacks no-follow support here.
+        import datetime
+        import win32file as wf
+        handle = wf.CreateFile(str(path), 0x100, 7, None, wf.OPEN_EXISTING,
+                               wf.FILE_FLAG_OPEN_REPARSE_POINT | wf.FILE_FLAG_BACKUP_SEMANTICS, None)
+        try:
+            wf.SetFileTime(handle, None, None, datetime.datetime.fromtimestamp(old, datetime.timezone.utc))
+        finally:
+            handle.Close()
+    else:
+        os.utime(path, (old, old), follow_symlinks=False)
 
 
 KIND_WORDS = {"fifo": "FIFO", "symlink": "symbolic link", "dangling": "symbolic link",
@@ -769,7 +793,10 @@ def test_publish_lock_holds_where_flock_is_unavailable(tmp_path, monkeypatch):
     record still serialize publishers, and a live owner's lock is never broken."""
     def no_flock(fd, op):
         raise OSError(errno.ENOTSUP, "flock unsupported")
-    monkeypatch.setattr(export.fcntl, "flock", no_flock)
+    if os.name == "nt":
+        monkeypatch.setattr(export.fs, "lock", lambda *a, **kw: no_flock(None, None))
+    else:
+        monkeypatch.setattr(export.fcntl, "flock", no_flock)
     out = tmp_path / "out"
     out.mkdir()
     order = []
@@ -799,6 +826,7 @@ def test_publish_lock_holds_where_flock_is_unavailable(tmp_path, monkeypatch):
     assert (out / "b.md").exists()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows never creates POSIX fallback placeholders")
 def test_placeholder_is_removed_only_while_it_is_ours_and_empty(tmp_path, monkeypatch):
     """exFAT fallback: the name is claimed with an O_EXCL zero-byte placeholder, recorded in the
     journal. Something written into it meanwhile is never replaced or removed."""
@@ -840,9 +868,10 @@ def _read(policy, egress, path):
 def _set(tmp_path, word, pages=6, overwrite=False):
     source = note_pdf(tmp_path / "record.pdf", pages, word)
     result = converted(source)
-    published = publish_volumes(source, tmp_path / "out" / "record.md", result.body, 2, overwrite=overwrite)
-    result.release()
-    return published
+    try:
+        return publish_volumes(source, tmp_path / "out" / "record.md", result.body, 2, overwrite=overwrite)
+    finally:
+        result.release()
 
 
 def test_mcp_never_calls_a_truncated_snapshot_complete(tmp_path, monkeypatch):
@@ -1278,3 +1307,33 @@ def test_resume_recovers_an_interrupted_overwrite_before_trusting_a_recorded_res
     assert sorted(Path(c["target"]).name for c in calls) == ["a.md", "b.md"]
     assert a.read_text() == "synthetic output\n"
     assert [p.read_text() for p in backups(out)] == ["first run output\n"]
+
+
+@pytest.mark.parametrize("after_install", [False, True])
+def test_process_death_during_volume_swap(tmp_path, after_install):
+    """Exercise both sides of the NTFS directory rename without relying on fork."""
+    original = _set(tmp_path, "Original")
+    out = original["folder"].parent
+    script = """
+import os, sys
+from pathlib import Path
+from tests.test_volume_sets import _set, export
+install = export._install
+def crash(stage, source, target, directory=False):
+    install(stage, source, target, directory)
+    if directory and (Path(source).name == "set") == (sys.argv[2] == "True"):
+        os._exit(9)
+export._install = crash
+_set(Path(sys.argv[1]), "Revised", overwrite=True)
+"""
+    env = dict(os.environ, TMPDIR=str(tmp_path), TEMP=str(tmp_path), TMP=str(tmp_path))
+    child = subprocess.run([sys.executable, "-c", script, str(tmp_path), str(after_install)],
+                           env=env, timeout=90)
+    assert child.returncode == 9
+    assert not export.recover(out)
+    assert not stages(out)
+    expected = ["Original", "Revised"] if after_install else ["Original"]
+    assert sorted(complete_generation(folder) for folder in sets(out)) == expected
+    fresh = _set(tmp_path, "Other", overwrite=True)
+    assert complete_generation(fresh["folder"]) == "Other"
+    assert sorted(complete_generation(folder) for folder in sets(out)) == sorted([*expected, "Other"])

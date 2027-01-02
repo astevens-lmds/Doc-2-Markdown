@@ -15,6 +15,8 @@ from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import _safe_files as fs
+
 import psutil
 
 from ._hardening import local_network
@@ -43,7 +45,8 @@ def _owns_job(pid, started):
     if started is None or not pid or pid < 1:
         return False
     try:
-        os.kill(pid, 0)
+        if not fs.WINDOWS:
+            os.kill(pid, 0)
         process = psutil.Process(pid)
         return process.create_time() == started and process.status() != psutil.STATUS_ZOMBIE
     except (OSError, psutil.Error, OverflowError):
@@ -55,7 +58,7 @@ class JobStore:
         self.folder = private_dir(Path(data_root) / ".doc2md-mcp")
         sweep_snapshots(self.folder)
         self.db = self.folder / "jobs.sqlite3"
-        os.close(private_file(self.db))
+        fs.close(private_file(self.db))
         with self.connect() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS jobs(
@@ -87,19 +90,19 @@ class JobStore:
     def _sweep_orphan_pages(self):
         """Page checkpoints whose job no longer exists (crash between delete and cleanup)."""
         folder = self.folder / "pages"
-        if not folder.is_dir() or folder.is_symlink():
+        if not folder.is_dir() or fs.linked(folder):
             return
         with self.connect() as db:
             known = {row[0] for row in db.execute("SELECT id FROM jobs")}
-        orphans = {name.split("-", 1)[0] for name in os.listdir(folder)} - known
+        orphans = {name.split("-", 1)[0] for name in fs.listdir(folder)} - known
         if orphans:
             self.remove_page_checkpoints(orphans)
         # Page workers' scratch (OCR temporaries) left by a killed server: remove it now,
         # not when the job is resumed or expires. Live conversions hold their scratch lock.
         from .engine.store import PageCheckpointStore
-        for name in os.listdir(folder):
+        for name in fs.listdir(folder):
             child = folder / name
-            if re.fullmatch(r"[a-f0-9]{32}-\d+", name) and child.is_dir() and not child.is_symlink():
+            if re.fullmatch(r"[a-f0-9]{32}-\d+", name) and child.is_dir() and not fs.linked(child):
                 try:
                     PageCheckpointStore(child).sweep_scratch()
                 except OSError:
@@ -134,25 +137,25 @@ class JobStore:
         from .engine.store import _remove_tree
         folder = self.folder / "pages"
         try:
-            fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            fd = fs.open(folder, os.O_RDONLY | fs.DIRECTORY | fs.NOFOLLOW)
         except OSError:
             return
         try:
             wanted = set(job_ids)
-            for name in os.listdir(fd):
+            for name in fs.listdir(fd):
                 if name.split("-", 1)[0] in wanted:
-                    child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    child = fs.open(name, os.O_RDONLY | fs.DIRECTORY | fs.NOFOLLOW, dir_fd=fd)
                     try:
-                        for key in os.listdir(child):
+                        for key in fs.listdir(child):
                             _remove_tree(child, key)
                     finally:
-                        os.close(child)
+                        fs.close(child)
                     try:
-                        os.rmdir(name, dir_fd=fd)
+                        fs.rmdir(name, dir_fd=fd)
                     except OSError:
                         pass
         finally:
-            os.close(fd)
+            fs.close(fd)
 
     @contextmanager
     def connect(self):

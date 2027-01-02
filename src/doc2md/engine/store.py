@@ -26,16 +26,16 @@ import os
 import re
 import secrets
 import stat
-import tempfile
 import time
 import weakref
 from pathlib import Path
 from typing import Optional
 
+from .. import _safe_files as fs
 from .model import ENGINE_VERSION, PageResult
 
-_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_NOFOLLOW = fs.NOFOLLOW
+_DIRECTORY = fs.DIRECTORY
 _WINDOW = re.compile(r"w(\d{6,7})-(\d{6,7})\.json")
 _KEY = re.compile(r"[0-9a-f]{64}")
 
@@ -60,13 +60,13 @@ def _open_private_dir(path, *, dir_fd=None, create=True):
     """Open (creating 0700 if asked) a real, private folder; return its descriptor."""
     if create:
         try:
-            os.mkdir(path, 0o700, dir_fd=dir_fd)
+            fs.mkdir(path, 0o700, dir_fd=dir_fd)
         except FileExistsError:
             pass
-    fd = os.open(path, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=dir_fd)
-    info = os.fstat(fd)
-    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077):
-        os.close(fd)
+    fd = fs.open(path, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=dir_fd)
+    info = fs.fstat(fd)
+    if (not stat.S_ISDIR(info.st_mode) or not fs.private(fd, info)):
+        fs.close(fd)
         raise PermissionError(errno.EPERM, "Checkpoint folder must be private (0700, owned by you)")
     return fd
 
@@ -74,23 +74,23 @@ def _open_private_dir(path, *, dir_fd=None, create=True):
 def _remove_tree(fd_parent, name):
     """Delete a checkpoint folder: regular files only, never through a link."""
     try:
-        fd = os.open(name, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=fd_parent)
+        fd = fs.open(name, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=fd_parent)
     except OSError:
         return False
     try:
-        for entry in os.listdir(fd):
+        for entry in sorted(fs.listdir(fd), key=lambda name: name == ".lock"):
             # Entries may vanish meanwhile: on exFAT, deleting .lock also removes
             # its AppleDouble sidecar ._.lock.
             try:
-                info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
+                info = fs.stat_at(entry, dir_fd=fd, follow_symlinks=False)
                 if stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
-                    os.unlink(entry, dir_fd=fd)
+                    fs.unlink(entry, dir_fd=fd)
             except FileNotFoundError:
                 continue
     finally:
-        os.close(fd)
+        fs.close(fd)
     try:
-        os.rmdir(name, dir_fd=fd_parent)
+        fs.rmdir(name, dir_fd=fd_parent)
         return True
     except OSError:
         return False
@@ -104,26 +104,28 @@ def _remove_scratch_tree(fd_parent, name):
     before recursing so planted symlinks are unlinked rather than traversed.
     """
     try:
-        fd = os.open(name, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=fd_parent)
+        fd = fs.open(name, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=fd_parent)
     except OSError:
         return False
     try:
-        for entry in os.listdir(fd):
+        for entry in sorted(fs.listdir(fd), key=lambda name: name == ".lock"):
             try:
-                info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
-                if stat.S_ISDIR(info.st_mode):
+                info = fs.stat_at(entry, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode) and not fs.reparse(info):
                     _remove_scratch_tree(fd, entry)
                 elif stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
-                    os.unlink(entry, dir_fd=fd)
+                    fs.unlink(entry, dir_fd=fd)
             except FileNotFoundError:
                 continue
     finally:
-        os.close(fd)
+        fs.close(fd)
     try:
-        os.rmdir(name, dir_fd=fd_parent)
+        fs.rmdir(name, dir_fd=fd_parent)
         return True
     except OSError:
         return False
+
+
 class StaleCheckpoint(OSError):
     """The checkpoint folder was removed while it was being opened: open the key again."""
 
@@ -141,60 +143,62 @@ class RunFolder:
     def lock(self, wait=True):
         """Take this key's lock. Raises :class:`StaleCheckpoint` if the folder was
         removed meanwhile (open the key again), BlockingIOError if it is in use."""
-        import fcntl
         if self._lock_fd is None:
             try:
-                self._lock_fd = os.open(".lock", os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600, dir_fd=self.fd)
+                self._lock_fd = fs.open(".lock", os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600, dir_fd=self.fd)
             except FileNotFoundError:
-                raise StaleCheckpoint(errno.ESTALE, "Checkpoint folder was removed") from None
-        flags = fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB)
-        fcntl.flock(self._lock_fd, flags)
+                raise StaleCheckpoint(getattr(errno, "ESTALE", errno.ENOENT), "Checkpoint folder was removed") from None
+        try:
+            fs.lock(self._lock_fd, wait=wait)
+        except OSError:
+            self.unlock()
+            raise
         # The lock counts only if it is this key's live lock file in this key's live folder:
         # a cleanup that held the lock may have removed both just before we got it.
         try:
-            live = (os.stat(".lock", dir_fd=self.fd, follow_symlinks=False).st_ino == os.fstat(self._lock_fd).st_ino
-                    and os.stat(self.key, dir_fd=self.store._pin(), follow_symlinks=False).st_ino
-                    == os.fstat(self.fd).st_ino)
+            live = (fs.stat_at(".lock", dir_fd=self.fd, follow_symlinks=False).st_ino == fs.fstat(self._lock_fd).st_ino
+                    and fs.stat_at(self.key, dir_fd=self.store._pin(), follow_symlinks=False).st_ino
+                    == fs.fstat(self.fd).st_ino)
         except FileNotFoundError:
             live = False
         if not live:
             self.unlock()
-            raise StaleCheckpoint(errno.ESTALE, "Checkpoint folder was removed")
+            raise StaleCheckpoint(getattr(errno, "ESTALE", errno.ENOENT), "Checkpoint folder was removed")
 
     def unlock(self):
         if self._lock_fd is not None:
-            os.close(self._lock_fd)
+            fs.close(self._lock_fd)
             self._lock_fd = None
 
     # -- files
     def write_json(self, name: str, data) -> None:
         payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         staged = f".tmp-{secrets.token_hex(8)}"
-        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600, dir_fd=self.fd)
+        fd = fs.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600, dir_fd=self.fd)
         try:
             with os.fdopen(fd, "wb") as stream:
                 stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.rename(staged, name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
-            os.fsync(self.fd)
+            fs.replace(staged, name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+            if not fs.WINDOWS:  # Windows flushes the file, not a directory descriptor
+                os.fsync(self.fd)
         except BaseException:
             try:
-                os.unlink(staged, dir_fd=self.fd)
+                fs.unlink(staged, dir_fd=self.fd)
             except OSError:
                 pass
             raise
 
     def read_json(self, name: str):
         try:
-            fd = os.open(name, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=self.fd)
+            fd = fs.open(name, os.O_RDONLY | _NOFOLLOW | fs.NONBLOCK, dir_fd=self.fd)
         except OSError:
             return None
         try:
             with os.fdopen(fd, "rb") as stream:
-                info = os.fstat(stream.fileno())
-                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
-                        or info.st_mode & 0o077):
+                info = fs.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not fs.private(fd, info)):
                     return None
                 return json.loads(stream.read().decode("utf-8"))
         except (OSError, ValueError):
@@ -202,7 +206,7 @@ class RunFolder:
 
     def names(self):
         try:
-            return os.listdir(self.fd)
+            return fs.listdir(self.fd)
         except OSError:
             return []
 
@@ -264,7 +268,7 @@ class RunFolder:
         for name in self.names():
             if _WINDOW.fullmatch(name):
                 try:
-                    os.unlink(name, dir_fd=self.fd)
+                    fs.unlink(name, dir_fd=self.fd)
                 except OSError:
                     pass
 
@@ -275,25 +279,26 @@ class RunFolder:
         conversion of the same key can never start writing into it first.
         If the lock cannot be had (another live conversion), nothing is removed.
         """
-        import fcntl
         if self.discarded:
             return
         self.discarded = True
         try:
             if self._lock_fd is None:
                 self.lock(wait=False)
-            else:
-                fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            elif not fs.WINDOWS:
+                fs.lock(self._lock_fd, wait=False)
             held = True
         except OSError:
             held = False
         try:
             if held:
+                if fs.WINDOWS:
+                    fs.close(self.fd)
                 self.store._remove(self.key)
         finally:
             self.unlock()
             try:
-                os.close(self.fd)
+                fs.close(self.fd)
             except OSError:
                 pass
 
@@ -307,7 +312,7 @@ class RunFolder:
         self.unlock()
         if not self.discarded:
             try:
-                os.close(self.fd)
+                fs.close(self.fd)
             except OSError:
                 pass
             self.discarded = True
@@ -325,7 +330,7 @@ class PageCheckpointStore:
     def _pin(self):
         if self._fd is None:
             parent = self.root.parent
-            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fs.makedirs(parent)
             self._fd = _open_private_dir(str(self.root))
         return self._fd
 
@@ -344,63 +349,63 @@ class PageCheckpointStore:
         :meth:`remove_scratch` afterwards. A folder whose owner was killed
         (its lock is free) is removed by the next :meth:`sweep_scratch`.
         """
-        import fcntl
         root = self._pin()
         self.sweep_scratch()
         name = f".scratch-{secrets.token_hex(8)}"
-        os.mkdir(name, 0o700, dir_fd=root)
+        fs.mkdir(name, 0o700, dir_fd=root)
         fd = _open_private_dir(name, dir_fd=root, create=False)
         try:
-            lock = os.open(".lock", os.O_RDWR | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600, dir_fd=fd)
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            lock = fs.open(".lock", os.O_RDWR | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600, dir_fd=fd)
+            fs.lock(lock)
         finally:
-            os.close(fd)
+            fs.close(fd)
         return self.root / name, lock
 
     def remove_scratch(self, path, lock):
         try:
             _remove_scratch_tree(self._pin(), Path(path).name)
         finally:
-            os.close(lock)
+            fs.close(lock)
 
     def sweep_scratch(self) -> int:
         """Remove scratch folders whose owner is gone (their lock is free)."""
-        import fcntl
         removed = 0
         try:
-            names = [n for n in os.listdir(self._pin()) if n.startswith(".scratch-")]
+            names = [n for n in fs.listdir(self._pin()) if n.startswith(".scratch-")]
         except OSError:
             return 0
         for name in names:
             try:
-                fd = os.open(name, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=self._pin())
+                fd = fs.open(name, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=self._pin())
             except OSError:
                 continue
             try:
-                lock = os.open(".lock", os.O_RDWR | _NOFOLLOW, dir_fd=fd)
+                lock = fs.open(".lock", os.O_RDWR | _NOFOLLOW, dir_fd=fd)
             except OSError:
                 lock = None
             try:
                 if lock is not None:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fs.lock(lock, wait=False)
+                if fs.WINDOWS:
+                    fs.close(fd)
                 removed += _remove_scratch_tree(self._pin(), name)
             except OSError:
                 pass  # a live conversion's scratch
             finally:
                 if lock is not None:
-                    os.close(lock)
-                os.close(fd)
+                    fs.close(lock)
+                fs.close(fd)
         return removed
 
     def exists(self, key: str) -> bool:
         try:
-            return stat.S_ISDIR(os.stat(key, dir_fd=self._pin(), follow_symlinks=False).st_mode)
+            return stat.S_ISDIR(fs.stat_at(key, dir_fd=self._pin(), follow_symlinks=False).st_mode)
         except OSError:
             return False
 
     def keys(self):
         try:
-            return sorted(name for name in os.listdir(self._pin()) if _KEY.fullmatch(name))
+            return sorted(name for name in fs.listdir(self._pin()) if _KEY.fullmatch(name))
         except OSError:
             return []
 
@@ -417,16 +422,15 @@ class PageCheckpointStore:
         return removed
 
     def _remove_if_idle(self, key, older_than=None):
-        import fcntl
         try:
-            fd = os.open(key, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=self._pin())
+            fd = fs.open(key, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=self._pin())
         except OSError:
             return False
         try:
-            if older_than is not None and os.fstat(fd).st_mtime >= older_than:
+            if older_than is not None and fs.fstat(fd).st_mtime >= older_than:
                 return False
             try:
-                lock = os.open(".lock", os.O_RDWR | _NOFOLLOW, dir_fd=fd)
+                lock = fs.open(".lock", os.O_RDWR | _NOFOLLOW, dir_fd=fd)
             except FileNotFoundError:
                 lock = None
             except OSError:
@@ -434,15 +438,17 @@ class PageCheckpointStore:
             try:
                 if lock is not None:
                     try:
-                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fs.lock(lock, wait=False)
                     except OSError:
                         return False  # a live conversion
+                if fs.WINDOWS:
+                    fs.close(fd)
                 return _remove_tree(self._pin(), key)
             finally:
                 if lock is not None:
-                    os.close(lock)
+                    fs.close(lock)
         finally:
-            os.close(fd)
+            fs.close(fd)
 
     def sweep(self) -> int:
         """Apply retention: delete idle checkpoints older than ``retention_days``."""
@@ -454,7 +460,7 @@ class PageCheckpointStore:
 
     def close(self):
         if self._fd is not None:
-            os.close(self._fd)
+            fs.close(self._fd)
             self._fd = None
 
     def __del__(self):
@@ -468,7 +474,7 @@ class TemporaryPageStore(PageCheckpointStore):
     """Private spool for callers without a store: removed when the result is released or collected."""
 
     def __init__(self):
-        super().__init__(tempfile.mkdtemp(prefix="doc2md-pages-"))
+        super().__init__(fs.mkdtemp(prefix="doc2md-pages-"))
         self.temporary = True
         self._finalizer = weakref.finalize(self, _remove_temporary, str(self.root))
 

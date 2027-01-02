@@ -1,7 +1,6 @@
 """No-clobber atomic publishing and Markdown export (moved from pdf_to_markdown.py)."""
 import datetime
 import errno
-import fcntl
 import hashlib
 import json
 import logging
@@ -14,7 +13,12 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import _safe_files as fs
 from ._deps import get_docx
+
+if not fs.WINDOWS:
+    fcntl = fs.fcntl  # exposed to POSIX lock probes
+
 
 def numbered_paths(target):
     yield target
@@ -56,7 +60,7 @@ def require_replaceable(path):
         st = os.lstat(path)
     except FileNotFoundError:
         return
-    if not stat.S_ISREG(st.st_mode):
+    if fs.reparse(st) or not stat.S_ISREG(st.st_mode):
         raise FileExistsError(errno.EEXIST, "Existing output is not a regular file; it was kept", str(path))
 
 
@@ -82,9 +86,9 @@ class ExportRecord:
         if not self.prior:
             return False
         try:
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            fd = fs.open(path, os.O_RDONLY | fs.NOFOLLOW | fs.NONBLOCK)
             with os.fdopen(fd, "rb") as stream:
-                info = os.fstat(fd)
+                info = fs.fstat(fd)
                 return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
                         and hashlib.file_digest(stream, "sha256").hexdigest() == self.prior)
         except OSError:
@@ -101,9 +105,11 @@ _NAME_ROOM = 40
 def check_name(folder, name):
     """Raise ValueError if ``name`` leaves no room under NAME_MAX for doc2md's derived names."""
     try:
-        limit = os.pathconf(folder, "PC_NAME_MAX")
+        limit = 255 if fs.WINDOWS else os.pathconf(folder, "PC_NAME_MAX")
     except (OSError, ValueError):
         limit = 255
+    if fs.WINDOWS and not fs.valid_windows_name(name):
+        raise ValueError("Invalid Windows output name")
     size = len(os.fsencode(name))
     if size + _NAME_ROOM > limit:
         raise ValueError(f"The output name is too long ({size} bytes): doc2md needs room for numbered and "
@@ -137,7 +143,10 @@ def publish_output(source, target, content, output_format="markdown", *, overwri
             raise ValueError("Conversion produced no content")
     elif not hasattr(content, "iter_markdown"):
         raise ValueError("Conversion produced no content")
-    target.parent.mkdir(parents=True, exist_ok=True)
+    if fs.WINDOWS:
+        fs.makedirs(target.parent, private=False)
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
     check_name(target.parent, target.name)
     _report(recover(target.parent))   # a placeholder a killed publish left must not block this name
     if overwrite:
@@ -165,7 +174,7 @@ def publish_output(source, target, content, output_format="markdown", *, overwri
             # A preflight existence check alone races concurrent writers.
             for candidate in numbered_paths(target):
                 try:
-                    _install(stage, staged, candidate)
+                    _publish(stage, staged, candidate)
                     return candidate
                 except FileExistsError:
                     if not unique:
@@ -181,11 +190,15 @@ def _report(kept):
 
 def _write_output(staged, content, output_format):
     if output_format == "markdown":
+        # A Windows process running elevated can default to Administrators
+        # ownership even under a private folder. Set the user SID at creation.
+        opener = fs.open if fs.WINDOWS else None
         if isinstance(content, str):
-            staged.write_text(content, encoding="utf-8")
+            with open(staged, "x", encoding="utf-8", newline="", opener=opener) as stream:
+                stream.write(content)
         else:
             # Streamed from page checkpoints: the whole text is never in memory.
-            with open(staged, "xb") as stream:
+            with open(staged, "xb", opener=opener) as stream:
                 visible = False
                 for chunk in content.iter_markdown():
                     stream.write(chunk.encode("utf-8"))
@@ -196,7 +209,14 @@ def _write_output(staged, content, output_format):
         text = content if isinstance(content, str) else "".join(content.iter_markdown())
         export = {"html": ExportManager.to_html, "txt": ExportManager.to_txt,
                   "docx": ExportManager.to_docx}[output_format]
-        if not export(text, str(staged)):
+        if fs.WINDOWS and output_format == "docx":
+            # Give the DOCX zip writer an exclusive file instead of a truncating open.
+            fd = fs.open(staged, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                success = export(text, stream)
+        else:
+            success = export(text, str(staged))
+        if not success:
             raise ValueError("Export failed")
     if not staged.stat().st_size or (output_format != "docx" and not _has_text(staged)):
         raise ValueError("Export produced an empty file")
@@ -204,11 +224,11 @@ def _write_output(staged, content, output_format):
 
 
 def _fsync(path):
-    fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+    fd = fs.open(path, (os.O_RDWR if fs.WINDOWS else os.O_RDONLY) | _NOFOLLOW)
     try:
         os.fsync(fd)
     finally:
-        os.close(fd)
+        fs.close(fd)
 
 
 def _fsync_dir(path):
@@ -239,7 +259,7 @@ PUBLISH_LOCK_TIMEOUT = 300.0
 # A lock or stage folder whose owner was killed before it wrote its record is
 # treated as abandoned only after this many seconds.
 ABANDONED_AGE = 60.0
-_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_NOFOLLOW = fs.NOFOLLOW
 _log = logging.getLogger(__name__)
 _HOST = socket.gethostname()
 
@@ -302,29 +322,29 @@ def _read_owner(path):
         info = os.lstat(path)
     except FileNotFoundError:
         return None
-    if not stat.S_ISREG(info.st_mode):
+    if fs.reparse(info) or not stat.S_ISREG(info.st_mode):
         _refuse_special(path, info.st_mode)
     try:
-        fd = os.open(path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+        fd = fs.open(path, os.O_RDONLY | _NOFOLLOW | fs.NONBLOCK)
     except FileNotFoundError:
         return None
     except OSError:
         return (None, b"", None, 0.0, True)   # unreadable: treat as live
     try:
-        opened = os.fstat(fd)
+        opened = fs.fstat(fd)
         if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
             return (None, b"", None, 0.0, True)   # swapped while it was opened: treat as live
         raw = os.read(fd, 4096)
         held = False
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            fs.lock(fd, wait=False)
+            fs.lock(fd, unlock=True)
         except BlockingIOError:
             held = True
         except OSError:
             pass   # flock unsupported here: the owner record decides
     finally:
-        os.close(fd)
+        fs.close(fd)
     try:
         owner = json.loads(raw)
     except ValueError:
@@ -342,16 +362,16 @@ def _lock_is_stale(found):
 
 
 def _create_lock_file(path, owner):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
+    fd = fs.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
     try:
         os.write(fd, json.dumps(owner).encode("utf-8"))
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fs.lock(fd, wait=False)
         except OSError:
             pass   # unsupported, or a waiter is probing it this instant: the owner record suffices
     except BaseException:
-        os.close(fd)
-        os.unlink(path)
+        fs.close(fd)
+        fs.unlink(path)
         raise
     return fd
 
@@ -363,7 +383,7 @@ def _unlink_if_same(path, found):
     except LockPathError:
         return
     if again is not None and found is not None and again[:2] == found[:2] and again[0] is not None:
-        os.unlink(path)
+        fs.unlink(path)
 
 
 def _break_stale(path):
@@ -390,7 +410,7 @@ def _break_stale(path):
         try:
             _release_lock_file(breaker, raw)
         finally:
-            os.close(fd)
+            fs.close(fd)
     return True
 
 
@@ -399,7 +419,7 @@ def _release_lock_file(path, raw):
     try:
         found = _read_owner(path)
         if found is not None and found[0] is not None and found[1] == raw:
-            os.unlink(path)
+            fs.unlink(path)
     except (LockPathError, FileNotFoundError):
         pass   # replaced by something else meanwhile: never removed
 
@@ -436,7 +456,7 @@ class destination_lock:
         try:
             _release_lock_file(self.path, self.raw)
         finally:
-            os.close(self.fd)
+            fs.close(self.fd)
             self.fd = None
 
 
@@ -460,36 +480,7 @@ class destination_lock:
 # POSIX call closes that window; refusing exFAT would break external drives.
 # See the README ("External drives").
 
-_RENAME_UNSUPPORTED = {errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS}
-
-
-def _rename_noreplace(source, target):
-    """Atomically rename, failing with FileExistsError if ``target`` exists.
-
-    True on success, False if this platform or filesystem cannot do it.
-    """
-    import ctypes
-    import sys
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        if sys.platform == "darwin":
-            call = libc.renamex_np
-            args = (os.fsencode(source), os.fsencode(target), ctypes.c_uint(0x4))   # RENAME_EXCL
-        elif sys.platform.startswith("linux"):
-            call = libc.renameat2
-            args = (-100, os.fsencode(source), -100, os.fsencode(target), ctypes.c_uint(1))  # NOREPLACE
-        else:
-            return False
-    except (OSError, AttributeError):
-        return False
-    if call(*args) == 0:
-        return True
-    code = ctypes.get_errno()
-    if code in (errno.EEXIST, errno.ENOTEMPTY):
-        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(target))
-    if code in _RENAME_UNSUPPORTED:
-        return False
-    raise OSError(code, os.strerror(code), str(source))
+_rename_noreplace = fs.rename_noreplace
 
 
 def _install(stage, source, target, directory=False):
@@ -509,9 +500,9 @@ def _install(stage, source, target, directory=False):
                             "directory": directory, "pid": os.getpid(), "token": stage.token})
     try:
         if directory:
-            os.mkdir(target, 0o700)
+            fs.mkdir(target, 0o700)
         else:
-            os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600))
+            fs.close(fs.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600))
     except FileExistsError:
         stage.note(placeholder=None)
         raise
@@ -543,7 +534,7 @@ def _drop_placeholder(target, claimed, directory):
     if not _placeholder_intact(target, claimed, directory):
         return False
     try:
-        os.rmdir(target) if directory else os.unlink(target)
+        fs.rmdir(target) if directory else fs.unlink(target)
     except OSError:
         return False
     return True
@@ -557,13 +548,63 @@ def _empty_entry(path, directory):
         return False
     if directory:
         try:
-            return stat.S_ISDIR(info.st_mode) and not os.listdir(path)
+            return stat.S_ISDIR(info.st_mode) and not fs.listdir(path)
         except OSError:
             return False
     return stat.S_ISREG(info.st_mode) and info.st_size == 0
 
 
 REPLACED_FOLDER = ".doc2md-replaced"
+
+
+def _publish(stage, staged, target, *, members=(), backup=None, previous=None, record=None):
+    """Install under the destination lock and undo a move-aside only by exclusive rename."""
+    directory = bool(members)
+    original_acl = None
+    try:
+        if fs.WINDOWS:
+            if backup and not directory:
+                original_acl = fs.export_acl(backup, previous, private=True)
+            identity = file_identity(staged)
+            children = {name: file_identity(staged / name) for name in members}
+        _install(stage, staged, target, directory=directory)
+    except OSError as error:
+        if not backup:
+            raise
+        restored = False
+        try:
+            if file_identity(backup) == previous:
+                restored = fs.rename_noreplace(backup, target)
+        except OSError:
+            pass  # Busy or occupied. Never remove an entry to make room.
+        if restored:
+            if record is not None:
+                record.backup = None
+            if original_acl is not None:
+                try:
+                    fs.export_acl(target, previous, restore=original_acl)
+                except OSError:
+                    raise PermissionError(errno.EACCES, "Previous export restored with restricted permissions",
+                                          str(target)) from None
+            detail = "The previous export was restored."
+        else:
+            detail = f"The previous export is in {backup}."
+        reason = ("Output appeared while publishing." if isinstance(error, FileExistsError)
+                  else "Could not install the new export. Check permissions and close other programs before retrying.")
+        raise OSError(error.errno or errno.EIO, f"{reason} {detail}", str(target)) from None
+    if fs.WINDOWS:
+        # An ACL failure here is distinct from an install failure. Never roll
+        # back over the newly installed bytes.
+        try:
+            fs.export_acl(target, identity, directory=directory)
+            # Members were created with protected ACLs. Reset just the known
+            # files, by identity, never a recursive walk of a shared folder.
+            for name, child_id in children.items():
+                fs.export_acl(target / name, child_id)
+        except OSError:
+            detail = f" The previous export is in {backup}." if backup else ""
+            raise PermissionError(errno.EACCES, "Export installed but could not inherit folder permissions." + detail,
+                                  str(target)) from None
 
 
 def _replace_verified(staged, target, expected, stage, record=None):
@@ -581,7 +622,7 @@ def _replace_verified(staged, target, expected, stage, record=None):
     if expected is None or not os.path.lexists(target):
         # Nothing was there, or what was there is gone: the new file is created exclusively.
         try:
-            _install(stage, staged, target)
+            _publish(stage, staged, target)
         except FileExistsError:
             raise FileExistsError(errno.EEXIST, "Output changed during conversion", str(target)) from None
         return None
@@ -597,11 +638,7 @@ def _replace_verified(staged, target, expected, stage, record=None):
         # folder, and nothing is installed.
         raise FileExistsError(errno.EEXIST, "Output changed during conversion; the file found at the output "
                               f"name was moved to {backup}", str(target))
-    try:
-        _install(stage, staged, target)
-    except FileExistsError:
-        raise FileExistsError(errno.EEXIST, "Output appeared while publishing; the previous export is "
-                              f"in {backup}", str(target)) from None
+    _publish(stage, staged, target, backup=backup, previous=tuple(expected), record=record)
     _log.info("Moved the previous %s to %s", target.name, backup)
     return backup
 
@@ -610,11 +647,15 @@ def _back_up(stage, target):
     """Rename ``target`` into ``.doc2md-replaced/`` beside it under a dated, unique name."""
     folder = target.parent / REPLACED_FOLDER
     try:
-        os.mkdir(folder, 0o700)
+        fs.mkdir(folder, 0o700)
     except FileExistsError:
         pass
     info = os.lstat(folder)
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+    if fs.WINDOWS:
+        with fs.pin(folder) as pin:
+            if not fs.private(pin, info):
+                raise PermissionError(errno.EACCES, "The backup folder must be private", str(folder))
+    if not stat.S_ISDIR(info.st_mode) or not fs.owned(folder, info):
         raise FileExistsError(errno.EEXIST, "The backup folder is not a folder of yours; the export was kept",
                               str(folder))
     stamp = datetime.datetime.now().strftime("%Y-%m-%dT%H%M%S")
@@ -629,12 +670,12 @@ def _back_up(stage, target):
 def _snapshot(path):
     """``(identity, sha256)`` of a regular single-link file read through one descriptor, else None."""
     try:
-        fd = os.open(path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+        fd = fs.open(path, os.O_RDONLY | _NOFOLLOW | fs.NONBLOCK)
     except OSError:
         return None
-    info = os.fstat(fd)
+    info = fs.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        os.close(fd)
+        fs.close(fd)
         return None
     with os.fdopen(fd, "rb") as stream:
         return (info.st_dev, info.st_ino), hashlib.file_digest(stream, "sha256").hexdigest()
@@ -670,11 +711,11 @@ class _Stage:
     def create(cls, folder):
         token = secrets.token_hex(16)
         path = Path(folder) / (_STAGE_PREFIX + token)
-        os.mkdir(path, 0o700)
+        fs.mkdir(path, 0o700)
         try:
             lock = _create_lock_file(path / ".lock", _owner_record(stage=token))
         except BaseException:
-            os.rmdir(path)
+            fs.rmdir(path)
             raise
         return cls(path, lock, token)
 
@@ -693,11 +734,15 @@ class _Stage:
     def keep(self, path, digest):
         """Journal the digest of a complete file written in this stage."""
         files = dict(self.journal.get("files") or {})
-        files[os.path.relpath(path, self.path)] = digest
+        files[Path(path).relative_to(self.path).as_posix()] = digest
         self.note(files=files)
 
     def cleanup(self):
         """Remove this stage. A placeholder still journaled is handled under the publish lock."""
+        if fs.WINDOWS:
+            # The owner PID still protects this stage until cleanup finishes.
+            fs.close(self.lock)
+            return _finish_stage(self.path)
         try:
             if self.journal.get("placeholder"):
                 try:
@@ -707,16 +752,26 @@ class _Stage:
                     return [self.path]   # left as it is; the next publish's sweep finishes it
             return _finish_stage(self.path)
         finally:
-            os.close(self.lock)
+            fs.close(self.lock)
 
 
 def _write_journal(stage, journal):
     staged = stage / (_JOURNAL + ".new")
-    with open(staged, "w", encoding="utf-8") as stream:
+    with fs.pin(stage), open(staged, "x" if fs.WINDOWS else "w", encoding="utf-8",
+                             opener=fs.open if fs.WINDOWS else None) as stream:
         json.dump(journal, stream)
         stream.flush()
         os.fsync(stream.fileno())
-    os.replace(staged, stage / _JOURNAL)
+    fs.replace(staged, stage / _JOURNAL)
+
+
+def _our_stage(stage, info):
+    if not stat.S_ISDIR(info.st_mode) or fs.reparse(info):
+        return False
+    if fs.WINDOWS:
+        with fs.pin(stage) as ref:
+            return fs.private(ref, info)
+    return fs.owned(stage, info)
 
 
 def _stage_owner(stage):
@@ -726,7 +781,7 @@ def _stage_owner(stage):
         return None
     try:
         info = os.lstat(stage)
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        if not _our_stage(stage, info):
             return None
         lock = os.lstat(stage / ".lock")
         if not stat.S_ISREG(lock.st_mode) or lock.st_nlink != 1:
@@ -740,7 +795,8 @@ def _stage_owner(stage):
 
 
 def _plain_name(name):
-    return isinstance(name, str) and name not in ("", ".", "..") and Path(name).name == name
+    return isinstance(name, str) and name not in ("", ".", "..") and Path(name).name == name and (
+        not fs.WINDOWS or fs.valid_windows_name(name))
 
 
 def _journaled(base, relative, first=()):
@@ -789,14 +845,14 @@ def _finish_stage(stage):
     folder = stage.parent
 
     held = journal.get("placeholder")
-    if isinstance(held, dict):
+    if isinstance(held, dict) and not fs.WINDOWS:  # Windows never creates placeholders
         target = _journaled(folder, held.get("path"), (REPLACED_FOLDER,))
         source = _journaled(folder, held.get("source"), (_STAGE_NAME, REPLACED_FOLDER))
         directory = bool(held.get("directory"))
         if target is not None:
             if _empty_entry(target, directory):
                 try:
-                    os.rmdir(target) if directory else os.unlink(target)
+                    fs.rmdir(target) if directory else fs.unlink(target)
                 except OSError:
                     kept.append(target)
             elif os.path.lexists(target) and (source is None or os.path.lexists(source)):
@@ -805,8 +861,15 @@ def _finish_stage(stage):
     files = journal.get("files")
     for relative, digest in (files.items() if isinstance(files, dict) else ()):
         path = _journaled(stage, relative, (_SET_DIR,))
-        if path is not None and isinstance(digest, str) and _file_sha256(path) == digest:
-            os.unlink(path)
+        if path is None or not isinstance(digest, str):
+            continue
+        if fs.WINDOWS:
+            try:
+                fs.remove_verified(path, digest)
+            except OSError:
+                pass  # absent, linked, or busy: anything remaining is kept below
+        elif _file_sha256(path) == digest:
+            fs.unlink(path)
     built = stage / _SET_DIR
     if os.path.lexists(built) and _only_metadata(built, ()):
         try:
@@ -814,8 +877,12 @@ def _finish_stage(stage):
         except OSError:
             pass
     if _only_metadata(stage, (".lock", _JOURNAL)):
-        for name in sorted(os.listdir(stage), key=lambda n: (n == ".lock", n == _JOURNAL)):   # .lock last
-            (stage / name).unlink(missing_ok=True)
+        # Do not delete a new arrival between the metadata check and cleanup.
+        for name in (_JOURNAL, ".lock"):
+            try:
+                fs.unlink(stage / name)
+            except FileNotFoundError:
+                pass
         try:
             stage.rmdir()
         except OSError:
@@ -833,12 +900,12 @@ def _finish_stage(stage):
 def _only_metadata(folder, ours):
     """True if ``folder`` holds nothing but regular files named in ``ours`` and macOS ``._`` files."""
     try:
-        if not stat.S_ISDIR(os.lstat(folder).st_mode):
+        if fs.linked(folder) or not stat.S_ISDIR(os.lstat(folder).st_mode):
             return False
-        names = os.listdir(folder)
+        names = fs.listdir(folder)
     except OSError:
         return False
-    if not all(name in ours or _is_appledouble(folder / name) for name in names):
+    if not all(name in ours or (not fs.WINDOWS and _is_appledouble(folder / name)) for name in names):
         return False
     if not all(_is_regular(folder / name) for name in names):
         return False
@@ -851,7 +918,7 @@ def _only_metadata(folder, ours):
 def recover(folder):
     """Clean what killed publishes left beside outputs in ``folder``. Returns paths kept for review."""
     try:
-        if not any(name.startswith(_STAGE_PREFIX) for name in os.listdir(folder)):
+        if not any(name.startswith(_STAGE_PREFIX) for name in fs.listdir(folder)):
             return []
     except OSError:
         return []
@@ -863,7 +930,7 @@ def _sweep_stages(folder, live):
     """Clean stages beside the output whose owner is gone. Returns paths kept for review."""
     kept = []
     try:
-        names = [n for n in os.listdir(folder) if n.startswith(_STAGE_PREFIX)]
+        names = [n for n in fs.listdir(folder) if n.startswith(_STAGE_PREFIX)]
     except OSError:
         return kept
     for name in names:
@@ -885,10 +952,10 @@ def _remove_empty_stage(stage):
     an empty ``.lock`` (killed before the lock's owner was written): nothing in it has content."""
     try:
         info = os.lstat(stage)
-        if not (_STAGE_NAME.fullmatch(stage.name) and stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+        if not (_STAGE_NAME.fullmatch(stage.name) and _our_stage(stage, info)
                 and time.time() - info.st_mtime > ABANDONED_AGE):
             return
-        entries = set(os.listdir(stage))
+        entries = set(fs.listdir(stage))
         if not entries <= {".lock", "._.lock"} or entries == {"._.lock"}:
             return
         if entries:
@@ -899,9 +966,9 @@ def _remove_empty_stage(stage):
             if "._.lock" in entries:   # its macOS metadata companion on exFAT
                 if not stat.S_ISREG(os.lstat(stage / "._.lock").st_mode):
                     return
-                os.unlink(stage / "._.lock")
-            os.unlink(stage / ".lock")
-        os.rmdir(stage)
+                fs.unlink(stage / "._.lock")
+            fs.unlink(stage / ".lock")
+        fs.rmdir(stage)
     except OSError:
         pass
 
@@ -961,12 +1028,12 @@ def _sealed(text, volumes):
 def _read_regular(path, limit=16 << 20):
     """``(bytes, (dev, ino))`` of a regular single-link file, never through a link; else None."""
     try:
-        fd = os.open(path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+        fd = fs.open(path, os.O_RDONLY | _NOFOLLOW | fs.NONBLOCK)
     except OSError:
         return None
-    info = os.fstat(fd)
+    info = fs.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
-        os.close(fd)
+        fs.close(fd)
         return None
     with os.fdopen(fd, "rb") as stream:
         return stream.read(limit + 1), (info.st_dev, info.st_ino)
@@ -1115,7 +1182,10 @@ def publish_volumes(source, target, body, split_pages, output_format="markdown",
     target = Path(target)
     if Path(source).resolve() == target.resolve():
         raise ValueError("Input and output refer to the same file")
-    target.parent.mkdir(parents=True, exist_ok=True)
+    if fs.WINDOWS:
+        fs.makedirs(target.parent, private=False)
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
     volumes = body.volumes(split_pages)
     names = volume_names(target.stem, len(volumes), target.suffix)
     index_name = f"{target.stem}.index{target.suffix}"
@@ -1126,7 +1196,7 @@ def publish_volumes(source, target, body, split_pages, output_format="markdown",
     stage = _Stage.create(target.parent)
     try:
         built = stage / _SET_DIR
-        os.mkdir(built)
+        fs.mkdir(built)
         digests = {}
         for name, volume in zip(names, volumes):
             digests[name] = _write_stage(built / name, VolumeContent(body, volume, len(volumes)))
@@ -1141,16 +1211,19 @@ def publish_volumes(source, target, body, split_pages, output_format="markdown",
         _fsync_dir(built)
         with destination_lock(target.parent):
             recovered += _sweep_stages(target.parent, stage)
-            replaced = refused = None
+            replaced = refused = previous = None
             if overwrite and os.path.lexists(planned):
                 refused = _set_problem(planned, index_name)
                 if refused is None:
+                    previous = file_identity(planned)
                     replaced = _move_aside(stage, planned)
             for folder in numbered_folders(planned):
                 try:
-                    _install(stage, built, folder, directory=True)
+                    _publish(stage, built, folder, members=digests, backup=replaced, previous=previous)
                     break
                 except FileExistsError:
+                    if replaced:
+                        raise
                     continue
             _fsync_dir(target.parent)
         return {"folder": folder, "index": folder / index_name, "volumes": [folder / n for n in names],
@@ -1165,9 +1238,11 @@ def publish_volumes(source, target, body, split_pages, output_format="markdown",
 def _write_stage(path, content, output_format="markdown"):
     """Write ``content`` to the private stage file ``path``, synced; return its SHA-256."""
     try:
-        _write_output(path, content, output_format)
+        with fs.pin(Path(path).parent):
+            _write_output(path, content, output_format)
     except BaseException:
-        Path(path).unlink(missing_ok=True)   # this process's own half-written file
+        if not fs.WINDOWS:
+            Path(path).unlink(missing_ok=True)   # this process's own half-written file
         raise
     digest = _file_sha256(path)
     if digest is None:
@@ -1181,16 +1256,16 @@ def _set_problem(folder, index_name):
         info = os.lstat(folder)
     except FileNotFoundError:
         return None
-    if not stat.S_ISDIR(info.st_mode):
+    if fs.reparse(info) or not stat.S_ISDIR(info.st_mode):
         return "it is not a folder"
-    if info.st_uid != os.geteuid():
+    if not fs.owned(folder, info):
         return "it belongs to another user"
     found = read_volume_set(folder / index_name)
     if found is None:
         return f"{index_name} is missing or was edited"
     expected = set(found["volumes"]) | {index_name}
     try:
-        entries = os.listdir(folder)
+        entries = fs.listdir(folder)
     except OSError as error:
         return f"it could not be listed ({error.strerror})"
     for entry in sorted(entries):
@@ -1305,6 +1380,16 @@ def _render_safe_html_body(markdown_content: str) -> str:
     return str(soup)
 
 
+def _export_text(output, text):
+    if fs.WINDOWS:
+        fd = fs.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(text.encode("utf-8"))
+    else:
+        with open(output, "w", encoding="utf-8") as stream:
+            stream.write(text)
+
+
 class ExportManager:
     """Handles exporting to different formats."""
 
@@ -1335,8 +1420,7 @@ class ExportManager:
 </body>
 </html>"""
 
-            with open(output_path, 'w', encoding='utf-8') as f:
-                f.write(full_html)
+            _export_text(output_path, full_html)
             return True
         except Exception as e:
             raise Exception(f"HTML export failed: {str(e)}")
@@ -1396,8 +1480,7 @@ class ExportManager:
             text = re.sub(r'^[-*]\s+', '  * ', text, flags=re.MULTILINE)  # Lists
             text = re.sub(r'^\|.*\|$', '', text, flags=re.MULTILINE)  # Tables
 
-            with open(output_path, 'w', encoding='utf-8') as f:
-                f.write(text)
+            _export_text(output_path, text)
             return True
         except Exception as e:
             raise Exception(f"TXT export failed: {str(e)}")

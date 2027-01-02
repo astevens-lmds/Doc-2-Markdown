@@ -20,7 +20,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
-from .. import models
+from .. import _safe_files as fs, models
 from ..progress import ProgressEvent
 from .assemble import PageSet, collapse_ranges, format_missing_models_warning
 from .model import WindowContext
@@ -165,9 +165,9 @@ class _Stop(Exception):
 
 def _single_thread_onnx():
     """One ONNX Runtime thread per page worker."""
-    try:
-        import onnxruntime as ort
-    except ImportError:
+    from .._hardening import local_onnx
+    ort = local_onnx()
+    if ort is None:
         return
     original = ort.InferenceSession
     if getattr(original, "_doc2md_single_thread", False):
@@ -194,6 +194,8 @@ def _init_worker(cancel_event, progress_queue, quiet, slot_folder, slot_count, s
         import tempfile
         real_scratch = os.path.realpath(scratch)
         os.environ["TMPDIR"] = tempfile.tempdir = real_scratch
+        if fs.WINDOWS:
+            os.environ["TEMP"] = os.environ["TMP"] = real_scratch
         os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(real_scratch, "torchinductor")
     _single_thread_onnx()
     _worker_state.update(cancel=cancel_event, queue=progress_queue,
@@ -294,6 +296,8 @@ class _Runner:
         return self._run_pool(kind, jobs, on_result, on_page)
 
     def _run_here(self, kind, jobs, on_result, on_page):
+        from .._hardening import before_onnx_import
+        before_onnx_import()
         from .pdf_engines import classify_triage, preflight_ocr, run_window
         slots = self._effective_slots() if not self.held else None
         for job in jobs:
@@ -880,7 +884,7 @@ def _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, activ
     for name in list(run.names()):
         if name.startswith("w") and name.endswith(".json") and name not in keep:
             try:
-                os.unlink(name, dir_fd=run.fd)
+                fs.unlink(name, dir_fd=run.fd)
             except OSError:
                 pass
     from .trust import finalize

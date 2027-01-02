@@ -5,6 +5,7 @@ os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 import ipaddress
 import socket
+import sys
 import tempfile
 
 import pytest
@@ -57,5 +58,12 @@ def offline():
 
 
 def pytest_unconfigure():
+    # A Windows FileHandler denies delete sharing until explicitly closed.
+    server = sys.modules.get("app")
+    if server and hasattr(server, "LOG_FILE"):
+        for handler in list(server.app.logger.handlers):
+            if getattr(handler, "baseFilename", None) == str(server.LOG_FILE):
+                server.app.logger.removeHandler(handler)
+                handler.close()
     _guard.undo()
     _data.cleanup()

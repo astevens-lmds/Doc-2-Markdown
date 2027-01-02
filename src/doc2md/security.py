@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import _safe_files as fs
 from ._paths import identity, is_within
 from .errors import CloudDisabled, Doc2MdError
 
@@ -36,24 +37,26 @@ def untrusted(source_id, text):
 
 
 def private_dir(path):
-    path.mkdir(parents=True, mode=0o700, exist_ok=True)
+    fs.makedirs(path)
     info = path.lstat()
-    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
-            or info.st_mode & 0o077):
+    with fs.pin(path) as ref:
+        safe = stat.S_ISDIR(info.st_mode) and fs.private(ref, info)
+    if not safe:
         raise PathDenied()
     return path.resolve(strict=True)
 
 
 @contextmanager
 def _directory_lock(path, *, nonblocking=False):
-    import fcntl
-
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    if fs.WINDOWS:
+        fd = fs.open(path / ".doc2md-directory.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    else:
+        fd = fs.open(path, os.O_RDONLY | fs.DIRECTORY | fs.NOFOLLOW)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+        fs.lock(fd, wait=not nonblocking)
         yield
     finally:
-        os.close(fd)
+        fs.close(fd)
 
 
 @contextmanager
@@ -63,8 +66,19 @@ def _snapshot_folder(private):
     with ExitStack() as stack:
         with _directory_lock(private):
             folder = Path(tempfile.mkdtemp(dir=private))
-            stack.enter_context(_directory_lock(folder))
-            stack.callback(shutil.rmtree, folder)
+            if fs.WINDOWS:
+                # Close the inner lock before rmtree. The store lock excludes
+                # sweepers during the close/delete interval.
+                def cleanup():
+                    with _directory_lock(private):
+                        lock.close()
+                        shutil.rmtree(folder)
+                lock = ExitStack()
+                lock.enter_context(_directory_lock(folder))
+                stack.callback(cleanup)
+            else:
+                stack.enter_context(_directory_lock(folder))
+                stack.callback(shutil.rmtree, folder)
         # Only single-task spawned workers take snapshots. Keep the reader's
         # fingerprint copy and Python OCR temporaries under the same lock so
         # crash cleanup never needs to search a shared system temp directory.
@@ -79,16 +93,20 @@ def sweep_snapshots(private):
         for folder in private.iterdir():
             if re.fullmatch(r"tmp[a-z0-9_]{8}", folder.name):
                 # Skip live snapshots, links and folders already cleaned by a worker.
-                with suppress(OSError), _directory_lock(folder, nonblocking=True):
-                    shutil.rmtree(folder)
+                with suppress(OSError):
+                    with _directory_lock(folder, nonblocking=True):
+                        if not fs.WINDOWS:
+                            shutil.rmtree(folder)
+                    if fs.WINDOWS:
+                        shutil.rmtree(folder)
 
 
 def private_file(path):
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    info = os.fstat(fd)
+    fd = fs.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | fs.NOFOLLOW | fs.NONBLOCK, 0o600)
+    info = fs.fstat(fd)
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-            or info.st_uid != os.geteuid() or info.st_mode & 0o077):
-        os.close(fd)
+            or not fs.private(fd, info)):
+        fs.close(fd)
         raise PathDenied()
     return fd
 
@@ -143,7 +161,9 @@ def _roots(paths):
     for path in paths:
         try:
             path = Path(path).expanduser()
-            if path.is_absolute() and path.is_dir():
+            if fs.WINDOWS and path.root and path == path.parent:
+                raise PathDenied()
+            if path.is_absolute() and fs.validate(path).is_dir():
                 yield path.resolve(strict=True)
         except (ValueError, RuntimeError, OSError):
             continue
@@ -173,6 +193,10 @@ class PathPolicy:
             self._narrow(client_roots)
 
     def _narrow(self, client_roots):
+        if fs.WINDOWS:
+            # An untrusted roots/list must never provoke a lookup on another SMB server.
+            client_roots = [p for p in client_roots if any(Path(p).drive.lower() == root.drive.lower()
+                                                          for root in self.roots)]
         client = tuple(_roots(client_roots))
         self.roots = _intersect(self.roots, client)
         self.writes = _intersect(self.writes, client)
@@ -214,8 +238,13 @@ class PathPolicy:
             path = Path(value)
             if not self.roots or ".." in path.parts or not value:
                 raise PathDenied()
+            if fs.WINDOWS and bool(path.drive) != bool(path.root):
+                raise PathDenied()
             path = self.roots[0] / path
-            if path.is_symlink():
+            if fs.WINDOWS and not any(path.is_relative_to(root) for root in self.roots):
+                raise PathDenied()
+            fs.validate(path, missing=write or missing)
+            if fs.linked(path):
                 raise PathDenied()
             path = path.resolve(strict=not (write or missing))
             self._root(path, write)
@@ -236,41 +265,47 @@ class PathPolicy:
     def directory(self, path, *, write=False):
         """Walk from the pinned root. Never follow a link swapped in after validation."""
         root = self._root(path, write)
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        fd = os.open(root, flags)
+        flags = os.O_RDONLY | fs.DIRECTORY | fs.NOFOLLOW
+        fd = fs.open(root, flags)
         try:
-            info = os.fstat(fd)
+            info = fs.fstat(fd)
             if (info.st_dev, info.st_ino) != self.ids[root]:
                 raise PathDenied()
             for part in path.relative_to(root).parts:
                 if write:
                     try:
-                        os.mkdir(part, mode=0o700, dir_fd=fd)
+                        fs.mkdir(part, mode=0o700, dir_fd=fd, private=False)
                     except FileExistsError:
                         pass
-                child = os.open(part, flags, dir_fd=fd)
-                os.close(fd)
+                child = fs.open(part, flags, dir_fd=fd)
+                fs.close(fd)
                 fd = child
             yield fd
         finally:
-            os.close(fd)
+            fs.close(fd)
 
     @contextmanager
     def snapshot(self, path):
         """Bound the read even for a growing file. All parsers see these same bytes."""
         if self.check(path) != path:
             raise PathDenied()
+        with _snapshot_folder(self.private) as folder:
+            self._copy_snapshot(path, folder / path.name)
+            yield folder / path.name
+
+    def _copy_snapshot(self, path, copy):
+        # Close the source before exposing the copy. On NTFS even a handle
+        # sharing DELETE can prevent a rename of its enclosing volume set.
         with self.directory(path.parent) as parent:
-            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        with os.fdopen(fd, "rb") as source, _snapshot_folder(self.private) as folder:
-            info = os.fstat(fd)
+            fd = fs.open(path.name, os.O_RDONLY | fs.NOFOLLOW | fs.NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "rb") as source:
+            info = fs.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise PathDenied()
-            copy = Path(folder) / path.name
             from . import _clone
             if _clone.clone_fd(fd, copy):
                 # APFS: an instant private clone. Its size is fixed at clone time.
-                os.chmod(copy, 0o600, follow_symlinks=False)
+                fs.chmod(copy, 0o600, follow_symlinks=False)
                 if os.lstat(copy).st_size > self.limits.max_file_mb << 20:
                     raise LimitExceeded()
             else:
@@ -281,7 +316,6 @@ class PathPolicy:
                         if size > self.limits.max_file_mb << 20:
                             raise LimitExceeded()
                         dest.write(block)
-            yield copy
 
     @contextmanager
     def output_directory(self, folder):
@@ -290,10 +324,18 @@ class PathPolicy:
         Only used inside a single-purpose worker process, never a server thread.
         """
         with self.directory(folder, write=True) as fd:
-            original = os.open(".", os.O_RDONLY)
+            if fs.WINDOWS:
+                original = Path.cwd()
+                try:
+                    os.chdir(fd.path)
+                    yield
+                finally:
+                    os.chdir(original)
+                return
+            original = fs.open(".", os.O_RDONLY)
             try:
                 os.fchdir(fd)
                 yield
             finally:
                 os.fchdir(original)
-                os.close(original)
+                fs.close(original)

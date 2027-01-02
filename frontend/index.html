@@ -22,7 +22,7 @@
                 </div>
                 <div class="brand-text">
                     <span class="brand-title">Doc-2-Markdown</span>
-                    <span class="local-pill" title="All conversions happen locally on this Mac with zero external network calls.">
+                    <span class="local-pill" title="All conversions happen locally on this computer with zero external network calls.">
                         <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true">
                             <rect x="3" y="11" width="18" height="11" rx="2"></rect>
                             <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
@@ -76,7 +76,7 @@
                 <header class="page-header">
                     <div>
                         <h1>Convert Documents</h1>
-                        <p class="subtitle">Convert legal and medical records to clean Markdown on this Mac. Nothing ever leaves your computer.</p>
+                        <p class="subtitle">Convert legal and medical records to clean Markdown on this computer. Nothing ever leaves your computer.</p>
                     </div>
                 </header>
 
@@ -100,10 +100,10 @@
                     <input type="file" id="folder-input" class="sr-only" webkitdirectory directory multiple>
                 </div>
 
-                <!-- Convert on this Mac (allowlisted folders, no upload copy) -->
+                <!-- Convert on this computer (allowlisted folders, no upload copy) -->
                 <div class="card path-card">
                     <div class="path-card-header">
-                        <label for="local-path" class="card-label">Convert a file or folder on this Mac</label>
+                        <label for="local-path" class="card-label">Convert a file or folder on this computer</label>
                         <span class="path-badge">Best for 1,000–5,000 page records · no upload copy</span>
                     </div>
                     <div class="path-input-row">
@@ -147,7 +147,7 @@
                 <div class="presets-section">
                     <div class="section-label-row">
                         <span class="section-label">Quality preset</span>
-                        <span class="privacy-note" id="destination-note">Runs locally on this Mac</span>
+                        <span class="privacy-note" id="destination-note">Runs locally on this computer</span>
                     </div>
                     <div class="preset-grid" role="group" aria-label="Conversion presets">
                         <button type="button" class="preset-card active" id="preset-fast" data-preset="fast" aria-pressed="true">
@@ -265,7 +265,7 @@
                     <div id="queue-list" class="job-list" aria-live="polite"></div>
                     <div class="empty-state" id="queue-empty">
                         <p>Drop a PDF, Word file, email, or folder above to get started.</p>
-                        <p class="empty-sub">Files process sequentially through the shared worker budget so your Mac stays responsive.</p>
+                        <p class="empty-sub">Files process sequentially through the shared worker budget so your computer stays responsive.</p>
                     </div>
                 </div>
             </section>
@@ -275,7 +275,7 @@
                 <header class="page-header">
                     <div>
                         <h1>History</h1>
-                        <p class="subtitle" id="history-retention-note">Recent conversions stored privately on this Mac.</p>
+                        <p class="subtitle" id="history-retention-note">Recent conversions stored privately on this computer.</p>
                     </div>
                     <button type="button" class="btn btn-danger-outline btn-sm" id="btn-delete-all-jobs">Delete all finished</button>
                 </header>
@@ -302,7 +302,7 @@
                 <header class="page-header">
                     <div>
                         <h1>Settings</h1>
-                        <p class="subtitle">All settings stay on this Mac. Cloud providers are disabled in this app.</p>
+                        <p class="subtitle">All settings stay on this computer. Cloud providers are disabled in this app.</p>
                     </div>
                 </header>
 
@@ -320,7 +320,7 @@
                     <!-- Retention -->
                     <div class="card">
                         <h3>Job retention</h3>
-                        <p class="card-desc">Saved outputs, private PDF review copies (<code>.review-source.pdf</code>), and resume checkpoints live in a private folder on this Mac and are permanently deleted when the job expires on startup or when you delete it.</p>
+                        <p class="card-desc">Saved outputs, private PDF review copies (<code>.review-source.pdf</code>), and resume checkpoints live in a private folder on this computer and are permanently deleted when the job expires on startup or when you delete it.</p>
                         <div class="field inline-field">
                             <label for="retention-days">Keep jobs for</label>
                             <input id="retention-days" type="number" min="1" max="365" value="7">
@@ -331,7 +331,7 @@
                     <!-- Local AI (loopback only) -->
                     <div class="card">
                         <h3>Local AI model <span class="muted-tag">Optional · Loopback only</span></h3>
-                        <p class="card-desc">Connect to a local OpenAI-compatible server running on this Mac (such as Ollama or LM Studio). Only loopback addresses (<code>127.0.0.1</code> / <code>localhost</code>) are accepted.</p>
+                        <p class="card-desc">Connect to a local OpenAI-compatible server running on this computer (such as Ollama or LM Studio). Only loopback addresses (<code>127.0.0.1</code> / <code>localhost</code>) are accepted.</p>
                         <div class="settings-grid">
                             <div class="field">
                                 <label for="local-url">Local server URL</label>
@@ -349,7 +349,7 @@
                             </label>
                             <label class="check-row compact">
                                 <input type="checkbox" id="local-acknowledged">
-                                <span>I have verified this local endpoint runs models on this Mac with remote forwarding disabled.</span>
+                                <span>I have verified this local endpoint runs models on this computer with remote forwarding disabled.</span>
                             </label>
                         </div>
                         <div class="test-conn-row">
@@ -383,13 +383,13 @@
                                 <h3>About Doc-2-Markdown</h3>
                                 <p class="about-version" id="about-version">Version {{ version }}</p>
                             </div>
-                            <span class="local-pill large">Local only — nothing leaves this Mac</span>
+                            <span class="local-pill large">Local only — nothing leaves this computer</span>
                         </div>
                         <p class="card-desc">Built for internal law-firm conversion of legal and medical records on Apple Silicon Macs. No telemetry, no analytics, and no cloud uploads.</p>
                         <ul class="licence-list" id="about-licences">
                             <li><strong>Doc-2-Markdown</strong> (MIT) — Local-first document conversion.</li>
                             <li><strong>PyMuPDF / pymupdf4llm</strong> (AGPL-3.0) — Approved for internal firm use. Distribution outside the firm requires counsel review or a commercial licence.</li>
-                            <li><strong>Flask &amp; pywebview</strong> (BSD-3-Clause) — Local loopback server and optional native macOS window.</li>
+                            <li><strong>Flask &amp; pywebview</strong> (BSD-3-Clause) — Local loopback server and optional native window.</li>
                             <li><strong>Tesseract OCR</strong> (Apache-2.0) — Local optical character recognition.</li>
                         </ul>
                         <div class="logs-section">

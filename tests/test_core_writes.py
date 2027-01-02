@@ -7,7 +7,6 @@ only to a caller-owned store; the legacy file store stages privately.
 import dataclasses
 import json
 import os
-import stat
 import subprocess
 import sys
 import tempfile
@@ -15,6 +14,8 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+
+from tests.private_access import private_mode
 
 import doc2md
 import pdf_to_markdown as core
@@ -123,7 +124,8 @@ def test_checkpoints_go_only_to_a_caller_owned_store(tmp_path, monkeypatch, loca
 
 def test_file_store_stages_privately_and_never_follows_links(tmp_path):
     folder = tmp_path / "job"
-    folder.mkdir()
+    from doc2md import _safe_files
+    _safe_files.mkdir(folder, 0o700)
     outside = tmp_path / "outside.txt"
     outside.write_text("unrelated file")
     # v2 staged at the fixed name checkpoint.json.tmp, which followed this link.
@@ -131,7 +133,7 @@ def test_file_store_stages_privately_and_never_follows_links(tmp_path):
     store = checkpoints.FileCheckpointStore(folder)
     store.save({"parts": ["private text"]})
     assert outside.read_text() == "unrelated file"
-    assert stat.S_IMODE((folder / "checkpoint.json").stat().st_mode) == 0o600
+    assert private_mode((folder / "checkpoint.json")) == 0o600
     assert store.load() == {"parts": ["private text"]}
     assert sorted(p.name for p in folder.iterdir()) == ["checkpoint.json", "checkpoint.json.tmp"]
 
@@ -148,7 +150,7 @@ def test_file_store_stages_privately_and_never_follows_links(tmp_path):
     fresh = checkpoints.FileCheckpointStore(tmp_path / "later" / "job")
     assert fresh.load() is None and not (tmp_path / "later").exists()
     fresh.save({"parts": ["x"]})
-    assert stat.S_IMODE((tmp_path / "later" / "job").stat().st_mode) == 0o700
+    assert private_mode((tmp_path / "later" / "job")) == 0o700
 
 
 def test_legacy_checkpoint_dir_keeps_the_v2_layout(tmp_path, local_ai):
@@ -199,6 +201,13 @@ def test_file_store_pins_its_folder(tmp_path):
     store = checkpoints.FileCheckpointStore(folder)
     store.save({"parts": ["first"]})
     # The folder is swapped for a link after the store pinned it.
+    if os.name == "nt":
+        with pytest.raises(PermissionError):
+            folder.rename(tmp_path / "job-original")
+        store.save({"parts": ["second"]})
+        assert store.load() == {"parts": ["second"]}
+        store.close()
+        return
     folder.rename(tmp_path / "job-original")
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()

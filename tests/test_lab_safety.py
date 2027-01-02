@@ -1,10 +1,12 @@
 """Lab containment, redaction and gate (PR #9 review: blocking 2-5, medium 10)."""
 import hashlib
 import json
-import stat
+import os
 from pathlib import Path
 
 import pytest
+
+from tests.private_access import private_mode
 
 import pdf_to_markdown as core
 from doc2md import cli
@@ -37,7 +39,7 @@ def run(capsys, *argv):
 
 
 def mode(path):
-    return stat.S_IMODE(Path(path).lstat().st_mode)
+    return private_mode(Path(path))
 
 
 def all_text(folder):
@@ -265,11 +267,15 @@ def test_outputs_folder_swapped_for_a_link_redirects_nothing(tmp_path):
     out = tmp_path / "snap"
 
     def swap(index, total, fid):
+        if os.name == "nt":
+            with pytest.raises(PermissionError):
+                (out / "outputs").rename(out / "outputs-held")
+            return
         (out / "outputs").rename(out / "outputs-held")
         (out / "outputs").symlink_to(elsewhere, target_is_directory=True)
     lab_snapshot.snapshot(samples, out, progress=swap)
     assert list(elsewhere.iterdir()) == []
-    assert [p.suffix for p in (out / "outputs-held").iterdir()] == [".md"]
+    assert [p.suffix for p in (out / ("outputs" if os.name == "nt" else "outputs-held")).iterdir()] == [".md"]
 
 
 def test_hard_linked_samples_are_refused(tmp_path):
@@ -355,6 +361,11 @@ def test_fixtures_publish_relative_to_a_held_folder(tmp_path, monkeypatch):
 
     def swap_then_build(path):
         if not swapped:
+            if os.name == "nt":
+                with pytest.raises(PermissionError):
+                    out.rename(tmp_path / "fixtures-held")
+                swapped.append(True)
+                return synthetic.build_txt(path)
             out.rename(tmp_path / "fixtures-held")
             out.symlink_to(elsewhere, target_is_directory=True)
             swapped.append(True)
@@ -364,7 +375,7 @@ def test_fixtures_publish_relative_to_a_held_folder(tmp_path, monkeypatch):
     monkeypatch.setattr(synthetic, "FIXTURES", fixtures)
     synthetic.write_fixtures(out)
     assert list(elsewhere.iterdir()) == []
-    held = tmp_path / "fixtures-held"
+    held = out if os.name == "nt" else tmp_path / "fixtures-held"
     assert sorted(p.name for p in held.iterdir()) == sorted(f.name for f in synthetic.FIXTURES)
     assert (held / "note_txt" / "note.txt").read_text() == synthetic.TXT_BODY
     assert {mode(p) for p in held.rglob("*") if p.is_file()} == {0o600}

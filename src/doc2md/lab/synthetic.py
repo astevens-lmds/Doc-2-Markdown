@@ -19,6 +19,8 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Callable
 
+from .. import _safe_files as fs
+
 PAGE_W, PAGE_H = 612, 792  # US Letter
 
 
@@ -490,42 +492,42 @@ def write_fixtures(folder: Path) -> dict:
     import os
     import shutil
     import tempfile
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    directory = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow
+    nofollow = fs.NOFOLLOW
+    directory = os.O_RDONLY | fs.DIRECTORY | nofollow
     folder = Path(folder).expanduser()
     if folder.exists() or folder.is_symlink():
         raise ValueError(f"Choose a new folder; {folder} already exists.")
     if not folder.parent.is_dir():
         raise ValueError(f"Parent folder not found: {folder.parent}")
-    parent_fd = os.open(folder.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    parent_fd = fs.open(folder.parent, os.O_RDONLY | fs.DIRECTORY)
     try:
-        os.mkdir(folder.name, 0o700, dir_fd=parent_fd)
-        out_fd = os.open(folder.name, directory, dir_fd=parent_fd)
+        fs.mkdir(folder.name, 0o700, dir_fd=parent_fd)
+        out_fd = fs.open(folder.name, directory, dir_fd=parent_fd)
     finally:
-        os.close(parent_fd)
+        fs.close(parent_fd)
     stage = Path(tempfile.mkdtemp(prefix="doc2md-fixtures-"))
     try:
         built = {}
         for fixture in FIXTURES:
             sub = stage / fixture.name
-            os.mkdir(sub, 0o700)
+            fs.mkdir(sub, 0o700)
             fixture.build(sub / fixture.filename)
             built[fixture.name] = sub / fixture.filename
         paths = {}
         for fixture in FIXTURES:
-            os.mkdir(fixture.name, 0o700, dir_fd=out_fd)
-            sub_fd = os.open(fixture.name, directory, dir_fd=out_fd)
+            fs.mkdir(fixture.name, 0o700, dir_fd=out_fd)
+            sub_fd = fs.open(fixture.name, directory, dir_fd=out_fd)
             try:
-                fd = os.open(fixture.filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600,
+                fd = fs.open(fixture.filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600,
                              dir_fd=sub_fd)
                 with os.fdopen(fd, "wb") as target, open(built[fixture.name], "rb") as source:
                     shutil.copyfileobj(source, target)
             finally:
-                os.close(sub_fd)
+                fs.close(sub_fd)
             paths[fixture.name] = folder / fixture.name / fixture.filename
         return paths
     finally:
-        os.close(out_fd)
+        fs.close(out_fd)
         shutil.rmtree(stage, ignore_errors=True)
 
 

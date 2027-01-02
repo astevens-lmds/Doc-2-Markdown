@@ -43,6 +43,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from .. import _safe_files as fs
 from .._paths import is_within
 from . import expect as expect_module
 from . import score as scoring
@@ -50,8 +51,8 @@ from . import score as scoring
 SNAPSHOT_FILE = "snapshot.json"
 _FILE_ID = re.compile(r"[0-9a-f]{12}")
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-_DIRECTORY = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW
+_NOFOLLOW = fs.NOFOLLOW
+_DIRECTORY = os.O_RDONLY | fs.DIRECTORY | _NOFOLLOW
 _STATUSES = ("ok", "partial", "error", "crash")
 _PAGE_STATUSES = ("ok", "blank", "failed")
 _NUMBERS = ("recall", "order", "dup", "elapsed_s", "words_ref", "words_out", "replacement_chars")
@@ -68,7 +69,7 @@ def default_lab_dir() -> Path:
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "Doc-2-Markdown" / "lab"
     if os.name == "nt":
-        return Path(os.environ.get("APPDATA") or Path.home()) / "Doc-2-Markdown" / "lab"
+        return fs.local_data() / "lab"
     return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "doc2md" / "lab"
 
 
@@ -112,20 +113,20 @@ def make_private_dirs(folder: Path) -> None:
         missing.append(folder)
         folder = folder.parent
     for item in reversed(missing):
-        os.mkdir(item, 0o700)
+        fs.mkdir(item, 0o700)
 
 
 def _new_private_dir(folder: Path) -> None:
     """Create a fresh 0700 folder; an existing one must be an empty real folder."""
     try:
-        os.mkdir(folder, 0o700)
+        fs.mkdir(folder, 0o700)
         return
     except FileExistsError:
         pass
     info = os.lstat(folder)
     if not stat.S_ISDIR(info.st_mode) or any(Path(folder).iterdir()):
         raise ValueError(f"Snapshot folder is not empty: {folder}")
-    os.chmod(folder, 0o700)
+    fs.chmod(folder, 0o700)
 
 
 def read_confined(path: Path, root: Path) -> str:
@@ -133,15 +134,15 @@ def read_confined(path: Path, root: Path) -> str:
     path = Path(path)
     if path.is_symlink() or not is_within(path, root):
         raise ValueError("Refusing a linked or outside file")
-    fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+    fd = fs.open(path, os.O_RDONLY | _NOFOLLOW)
     with os.fdopen(fd, "r", encoding="utf-8") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        if not stat.S_ISREG(fs.fstat(stream.fileno()).st_mode):
             raise ValueError("Not a regular file")
         return stream.read()
 
 
 def _require_dir_fds():
-    if not (hasattr(os, "O_DIRECTORY") and os.open in os.supports_dir_fd and os.mkdir in os.supports_dir_fd):
+    if not fs.WINDOWS and not (hasattr(os, "O_DIRECTORY") and os.open in os.supports_dir_fd and os.mkdir in os.supports_dir_fd):
         raise ValueError("The lab needs descriptor-relative file access (macOS or Linux).")
 
 
@@ -152,7 +153,7 @@ def _sample_files(root_fd: int, recursive: bool, extensions) -> list:
     found = []
 
     def walk(fd, prefix):
-        with os.scandir(fd) as entries:
+        with fs.scandir(fd) as entries:
             entries = sorted(entries, key=lambda e: e.name)
         for entry in entries:
             if entry.is_symlink():
@@ -161,13 +162,13 @@ def _sample_files(root_fd: int, recursive: bool, extensions) -> list:
                 if not recursive:
                     continue
                 try:
-                    sub = os.open(entry.name, _DIRECTORY, dir_fd=fd)
+                    sub = fs.open(entry.name, _DIRECTORY, dir_fd=fd)
                 except OSError:
                     continue
                 try:
                     walk(sub, prefix + (entry.name,))
                 finally:
-                    os.close(sub)
+                    fs.close(sub)
             elif entry.is_file(follow_symlinks=False) and Path(entry.name).suffix.lower() in extensions:
                 found.append(prefix + (entry.name,))
     walk(root_fd, ())
@@ -184,11 +185,11 @@ def _read_at(root_fd: int, parts) -> bytes:
     try:
         fd = root_fd
         for name in parts[:-1]:
-            fd = os.open(name, _DIRECTORY, dir_fd=fd)
+            fd = fs.open(name, _DIRECTORY, dir_fd=fd)
             opened.append(fd)
-        file_fd = os.open(parts[-1], os.O_RDONLY | _NOFOLLOW, dir_fd=fd)
+        file_fd = fs.open(parts[-1], os.O_RDONLY | _NOFOLLOW, dir_fd=fd)
         with os.fdopen(file_fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
+            info = fs.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise UnsafeSource(parts[-1])
             return stream.read()
@@ -198,12 +199,12 @@ def _read_at(root_fd: int, parts) -> bytes:
         raise UnsafeSource(parts[-1]) from error
     finally:
         for fd in opened:
-            os.close(fd)
+            fs.close(fd)
 
 
 def _write_at(dir_fd: int, name: str, text: str) -> None:
     """Create ``name`` exclusively (0600) in the held folder, refusing links."""
-    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600, dir_fd=dir_fd)
+    fd = fs.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600, dir_fd=dir_fd)
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
         stream.write(text)
 
@@ -284,15 +285,15 @@ def _pin_new_snapshot(out: Path):
     """Create the snapshot folder and ``outputs`` and hold both by descriptor."""
     make_private_dirs(out.parent)
     _new_private_dir(out)
-    out_fd = os.open(out, _DIRECTORY)
+    out_fd = fs.open(out, _DIRECTORY)
     try:
-        if os.listdir(out_fd):
+        if fs.listdir(out_fd):
             raise ValueError(f"Snapshot folder is not empty: {out}")
-        os.fchmod(out_fd, 0o700)
-        os.mkdir("outputs", 0o700, dir_fd=out_fd)
-        outputs_fd = os.open("outputs", _DIRECTORY, dir_fd=out_fd)
+        fs.fchmod(out_fd, 0o700)
+        fs.mkdir("outputs", 0o700, dir_fd=out_fd)
+        outputs_fd = fs.open("outputs", _DIRECTORY, dir_fd=out_fd)
     except BaseException:
-        os.close(out_fd)
+        fs.close(out_fd)
         raise
     return out_fd, outputs_fd
 
@@ -318,17 +319,17 @@ def snapshot(samples, out=None, *, label=None, recursive=True, options=None, pro
     ensure_private_location(out, samples)
     if out.is_symlink():
         raise ValueError(f"Snapshot folder must not be a link: {out}")
-    root_fd = os.open(samples, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    root_fd = fs.open(samples, os.O_RDONLY | fs.DIRECTORY)
     try:
         out_fd, outputs_fd = _pin_new_snapshot(out)
         try:
             _snapshot_into(root_fd, out_fd, outputs_fd, api, Doc2MdError, label, stamp, recursive,
                            options, progress)
         finally:
-            os.close(outputs_fd)
-            os.close(out_fd)
+            fs.close(outputs_fd)
+            fs.close(out_fd)
     finally:
-        os.close(root_fd)
+        fs.close(root_fd)
     return out
 
 
@@ -361,7 +362,7 @@ def _snapshot_into(root_fd, out_fd, outputs_fd, api, Doc2MdError, label, stamp, 
                 # Convert and score one private copy of exactly the bytes read.
                 folder = Path(tempfile.mkdtemp(dir=work))
                 copy = folder / parts[-1]
-                fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
+                fd = fs.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
                 with os.fdopen(fd, "wb") as stream:
                     stream.write(data)
                 try:

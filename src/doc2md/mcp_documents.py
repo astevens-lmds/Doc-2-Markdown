@@ -8,10 +8,12 @@ import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import _safe_files as fs
 from . import AiOptions, ConvertOptions, IMAGE_EXTENSIONS, SUPPORTED_EXTENSIONS, batch, convert, inspect
 from ._paths import is_appledouble, is_within, same_folder
 from .errors import CloudDisabled, CorruptDocument, EncryptedDocument, InvalidOptions, UnsupportedFormat
-from .export import ExportRecord, file_identity, publish_output, publish_volumes, recover, verify_volume_set
+from .export import (ExportRecord, destination_lock, file_identity, publish_output, publish_volumes,
+                     recover, verify_volume_set)
 from .results import ranges
 from .screen import screen
 from .security import LimitExceeded, PathDenied, opaque, untrusted
@@ -239,7 +241,7 @@ def plan(policy, args):
         raise PathDenied()
     if dest.exists():
         with policy.directory(dest, write=True) as fd:
-            if batch.MANIFEST in os.listdir(fd) and not batch.read_manifest(".", dir_fd=fd):
+            if batch.MANIFEST in fs.listdir(fd) and not batch.read_manifest(".", dir_fd=fd):
                 raise PathDenied()
     child = is_within(dest, root)
     spec.update(folder=str(root), output_dir=str(dest))
@@ -248,7 +250,7 @@ def plan(policy, args):
         raise UnsupportedFormat()
     manifests, targets = {}, set()
     with policy.directory(root) as parent:
-        for folder, dirs, names, fd in os.fwalk(".", dir_fd=parent):
+        for folder, dirs, names, fd in fs.fwalk(".", dir_fd=parent):
             current = root / folder
             dirs[:] = sorted(d for d in dirs if not child or not is_within(current / d, dest))
             if not args["recursive"]:
@@ -263,8 +265,8 @@ def plan(policy, args):
                 source = current / name
                 if source.suffix.lower() not in extensions:
                     continue
-                entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+                entry = fs.stat_at(name, dir_fd=fd, follow_symlinks=False)
+                if fs.reparse(entry) or not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
                     # Keep no usable path to a rejected object in a resumable job.
                     spec["items"].append(dict(source_id=opaque(source), skip=True, reason=PathDenied.code))
                     if len(spec["items"]) > args["max_files"]:
@@ -308,7 +310,7 @@ def _publish(policy, spec, item, result):
     dest = Path(spec.get("output_dir", target.parent))
     with policy.directory(dest, write=True) as fd:
         manifest = batch.read_manifest(".", dir_fd=fd)
-        if not manifest and batch.MANIFEST in os.listdir(fd):
+        if not manifest and batch.MANIFEST in fs.listdir(fd):
             raise PathDenied()
         record = ExportRecord(manifest.get(target.relative_to(dest).as_posix()))
     volumes, digests, recovered = [], {}, []
@@ -338,14 +340,10 @@ def _publish(policy, spec, item, result):
                 recovered.append(str(target.parent / record.backup))
     actual = target.parent / actual
     with policy.output_directory(dest):
-        import fcntl
-        fd = os.open(".", os.O_RDONLY)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        from .security import _directory_lock
+        with (destination_lock(Path(".")) if fs.WINDOWS else _directory_lock(Path("."))):
             batch.record_exports(".", {(target.parent / n).relative_to(dest).as_posix(): d
                                        for n, d in digests.items()})
-        finally:
-            os.close(fd)
     return str(actual), volumes, recovered
 
 

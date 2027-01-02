@@ -42,6 +42,7 @@ from pdf_to_markdown import (
     provider_models, save_config,
 )
 import doc2md
+from doc2md import _safe_files as fs
 from doc2md.api import SUPPORTED_EXTENSIONS as _SUPPORTED_EXTENSIONS
 from doc2md.results import outcome, ranges
 
@@ -113,6 +114,8 @@ def _configure_logging():
 
     for h in list(app.logger.handlers):
         app.logger.removeHandler(h)
+        if isinstance(h, RotatingFileHandler):
+            h.close()
     app.logger.addHandler(file_handler)
     app.logger.addHandler(stream_handler)
     app.logger.setLevel(logging.INFO)
@@ -185,6 +188,7 @@ def get_status():
             "hidden_text_screen": True,
             "ocr_models": _has_ocr_models(),
             "reveal_in_finder": sys.platform == "darwin",
+            "show_in_explorer": sys.platform == "win32",
         },
     )
 
@@ -195,13 +199,13 @@ def get_about():
         name="Doc-2-Markdown",
         version=doc2md.__version__,
         local_only=True,
-        statement="Local only — nothing leaves this Mac.",
+        statement="Local only — nothing leaves this PC." if fs.WINDOWS else "Local only — nothing leaves this Mac.",
         licences=[
             {"name": "Doc-2-Markdown", "licence": "MIT", "note": "Internal firm document converter."},
             {"name": "PyMuPDF / pymupdf4llm", "licence": "AGPL-3.0",
              "note": "Approved for internal firm use. Distribution outside the firm requires counsel review or a commercial licence."},
             {"name": "Flask", "licence": "BSD-3-Clause", "note": "Local loopback web server."},
-            {"name": "pywebview (optional)", "licence": "BSD-3-Clause", "note": "Native macOS WKWebView window."},
+            {"name": "pywebview (optional)", "licence": "BSD-3-Clause", "note": "Optional native window on macOS."},
             {"name": "Tesseract OCR", "licence": "Apache-2.0", "note": "Local optical character recognition."},
         ],
     )
@@ -324,14 +328,27 @@ class InputDenied(Exception):
     """A local path that is not a regular file under an allowed folder."""
 
 
+def _outside_windows_roots(path, roots):
+    # Check the spelling before any stat or resolve that could contact a UNC server.
+    if not fs.WINDOWS:
+        return False
+    if not any(path.is_relative_to(root) for root in roots):
+        return True
+    try:
+        fs.validate(path)
+    except (OSError, ValueError):
+        return True
+    return False
+
+
 def _input_root(value):
     """Validate one allowed folder and return its resolved form."""
     if not isinstance(value, str) or not value.strip() or "\0" in value:
         raise ValueError("Invalid folder")
-    path = Path(value.strip()).expanduser()
+    path = Path(value if fs.WINDOWS else value.strip()).expanduser()
     if not path.is_absolute():
         raise ValueError("Folder must be absolute")
-    resolved = path.resolve(strict=True)
+    resolved = fs.validate(path).resolve(strict=True)
     home = Path.home()
     if (not resolved.is_dir() or resolved == resolved.parent
             or (home.is_dir() and resolved.samefile(home))):
@@ -368,39 +385,39 @@ def _stage_local_input(value, roots, destination, max_bytes):
     if not isinstance(value, str) or not value or "\0" in value:
         raise InputDenied()
     path = Path(value).expanduser()
-    if not path.is_absolute() or path.is_symlink():
+    if not path.is_absolute() or _outside_windows_roots(path, roots) or fs.linked(path):
         raise InputDenied()
     try:
-        path = path.resolve(strict=True)
+        path = fs.validate(path).resolve(strict=True)
     except (OSError, RuntimeError):
         raise InputDenied() from None
     root = next((r for r in roots if path.is_relative_to(r) and path != r), None)
     if root is None or path.suffix.lower() not in _input_suffixes():
         raise InputDenied()
-    flags = os.O_RDONLY | os.O_NOFOLLOW
-    parent = os.open(root, flags | os.O_DIRECTORY)
+    flags = os.O_RDONLY | fs.NOFOLLOW
+    parent = fs.open(root, flags | fs.DIRECTORY)
     try:
         for part in path.relative_to(root).parts[:-1]:
-            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
-            os.close(parent)
+            child = fs.open(part, flags | fs.DIRECTORY, dir_fd=parent)
+            fs.close(parent)
             parent = child
-        fd = os.open(path.name, flags | os.O_NONBLOCK, dir_fd=parent)
+        fd = fs.open(path.name, flags | fs.NONBLOCK, dir_fd=parent)
     except OSError:
         raise InputDenied() from None
     finally:
-        os.close(parent)
+        fs.close(parent)
     with os.fdopen(fd, "rb") as source:
-        info = os.fstat(fd)
+        info = fs.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise InputDenied()
         if info.st_size > max_bytes:
             raise ValueError("File is larger than the size limit")
         if _clone.clone_fd(fd, destination):
-            os.chmod(destination, 0o600, follow_symlinks=False)
+            fs.chmod(destination, 0o600, follow_symlinks=False)
             if os.lstat(destination).st_size > max_bytes:
                 raise ValueError("File is larger than the size limit")
             return
-        descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        descriptor = fs.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | fs.NOFOLLOW, 0o600)
         with os.fdopen(descriptor, "wb") as out:
             size = 0
             while block := source.read(1 << 20):
@@ -484,7 +501,7 @@ def _valid_input_basename(name):
 
     Internal double dots such as ``Exhibit..A.pdf`` are permitted.
     """
-    if not isinstance(name, str) or not name or "\0" in name:
+    if not isinstance(name, str) or not name or "\0" in name or (fs.WINDOWS and not fs.valid_windows_name(name)):
         return False
     if "/" in name or "\\" in name or name in (".", "..") or name.startswith("."):
         return False
@@ -956,7 +973,7 @@ def _sweep_job_temp_files(directory):
     for entry in entries:
         try:
             name = entry.name
-            if entry.is_symlink():
+            if fs.linked(entry):
                 continue
             if name.startswith((".rerun-", ".stage-")):
                 if entry.is_dir():
@@ -993,7 +1010,7 @@ def _reconcile_staged_output(directory, state):
                 matches = (_hash_stream(cand_stream) == expected)
             if matches:
                 try:
-                    os.replace(directory / candidate, directory / "output.md")
+                    fs.replace(directory / candidate, directory / "output.md")
                 except OSError:
                     app.logger.warning("Unable to promote staged output during recovery; keeping recovery file")
                 else:
@@ -1005,7 +1022,7 @@ def _reconcile_staged_output(directory, state):
     for leftover in ("output.next.md", "output.prev.md"):
         path = directory / leftover
         try:
-            if not path.is_symlink() and path.is_file():
+            if not fs.linked(path) and path.is_file():
                 path.unlink(missing_ok=True)
         except OSError:
             pass
@@ -1025,12 +1042,12 @@ def _keep_review_source(input_path, job_dir):
         info = input_path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             return False
-        os.replace(input_path, target)
+        fs.replace(input_path, target)
     except OSError:
         app.logger.warning("Unable to move review source PDF; keeping matching input for retry on restart")
         return False
     try:
-        os.chmod(target, 0o600, follow_symlinks=False)
+        fs.chmod(target, 0o600, follow_symlinks=False)
     except OSError:
         app.logger.warning("Unable to set permissions on review source PDF")
     return True
@@ -1082,12 +1099,12 @@ def _save_job(state):
     directory = TEMP_DIR / state["job_id"]
     record = {key: state[key] for key in JOB_FIELDS if key in state}
     encoded = json.dumps(record, allow_nan=False)
-    stage = tempfile.mkdtemp(dir=directory, prefix=".stage-")
+    stage = fs.mkdtemp(dir=directory, prefix=".stage-")
     try:
         index = Path(stage) / "job.json"
-        index.write_text(encoded, encoding="utf-8")
-        os.chmod(index, 0o600, follow_symlinks=False)
-        os.replace(index, directory / "job.json")
+        with os.fdopen(fs.open(index, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+            out.write(encoded.encode("utf-8"))
+        fs.replace(index, directory / "job.json")
     finally:
         try:
             shutil.rmtree(stage)
@@ -1113,7 +1130,7 @@ def _cleanup_recovery_files_if_synced(job_dir, names=("output.next.md", "output.
     for name in names:
         path = job_dir / name
         try:
-            if not path.is_symlink() and path.is_file():
+            if not fs.linked(path) and path.is_file():
                 path.unlink(missing_ok=True)
         except OSError as exc:
             app.logger.warning(
@@ -1370,13 +1387,13 @@ def restore_jobs():
             stale_entries = []
         for stale in stale_entries:
             try:
-                if stale.is_dir() and not stale.is_symlink():
+                if stale.is_dir() and not fs.linked(stale):
                     shutil.rmtree(stale, ignore_errors=True)
             except OSError:
                 pass
     for directory in TEMP_DIR.iterdir():
         try:
-            if (directory.is_symlink() or not directory.is_dir()
+            if (fs.linked(directory) or not directory.is_dir()
                     or not re.fullmatch("[a-f0-9]{32}", directory.name)):
                 continue
         except OSError:
@@ -1384,7 +1401,7 @@ def restore_jobs():
         _sweep_job_temp_files(directory)
         try:
             files = {name: directory / name for name in ("job.json", "checkpoint.json", "output.md")
-                     if not (directory / name).is_symlink() and (directory / name).is_file()}
+                     if not fs.linked(directory / name) and (directory / name).is_file()}
             if not files:
                 continue
             if cutoff is not None and max(p.stat().st_mtime for p in files.values()) < cutoff:
@@ -1427,15 +1444,15 @@ def _artifacts_intact(directory, state):
 
 def _open_artifact(directory, name):
     """Open a job artifact: a regular, single-link file in the real job folder, never a link."""
-    if directory.is_symlink() or directory.resolve().parent != TEMP_DIR.resolve():
+    if fs.linked(directory) or directory.resolve().parent != TEMP_DIR.resolve():
         return None
     try:
-        fd = os.open(directory / name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        fd = fs.open(directory / name, os.O_RDONLY | fs.NOFOLLOW | fs.NONBLOCK)
     except OSError:
         return None
-    info = os.fstat(fd)
+    info = fs.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        os.close(fd)
+        fs.close(fd)
         return None
     return os.fdopen(fd, "rb")
 
@@ -1667,13 +1684,13 @@ def _job_input(directory, state):
 
 def _stage_file(directory, name, write):
     """Write a private file in ``directory``, move it to ``name`` atomically; return its SHA-256."""
-    fd, staged = tempfile.mkstemp(dir=directory, prefix=".stage-")
+    fd, staged = fs.mkstemp(dir=directory, prefix=".stage-")
     try:
         with os.fdopen(fd, "wb") as stream:
             write(stream)
         with open(staged, "rb") as stream:
             digest = _hash_stream(stream)
-        os.replace(staged, directory / name)
+        fs.replace(staged, directory / name)
         return digest
     except BaseException:
         Path(staged).unlink(missing_ok=True)
@@ -1690,7 +1707,7 @@ def _volume_zip(job_dir, source, result, split_pages, stem):
     from doc2md.export import publish_volumes, verify_volume_set
     folder = job_dir / "volumes"
     shutil.rmtree(folder, ignore_errors=True)
-    folder.mkdir(mode=0o700)
+    fs.mkdir(folder, 0o700)
     # The same publisher as CLI and MCP: a staged, verified folder placed by one rename.
     published = publish_volumes(source, folder / (stem + ".md"), result.body, split_pages)
     if verify_volume_set(published["index"])["state"] != "complete":
@@ -1946,8 +1963,10 @@ def _run_pages(job_id, job_dir):
                         "Post-commit input cleanup failed (job=%s, type=%s); will retry on restart",
                         job_id, type(cleanup_exc).__name__,
                     )
-        clear_converter_cache()
-        _CANCELS.pop(job_id, None)
+        try:
+            clear_converter_cache()
+        finally:
+            _CANCELS.pop(job_id, None)
 
 
 def _run_queued_job(job_id, target, args):
@@ -2018,7 +2037,9 @@ def _start(job_id, target, *args):
 
 @app.post("/api/convert")
 def convert():
-    local_path = request.form.get("path", "").strip()
+    local_path = request.form.get("path", "")
+    if not fs.WINDOWS:
+        local_path = local_path.strip()
     file = request.files.get("file")
     if local_path:
         name = Path(local_path).name
@@ -2099,7 +2120,7 @@ def convert():
     job_dir = TEMP_DIR / job_id
     input_path = job_dir / filename
     try:
-        job_dir.mkdir(mode=0o700)
+        fs.mkdir(job_dir, 0o700)
     except OSError:
         return jsonify(error="Unable to create upload folder"), 500
     try:
@@ -2113,7 +2134,7 @@ def convert():
             with open(input_path, "rb") as stream:
                 identity = _hash_stream(stream)
             for prior in TEMP_DIR.glob("*/checkpoint.json"):
-                if prior.is_symlink() or prior.parent.is_symlink():
+                if fs.linked(prior) or fs.linked(prior.parent):
                     continue
                 if (prior.parent / identity).is_file():
                     try:
@@ -2210,7 +2231,7 @@ def resume_job(job_id):
             return jsonify(error="Unknown job"), 404
         directory = TEMP_DIR / job_id
         if (state["status"] != "error" or not state.get("resumable")
-                or not isinstance(state.get("pages"), dict) or directory.is_symlink()
+                or not isinstance(state.get("pages"), dict) or fs.linked(directory)
                 or _job_input(directory, state) is None):
             return jsonify(error="Nothing to resume. Convert the file again."), 409
         state["status"] = "queued"
@@ -2227,25 +2248,25 @@ def _open_allowed_dir(value, roots):
     """Open an allowed directory by walking from its allowed root with O_NOFOLLOW."""
     if not isinstance(value, str) or not value.strip() or "\0" in value:
         raise InputDenied()
-    path = Path(value.strip()).expanduser()
-    if not path.is_absolute() or path.is_symlink():
+    path = Path(value if fs.WINDOWS else value.strip()).expanduser()
+    if not path.is_absolute() or _outside_windows_roots(path, roots) or fs.linked(path):
         raise InputDenied()
     try:
-        resolved = path.resolve(strict=True)
+        resolved = fs.validate(path).resolve(strict=True)
     except (OSError, RuntimeError):
         raise InputDenied() from None
     root = next((r for r in roots if resolved == r or resolved.is_relative_to(r)), None)
     if root is None or not resolved.is_dir():
         raise InputDenied()
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
-    fd = os.open(root, flags)
+    flags = os.O_RDONLY | fs.NOFOLLOW | fs.DIRECTORY
+    fd = fs.open(root, flags)
     try:
         for part in resolved.relative_to(root).parts:
-            child = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
+            child = fs.open(part, flags, dir_fd=fd)
+            fs.close(fd)
             fd = child
     except OSError:
-        os.close(fd)
+        fs.close(fd)
         raise InputDenied() from None
     return resolved, root, fd
 
@@ -2260,7 +2281,7 @@ def _scan_allowed_folder(value, roots, recursive=True, limit=MAX_FOLDER_FILES):
     total_bytes = 0
     truncated = False
     try:
-        for rel, dirs, names, dir_fd in os.fwalk(".", dir_fd=base_fd):
+        for rel, dirs, names, dir_fd in fs.fwalk(".", dir_fd=base_fd):
             dirs[:] = sorted(d for d in dirs if not d.startswith("."))
             if not recursive:
                 dirs.clear()
@@ -2269,11 +2290,11 @@ def _scan_allowed_folder(value, roots, recursive=True, limit=MAX_FOLDER_FILES):
                 if Path(name).suffix.lower() not in suffixes:
                     continue
                 try:
-                    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                    st = fs.stat_at(name, dir_fd=dir_fd, follow_symlinks=False)
                 except OSError:
                     skipped += 1
                     continue
-                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                if fs.reparse(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                     skipped += 1
                     continue
                 if is_appledouble(name, dir_fd=dir_fd):
@@ -2295,7 +2316,7 @@ def _scan_allowed_folder(value, roots, recursive=True, limit=MAX_FOLDER_FILES):
             if truncated:
                 break
     finally:
-        os.close(base_fd)
+        fs.close(base_fd)
     return folder, files, skipped, total_bytes, truncated
 
 
@@ -2341,7 +2362,7 @@ def _inspect_payload(report, name, limits):
             or len(report.pages) >= 500
         ):
             data["memory_advice"] = (
-                f"This Mac has {int(round(mem['system_memory_gb']))} GB of memory. "
+                f"This computer has {int(round(mem['system_memory_gb']))} GB of memory. "
                 "Large scanned records take longer — consider splitting into 500-page volumes, "
                 "turning on 'Use less memory' under Advanced, or closing other heavy apps."
             )
@@ -2375,8 +2396,9 @@ def inspect_path():
         return jsonify(error="Add an allowed folder in Settings to convert by path"), 400
     # Check if the allowed path is a folder first.
     if isinstance(value, str) and value.strip() and "\0" not in value:
-        raw_path = Path(value.strip()).expanduser()
-        if raw_path.is_absolute() and not raw_path.is_symlink() and raw_path.is_dir():
+        raw_path = Path(value if fs.WINDOWS else value.strip()).expanduser()
+        if (raw_path.is_absolute() and not _outside_windows_roots(raw_path, roots)
+                and not fs.linked(raw_path) and raw_path.is_dir()):
             try:
                 folder, files, skipped, total_bytes, truncated = _scan_allowed_folder(value, roots)
             except InputDenied:
@@ -2410,7 +2432,9 @@ def inspect_path():
 def convert_folder():
     """Convert all supported regular files inside an allowlisted folder."""
     payload = request.get_json(silent=True) or request.form or {}
-    value = str(payload.get("path", "")).strip()
+    value = str(payload.get("path", ""))
+    if not fs.WINDOWS:
+        value = value.strip()
     config = load_config()
     roots = _allowed_roots(config)
     if not roots:
@@ -2450,7 +2474,7 @@ def convert_folder():
         job_dir = TEMP_DIR / job_id
         input_path = job_dir / filename
         try:
-            job_dir.mkdir(mode=0o700)
+            fs.mkdir(job_dir, 0o700)
             _stage_local_input(str(candidate), roots, input_path, max_bytes)
             raw_bates_prefix = payload.get("bates_prefix")
             bates_prefix = raw_bates_prefix.strip() if isinstance(raw_bates_prefix, str) else ""
@@ -3408,8 +3432,8 @@ def job_page_image(job_id, page_num):
     try:
         with tempfile.TemporaryDirectory(dir=ensure_data_dir(_downloads_dir()), prefix=".exp-") as stage_dir:
             verified_pdf = Path(stage_dir) / "source.pdf"
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-            out_fd = os.open(verified_pdf, flags, 0o600)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | fs.NOFOLLOW
+            out_fd = fs.open(verified_pdf, flags, 0o600)
             digest = hashlib.sha256()
             with opened, os.fdopen(out_fd, "wb") as out:
                 for block in iter(lambda: opened.read(1 << 20), b""):
@@ -3443,12 +3467,12 @@ def _backup_output_file(job_dir):
     opened = _open_artifact(job_dir, "output.md")
     if opened is None:
         return
-    fd, tmp_path = tempfile.mkstemp(dir=job_dir, prefix=".stage-")
+    fd, tmp_path = fs.mkstemp(dir=job_dir, prefix=".stage-")
     try:
         with opened, os.fdopen(fd, "wb") as out:
             shutil.copyfileobj(opened, out, 1 << 20)
-        os.chmod(tmp_path, 0o600, follow_symlinks=False)
-        os.replace(tmp_path, job_dir / "output.prev.md")
+        fs.chmod(tmp_path, 0o600, follow_symlinks=False)
+        fs.replace(tmp_path, job_dir / "output.prev.md")
     except BaseException:
         Path(tmp_path).unlink(missing_ok=True)
         raise
@@ -3575,8 +3599,8 @@ def rerun_job_page(job_id, page_num):
                     return jsonify(
                         error="This job's record contains an invalid input name. Convert the file again."
                     ), 409
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-                copy_fd = os.open(copy_path, flags, 0o600)
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | fs.NOFOLLOW
+                copy_fd = fs.open(copy_path, flags, 0o600)
                 copied_hash = hashlib.sha256()
                 try:
                     with opened, os.fdopen(copy_fd, "wb") as out:
@@ -3945,7 +3969,7 @@ def rerun_job_page(job_id, page_num):
                     ), 500
                 return jsonify(error="Could not save updated job record. Previous verified output was kept."), 500
             try:
-                os.replace(job_dir / "output.next.md", job_dir / "output.md")
+                fs.replace(job_dir / "output.next.md", job_dir / "output.md")
             except OSError:
                 rolled_back = False
                 try:
@@ -3998,12 +4022,12 @@ def download_batch_zip():
     if not isinstance(job_ids, list) or not job_ids or len(job_ids) > MAX_FOLDER_FILES:
         return jsonify(error="Select between 1 and 200 completed jobs"), 400
     snap_path = ensure_data_dir(_downloads_dir()) / f"snapshot-{secrets.token_hex(16)}"
-    fd = os.open(snap_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    fd = fs.open(snap_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | fs.NOFOLLOW, 0o600)
     try:
-        os.unlink(snap_path)
+        fs.unlink(snap_path)
         bundle_file = os.fdopen(fd, "w+b")
     except BaseException:
-        os.close(fd)
+        fs.close(fd)
         raise
     used_names = {"missing.txt"}
     included = 0
@@ -4075,7 +4099,7 @@ def download_batch_zip():
 
 
 def _resolve_reveal_target(job_id=None, part=None, path=None):
-    """Resolve a safe Finder reveal target: only verified doc2md outputs or allowlisted paths."""
+    """Resolve a safe file manager target: only verified doc2md outputs or allowlisted paths."""
     if job_id is not None:
         if not _valid_job_id(job_id):
             raise InputDenied()
@@ -4101,36 +4125,38 @@ def _resolve_reveal_target(job_id=None, part=None, path=None):
         roots = _allowed_roots(load_config())
         if not roots:
             raise InputDenied()
-        raw = Path(path.strip()).expanduser()
-        if not raw.is_absolute() or raw.is_symlink():
+        raw = Path(path if fs.WINDOWS else path.strip()).expanduser()
+        if not raw.is_absolute() or _outside_windows_roots(raw, roots) or fs.linked(raw):
             raise InputDenied()
         try:
-            resolved = raw.resolve(strict=True)
+            resolved = fs.validate(raw).resolve(strict=True)
         except (OSError, RuntimeError):
             raise InputDenied() from None
         root = next((r for r in roots if resolved == r or resolved.is_relative_to(r)), None)
         if root is None:
             raise InputDenied()
-        flags = os.O_RDONLY | os.O_NOFOLLOW
-        parent = os.open(root, flags | os.O_DIRECTORY)
+        flags = os.O_RDONLY | fs.NOFOLLOW
+        parent = fs.open(root, flags | fs.DIRECTORY)
         try:
             parts = resolved.relative_to(root).parts
             for part_name in parts[:-1]:
-                child = os.open(part_name, flags | os.O_DIRECTORY, dir_fd=parent)
-                os.close(parent)
+                child = fs.open(part_name, flags | fs.DIRECTORY, dir_fd=parent)
+                fs.close(parent)
                 parent = child
             if parts:
-                fd = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=parent)
+                if fs.WINDOWS and resolved.is_dir():
+                    flags |= fs.DIRECTORY
+                fd = fs.open(parts[-1], flags | fs.NONBLOCK, dir_fd=parent)
                 try:
-                    info = os.fstat(fd)
+                    info = fs.fstat(fd)
                     if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
                         raise InputDenied()
                 finally:
-                    os.close(fd)
+                    fs.close(fd)
         except OSError:
             raise InputDenied() from None
         finally:
-            os.close(parent)
+            fs.close(parent)
         return resolved
     raise InputDenied()
 
@@ -4139,11 +4165,31 @@ def _open_in_finder(target):
     subprocess.Popen(["open", "-R", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def _show_in_explorer(target):
+    if "," not in str(target):
+        explorer = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "explorer.exe"
+        subprocess.Popen([str(explorer), "/select,", str(target)],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    # Explorer splits unquoted commas even in a single argv element. Pass
+    # the folder and selected item directly to the shell API, with no parser.
+    import pythoncom
+    from win32com.shell import shell
+    pythoncom.CoInitialize()
+    try:
+        item, _ = shell.SHILCreateFromPath(str(target), 0)
+        shell.SHOpenFolderAndSelectItems(item[:-1], (item[-1:],), 0)
+    except pythoncom.com_error as error:
+        raise OSError("Unable to select this item") from error
+    finally:
+        pythoncom.CoUninitialize()
+
+
 @app.post("/api/reveal")
 def reveal_in_finder():
-    """Reveal a verified doc2md output or allowlisted path in macOS Finder."""
-    if sys.platform != "darwin":
-        return jsonify(error="Open in Finder is only available on macOS"), 400
+    """Show a verified conversion output or allowlisted path in Finder or Explorer."""
+    if sys.platform not in ("darwin", "win32"):
+        return jsonify(error="Showing files is available on macOS and Windows"), 400
     payload = request.get_json(silent=True) or {}
     try:
         target = _resolve_reveal_target(
@@ -4152,11 +4198,14 @@ def reveal_in_finder():
             path=payload.get("path"),
         )
     except InputDenied:
-        return jsonify(error="Only verified conversion outputs or allowed folders can be opened in Finder"), 403
+        return jsonify(error="Only verified conversion outputs or allowed folders can be shown"), 403
     try:
-        _open_in_finder(target)
+        if sys.platform == "win32":
+            _show_in_explorer(target)
+        else:
+            _open_in_finder(target)
     except OSError:
-        return jsonify(error="Unable to open Finder"), 500
+        return jsonify(error="Unable to show the file"), 500
     return jsonify(status="ok")
 
 
@@ -4187,7 +4236,7 @@ def test_local_ai():
             else:
                 return jsonify(ok=False, error=f"Local server replied with HTTP {resp.status_code}. Check that Ollama or LM Studio is running.")
     except requests.RequestException:
-        return jsonify(ok=False, error="Could not connect to the local server. Make sure Ollama or LM Studio is running on this Mac.")
+        return jsonify(ok=False, error="Could not connect to the local server. Make sure Ollama or LM Studio is running on this computer.")
     except ValueError:
         return jsonify(ok=False, error="The local server did not return a valid model list.")
     if model:
@@ -4199,7 +4248,7 @@ def test_local_ai():
             return jsonify(ok=False, models=models_found,
                            error=f"Connected, but model '{model}' was not found on this server.")
         return jsonify(ok=True, models=models_found,
-                       message=f"Connected locally. Model '{model}' is ready on this Mac.")
+                       message=f"Connected locally. Model '{model}' is ready on this computer.")
     if models_found:
         return jsonify(ok=True, models=models_found,
                        message=f"Connected locally. Found {len(models_found)} installed model(s).")
@@ -4213,6 +4262,9 @@ def ocr_models_status():
     tesseract_ok = not any("tesseract" in str(item).lower() for item in deps)
     with _OCR_DOWNLOAD_LOCK:
         dl = dict(_OCR_DOWNLOAD)
+    if fs.WINDOWS and not tesseract_ok:
+        return jsonify(available=_has_ocr_models(), ready=False, engine="tesseract", tesseract_installed=False,
+                       download=dl, message="Install Tesseract OCR with English language data and add it to PATH.")
     if not _has_ocr_models():
         return jsonify(
             available=False,
@@ -4286,6 +4338,10 @@ def convert_status(job_id):
     state = _get_job(job_id)
     if state is None:
         return jsonify({"error": "Unknown job"}), 404
+    # The record commits before checkpoint cleanup. Do not tell a polling
+    # client it can re-run a page while the worker still owns the job.
+    if state.get("status") in {"done", "partial"} and job_id in _CANCELS:
+        state.update(status="running", message="Finishing conversion...")
     return jsonify(_sanitize_json_value(state))
 
 
@@ -4309,12 +4365,11 @@ def estimate():
     filename = secure_filename(file.filename)
     suffix = Path(filename).suffix.lower()
 
-    # Save to a temp file for extraction
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        file.save(tmp.name)
-        tmp_path = tmp.name
-
+    # Write through the exclusive handle, then close it before extraction.
+    fd, tmp_path = fs.mkstemp(dir=TEMP_DIR, prefix=".estimate-", suffix=suffix)
     try:
+        with os.fdopen(fd, "wb") as tmp:
+            file.save(tmp)
         text = ""
         estimated_chars = 0
         page_count = 0
@@ -4390,7 +4445,7 @@ def estimate():
         })
     finally:
         try:
-            os.unlink(tmp_path)
+            fs.unlink(tmp_path)
         except OSError:
             pass
 
@@ -4412,7 +4467,7 @@ def list_jobs():
 def _delete_job(job_id):
     # Caller holds _JOBS_LOCK so a live conversion cannot be removed.
     directory = TEMP_DIR / job_id
-    if directory.is_symlink() or not directory.is_dir():
+    if fs.linked(directory) or not directory.is_dir():
         return False
     shutil.rmtree(directory)
     _JOBS.pop(job_id, None)
@@ -4551,7 +4606,7 @@ def _downloads_dir():
 def _sweep_download_snapshots():
     folder = _downloads_dir()
     try:
-        names = os.listdir(folder)
+        names = fs.listdir(folder)
     except OSError:
         return
     for name in names:
@@ -4559,12 +4614,12 @@ def _sweep_download_snapshots():
         if re.fullmatch(r"snapshot-[0-9a-f]{32}", name):
             try:
                 if stat.S_ISREG(os.lstat(path).st_mode):
-                    os.unlink(path)
+                    fs.unlink(path)
             except OSError:
                 pass
         elif name.startswith(".exp-"):
             try:
-                if not path.is_symlink() and path.is_dir():
+                if not fs.linked(path) and path.is_dir():
                     shutil.rmtree(path, ignore_errors=True)
             except OSError:
                 pass
@@ -4578,12 +4633,12 @@ def _snapshot(stream, expected=None):
     that digest.
     """
     path = ensure_data_dir(_downloads_dir()) / f"snapshot-{secrets.token_hex(16)}"
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    fd = fs.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | fs.NOFOLLOW, 0o600)
     try:
-        os.unlink(path)
+        fs.unlink(path)
         snapshot = os.fdopen(fd, "w+b")
     except BaseException:
-        os.close(fd)
+        fs.close(fd)
         raise
     digest, size = hashlib.sha256(), 0
     with stream:

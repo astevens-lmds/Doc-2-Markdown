@@ -90,7 +90,7 @@ def test_status_about_and_ocr_models(web, monkeypatch):
 
     about = web.get("/api/about").json
     assert about["local_only"] is True
-    assert "nothing leaves this Mac" in about["statement"]
+    assert ("nothing leaves this PC" if os.name == "nt" else "nothing leaves this Mac") in about["statement"]
     assert any("AGPL" in item["licence"] for item in about["licences"])
 
     ocr = web.get("/api/ocr-models").json
@@ -785,3 +785,41 @@ def test_phase3b_integration_images_docling_workers_and_rerun_cache_clear(web, t
     assert app.RERUN_ENABLED is True
     monkeypatch.setattr(app, "RERUN_ENABLED", False)
     assert web.post(f"/api/jobs/{pjid}/page/1/rerun", json={"force_ocr": False}).status_code == 404
+
+
+def test_show_in_explorer(web, tmp_path, monkeypatch):
+    folder = tmp_path / "allowed"
+    folder.mkdir()
+    doc = folder / "a brief.txt"
+    doc.write_text("synthetic")
+    allow(web, folder)
+    opened = []
+    monkeypatch.setenv("SystemRoot", str(tmp_path))
+    from types import SimpleNamespace
+    monkeypatch.setattr(app, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(app.subprocess, "Popen", lambda command, **kw: opened.append(command))
+    features = web.get("/api/status").json["features"]
+    assert features["show_in_explorer"] and not features["reveal_in_finder"]
+    assert web.post("/api/reveal", json={"path": str(doc)}).status_code == 200
+    assert web.post("/api/reveal", json={"path": str(tmp_path)}).status_code == 403
+    assert opened == [[str(tmp_path / "explorer.exe"), "/select,", str(doc.resolve())]]
+
+
+def test_show_comma_name_in_explorer(web, tmp_path, monkeypatch):
+    if os.name != "nt":
+        import pytest
+        pytest.skip("Uses Windows shell item IDs")
+    from win32com.shell import shell
+
+    target = tmp_path / "Smith,John&sons.txt"
+    target.write_text("synthetic")
+    allow(web, tmp_path)
+    selected = []
+
+    def select(folder, items, flags):
+        item, = items
+        selected.append(Path(shell.SHGetPathFromIDListW(folder + item)))
+
+    monkeypatch.setattr(shell, "SHOpenFolderAndSelectItems", select)
+    assert web.post("/api/reveal", json={"path": str(target)}).status_code == 200
+    assert selected == [target.resolve()]

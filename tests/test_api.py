@@ -269,3 +269,13 @@ def test_job_id_collision_preserves_prior_job(web, monkeypatch):
     monkeypatch.setattr(app.secrets, "token_hex", lambda n: job_id)
     assert submit(web).status_code == 500
     assert web.get("/api/download?job_id=" + job_id).data == b"sample"
+
+
+def test_status_waits_for_rerun_guard_to_clear(web, monkeypatch):
+    job = "a" * 32
+    app._JOBS[job] = {"status": "done"}
+    monkeypatch.setattr(app, "_CANCELS", {job: object()})
+    assert web.get("/api/convert/status/" + job).json["status"] == "running"
+    assert app._JOBS[job]["status"] == "done"
+    app._CANCELS.pop(job)
+    assert web.get("/api/convert/status/" + job).json["status"] == "done"

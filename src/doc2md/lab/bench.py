@@ -25,6 +25,8 @@ import threading
 import time
 from pathlib import Path
 
+from .. import _safe_files as fs
+
 KINDS = ("text", "scanned", "mixed")
 _LINES = [
     "Patient: Jordan Placeholder    DOB: 01/01/1970    MRN: SYN-0000",
@@ -72,7 +74,18 @@ def build(kind: str, pages: int, path: Path, dpi: int = 200) -> Path:
                 _scanned_page(doc, number, scratch, dpi)
             else:
                 _text_page(doc, number)
-        doc.save(path, garbage=3, deflate=True)
+        if fs.WINDOWS:
+            # Elevated Windows processes can otherwise create fixtures owned by
+            # Administrators, which --reuse correctly refuses as foreign files.
+            from types import SimpleNamespace
+            fd = fs.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w+b") as stream:
+                # PyMuPDF treats a file with .name as a path and reopens it.
+                sink = SimpleNamespace(write=stream.write, seek=stream.seek,
+                                       tell=stream.tell, truncate=stream.truncate)
+                doc.save(sink, garbage=3, deflate=True)
+        else:
+            doc.save(path, garbage=3, deflate=True)
     return path
 
 
@@ -109,7 +122,7 @@ def _disk(paths):
 def run_cli(source: Path, out: Path, extra=(), data_dir: Path | None = None, env=None) -> dict:
     """Convert ``source`` with the CLI in a child process and measure it."""
     import psutil
-    os.mkdir(out, 0o700)  # a new folder: the conversion never meets an existing file
+    fs.mkdir(out, 0o700)  # a new folder: the conversion never meets an existing file
     target = out / (source.stem + ".md")
     environment = dict(os.environ if env is None else env)
     if data_dir is not None:
@@ -164,7 +177,7 @@ def new_run_folder(out: Path) -> Path:
     while True:
         folder = out / f"bench-{stamp}-{secrets.token_hex(3)}"
         try:
-            os.mkdir(folder, 0o700)
+            fs.mkdir(folder, 0o700)
             return folder
         except FileExistsError:
             continue
@@ -176,7 +189,7 @@ def reusable_fixture(path: Path) -> Path:
         info = os.lstat(path)
     except FileNotFoundError:
         raise ValueError(f"--reuse: {path.name} not found in the output folder") from None
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not fs.owned(path, info):
         raise ValueError(f"--reuse: {path.name} must be a regular, single-link file you own")
     return path
 
@@ -199,7 +212,7 @@ def bench(out: Path, kinds=KINDS, pages=None, extra=(), dpi=200, reuse=False) ->
         if source is None:
             source = build(kind, count, folder / f"synthetic-{kind}-{count}.pdf", dpi=dpi)
         data = folder / f"data-{kind}"
-        os.mkdir(data, 0o700)
+        fs.mkdir(data, 0o700)
         result = run_cli(source, folder / f"out-{kind}", extra=extra, data_dir=data)
         result.update(kind=kind, pages=count, source_mb=round(source.stat().st_size / 2**20, 1),
                       pages_per_s=round(count / result["seconds"], 2) if result["seconds"] else None,

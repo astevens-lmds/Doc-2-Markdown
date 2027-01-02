@@ -6,7 +6,7 @@ import subprocess
 import pytest
 
 
-@pytest.mark.skipif(not shutil.which("bash"), reason="macOS installer requires bash")
+@pytest.mark.skipif(os.name == "nt" or not shutil.which("bash"), reason="macOS installer requires bash")
 def test_installer_manifest(tmp_path):
     root = Path(__file__).resolve().parents[1]
     allowed = {"start_mac.sh", "app.py", "pdf_to_markdown.py", "rag_module.py", "requirements.txt",

@@ -1,6 +1,6 @@
 """Cross-process CPU and Docling slots: machine-wide caps on busy page workers.
 
-A slot is an advisory ``flock`` on one of ``count`` files in a private
+A slot is a kernel lock (flock or LockFileEx) on one of ``count`` files in a private
 folder (:func:`shared_slots`: one folder in the data directory, shared by the CLI,
 MCP and the web app; processes with different ``DOC2MD_DATA_DIR`` values have
 separate budgets, and concurrent jobs started with different counts share the
@@ -30,7 +30,9 @@ import time
 from pathlib import Path
 from typing import Optional
 
-_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+from .. import _safe_files as fs
+
+_NOFOLLOW = fs.NOFOLLOW
 _LOGGER = logging.getLogger(__name__)
 _MIN_MEMORY_GB = 0.5
 _MAX_MEMORY_GB = 4096.0
@@ -155,9 +157,11 @@ class SlotPool:
     @staticmethod
     def _ensure_dir(folder: str):
         path = Path(folder)
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fs.makedirs(path)
         info = path.lstat()
-        if (path.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077):
+        with fs.pin(path) as ref:
+            safe = not fs.linked(path) and fs.private(ref, info)
+        if not safe:
             raise PermissionError("Slot folder must be private")
 
     def _ensure(self):
@@ -165,24 +169,24 @@ class SlotPool:
 
     @classmethod
     def _acquire_one(cls, folder: str, count: int, cancelled=lambda: False, poll=0.05):
-        import fcntl
         cls._ensure_dir(folder)
         while True:
             for index in range(count):
-                fd = os.open(os.path.join(folder, f"slot-{index}"),
+                fd = fs.open(os.path.join(folder, f"slot-{index}"),
                              os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600)
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fs.lock(fd, wait=False)
                     return fd
-                except OSError:
-                    os.close(fd)
+                except OSError as exc:
+                    fs.close(fd)
+                    if fs.WINDOWS and not isinstance(exc, BlockingIOError):
+                        raise
             if cancelled():
                 return None
             time.sleep(poll)
 
     @classmethod
     def _reserve_from(cls, folder: str, count: int, wanted: int, cancelled=lambda: False) -> list:
-        import fcntl
         wanted = max(1, min(int(wanted), count))
         first = cls._acquire_one(folder, count, cancelled)
         if first is None:
@@ -191,12 +195,16 @@ class SlotPool:
         for index in range(count):
             if len(held) >= wanted:
                 break
-            fd = os.open(os.path.join(folder, f"slot-{index}"), os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600)
+            fd = fs.open(os.path.join(folder, f"slot-{index}"), os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600)
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fs.lock(fd, wait=False)
                 held.append(fd)
-            except OSError:
-                os.close(fd)   # held by another conversion (or by us already)
+            except OSError as exc:
+                fs.close(fd)   # held by another conversion (or by us already)
+                if fs.WINDOWS and not isinstance(exc, BlockingIOError):
+                    for other in held:
+                        fs.close(other)
+                    raise
         return held
 
     def acquire(self, cancelled=lambda: False, poll=0.05, *, docling: bool = False):
@@ -211,7 +219,7 @@ class SlotPool:
                 return None
             g_fd = self._acquire_one(self.folder, self.count, cancelled, poll)
             if g_fd is None:
-                os.close(d_fd)
+                fs.close(d_fd)
                 return None
             return (d_fd, g_fd)
         return self._acquire_one(self.folder, self.count, cancelled, poll)
@@ -231,11 +239,11 @@ class SlotPool:
             g_held = self._reserve_from(self.folder, self.count, len(d_held), cancelled)
             if not g_held:
                 for fd in d_held:
-                    os.close(fd)
+                    fs.close(fd)
                 return []
             # Release any extra Docling slots that could not be paired with generic slots.
             for fd in d_held[len(g_held):]:
-                os.close(fd)
+                fs.close(fd)
             return list(zip(d_held[:len(g_held)], g_held))
         return self._reserve_from(self.folder, self.count, wanted, cancelled)
 
@@ -247,11 +255,11 @@ class SlotPool:
             for fd in slot:
                 if fd is not None:
                     try:
-                        os.close(fd)
+                        fs.close(fd)
                     except OSError:
                         pass
         else:
             try:
-                os.close(slot)
+                fs.close(slot)
             except OSError:
                 pass

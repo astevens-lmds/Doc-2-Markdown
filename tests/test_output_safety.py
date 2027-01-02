@@ -103,9 +103,9 @@ def test_sources_in_a_markdown_folder_are_converted(tmp_path, capsys):
     before = exported.read_text()
     code, out, _ = run(capsys, "batch", folder, "-r", "-o", tmp_path / "out", "-e", ".pdf", ".txt", "--json")
     data = json.loads(out)
-    converted = sorted(os.path.relpath(r["input"], folder) for r in data["results"])
+    converted = sorted(Path(r["input"]).relative_to(folder).as_posix() for r in data["results"])
     assert code == 0 and converted == ["markdown/memos/note.txt", "markdown/record.pdf", "scan.pdf"]
-    assert [os.path.relpath(p, folder) for p in data["exports"]] == ["markdown/scan.txt"]
+    assert [Path(p).relative_to(folder).as_posix() for p in data["exports"]] == ["markdown/scan.txt"]
     assert (tmp_path / "out" / "markdown" / "record.md").is_file()
     assert exported.read_text() == before
 
@@ -211,7 +211,7 @@ def test_an_authored_file_sharing_a_source_stem_is_converted(tmp_path, capsys):
     authored.write_text("Counsel's own notes on the record.\n")
     code, out, _ = run(capsys, "batch", folder, "-r", "-e", ".txt", "-o", tmp_path / "out", "--json")
     data = json.loads(out)
-    assert code == 0 and [os.path.relpath(r["input"], folder) for r in data["results"]] == [
+    assert code == 0 and [Path(r["input"]).relative_to(folder).as_posix() for r in data["results"]] == [
         "markdown/record.txt"]
     assert data["exports"] == [] and data["skipped"] == []
     assert "Counsel's own notes" in (tmp_path / "out" / "markdown" / "record.md").read_text()
@@ -234,7 +234,7 @@ def test_a_verified_same_format_export_is_left_out_and_reported(tmp_path, capsys
     code, out, _ = run(capsys, "batch", folder, "-r", "-o", tmp_path / "out2", "--json")
     data = json.loads(out)
     assert code == 0 and data["exports"] == []
-    assert sorted(os.path.relpath(r["input"], folder) for r in data["results"]) == [
+    assert sorted(Path(r["input"]).relative_to(folder).as_posix() for r in data["results"]) == [
         "markdown/note.txt", "note.txt"]
 
 

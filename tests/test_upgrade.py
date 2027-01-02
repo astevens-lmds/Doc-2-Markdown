@@ -45,6 +45,9 @@ def make_wheel_install(root):
 
 def clean_env(root, site):
     env = {k: v for k, v in os.environ.items() if not k.startswith("DOC2MD_")}
+    if os.name == "nt":
+        # Windows has no v2 checkout default. Explicitly select the synthetic legacy data.
+        env["DOC2MD_DATA_DIR"] = str(root / "Doc-2-Markdown")
     env.update(HOME=str(root / "home"), XDG_DATA_HOME=str(root / "home" / "xdg"),
                APPDATA=str(root / "home" / "appdata"), PYTHONPATH=str(site), PYTHONDONTWRITEBYTECODE="1")
     return env

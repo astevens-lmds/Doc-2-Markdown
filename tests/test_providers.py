@@ -99,17 +99,21 @@ def test_datalab_poll(transport, tmp_path, monkeypatch):
                                   chat("[NO READABLE TEXT EXTRACTED]")])
 def test_checkpoint_only_after_complete_chunk(tmp_path, transport, bad, monkeypatch):
     monkeypatch.setattr(core, "verify_local_model", Mock())
+    # pytest's Windows temp directory inherits the runner ACL. Use a real
+    # private checkpoint directory, just as a conversion job does.
+    from doc2md.security import private_dir
+    checkpoint_dir = private_dir(tmp_path / "chunks")
     converter = core.DocumentConverter()
     client = core.LocalClient()
     chunks = ["first", "x" * 20000 + "tail"]
     transport.side_effect = [response(chat("first")), response(chat("second")), response(bad)]
     with pytest.raises(core.ProviderError):
-        converter._run_ai_chunks(chunks, client, "model", checkpoint_dir=tmp_path)
-    manifest = json.loads((tmp_path / "checkpoint.json").read_text())
+        converter._run_ai_chunks(chunks, client, "model", checkpoint_dir=checkpoint_dir)
+    manifest = json.loads((checkpoint_dir / "checkpoint.json").read_text())
     assert manifest["chunk_index"] == 1 and manifest["parts"] == ["first"]
     assert "tail" in transport.call_args.kwargs["json"]["messages"][0]["content"]
     transport.side_effect = [response(chat("new")) for _ in range(3)]
-    parts, _, _ = converter._run_ai_chunks(chunks, client, "changed", checkpoint_dir=tmp_path)
+    parts, _, _ = converter._run_ai_chunks(chunks, client, "changed", checkpoint_dir=checkpoint_dir)
     assert parts[0] == "new"
     split = converter._split_text(chunks[1])
     assert "".join(split) == chunks[1] and max(map(len, split)) <= 12000
