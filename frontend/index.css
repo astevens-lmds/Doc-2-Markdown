@@ -1288,12 +1288,23 @@ textarea {
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
+    min-width: 0;
+    max-width: 100%;
 }
 
 .page-badges {
     display: flex;
     gap: 6px;
     flex-wrap: wrap;
+    min-width: 0;
+}
+
+/* Review reasons can be full sentences: wrap them instead of clipping at the sheet edge. */
+.page-badges .pill {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    max-width: 100%;
+    border-radius: 10px;
 }
 
 .review-split {

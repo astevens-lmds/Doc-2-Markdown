@@ -668,17 +668,18 @@ def reconcile_rerun_bates(
         existing_reason = _existing_bates_reason()
         if was_unresolved or candidate_labels or "unconfirmed_bates" in reason_codes or repaired_failed_page:
             no_new_label = (
-                "A single-page re-run cannot assign a new Bates label; convert the whole file again "
-                "to reassess it. Check the original."
+                "A page re-run cannot add a Bates label; convert the whole file again to reassess. "
+                "Check the original."
             )
             if existing_reason:
                 msg = existing_reason
             elif candidate_labels:
-                msg = f"A possible Bates stamp ({candidate_labels[0]}) was read on this re-run. {no_new_label}"
+                # Worded as a past sighting so the saved reason stays true after later re-runs.
+                msg = f"A possible Bates stamp ({candidate_labels[0]}) was read on a re-run of this page. {no_new_label}"
             elif repaired_failed_page and not was_unresolved:
                 msg = (
-                    "This page could not be read before and no Bates stamp was found after re-run, "
-                    f"while other pages have Bates stamps. {no_new_label}"
+                    "No Bates stamp was confirmed on this repaired page, and another page may have one. "
+                    f"{no_new_label}"
                 )
             else:
                 msg = prev_unresolved_reason or "Possible Bates stamp could not be confirmed. Check the original."
