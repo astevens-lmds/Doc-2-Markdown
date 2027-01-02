@@ -61,3 +61,51 @@ jobs:
       - run: pytest -q -p no:warnings
         env:
           PYTEST_ADDOPTS: -rfs
+
+  windows-installer:
+    name: windows-latest / installer & smoke test
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: '1'
+      DOC2MD_MEMORY_GB: '16'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            pyproject.toml
+      - name: Verify Inno Setup compiler
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ISCC.exe -ErrorAction SilentlyContinue) -and
+              -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") -and
+              -not (Test-Path "$env:ProgramFiles\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Build unsigned per-user Windows installer
+        shell: pwsh
+        run: |
+          .\windows\build_windows_installer.ps1 -OutputDir .\dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload installer artifact (build files only)
+        uses: actions/upload-artifact@v4
+        with:
+          name: doc2md-windows-installer
+          path: |
+            dist/Doc-2-Markdown-*-win64-setup.exe
+            dist/Doc-2-Markdown-*-win64-setup.exe.sha256
+          if-no-files-found: error
+      - name: Smoke-test installed app (install, 127.0.0.1, synthetic PDF, uninstall)
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem -Path .\dist -Filter "Doc-2-Markdown-*-win64-setup.exe" | Select-Object -First 1).FullName
+          .\windows\smoke_test_installer.ps1 -InstallerPath $exe -Port 5055
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

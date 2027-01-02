@@ -1,7 +1,9 @@
 """One-click local app launcher for ``doc2md app``.
 
-Starts the loopback-only Flask server and opens either a native macOS window
-via ``pywebview`` (BSD-3-Clause, WKWebView, local-only) or the default browser.
+Starts the loopback-only Flask server (127.0.0.1) and opens either a native
+window via ``pywebview`` (BSD-3-Clause: WKWebView on macOS, Edge WebView2 on
+Windows) or the default browser when pywebview/WebView2 is unavailable or
+``--browser`` is requested.
 """
 from __future__ import annotations
 
@@ -10,6 +12,10 @@ import os as _os
 _os.environ["ORT_DISABLE_TELEMETRY"] = "1"
 _os.environ["HF_HUB_OFFLINE"] = "1"
 _os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+_os.environ["HF_HUB_DISABLE_UPDATE_CHECK"] = "1"
+_os.environ["TRANSFORMERS_OFFLINE"] = "1"
+_os.environ["DO_NOT_TRACK"] = "1"
+_os.environ["OTEL_SDK_DISABLED"] = "true"
 
 import importlib.util
 import signal
@@ -85,8 +91,77 @@ def _wait_ready(url: str, timeout: float = 20.0) -> bool:
     return False
 
 
+_WEBVIEW2_GUID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+_WEBVIEW2_SUBKEYS = (
+    ("HKLM", rf"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{_WEBVIEW2_GUID}"),
+    ("HKCU", rf"Software\Microsoft\EdgeUpdate\Clients\{_WEBVIEW2_GUID}"),
+    ("HKLM", rf"SOFTWARE\Microsoft\EdgeUpdate\Clients\{_WEBVIEW2_GUID}"),
+)
+_WEBVIEW2_INIT_TIMEOUT_S = 15.0
+
+
 def has_pywebview() -> bool:
     return importlib.util.find_spec("webview") is not None
+
+
+def _pywebview_winforms_renderer() -> str | None:
+    """Return pywebview's resolved Windows renderer ('edgechromium', 'mshtml', etc.) if available."""
+    if sys.platform != "win32":
+        return None
+    try:
+        from webview.platforms import winforms
+    except Exception:
+        return None
+    renderer = getattr(winforms, "renderer", None)
+    return str(renderer).lower() if renderer else None
+
+
+def _disable_webview2_reputation_check(window) -> None:
+    """Disable WebView2 SmartScreen URL reputation lookups for our 127.0.0.1 window.
+
+    Uses the documented CoreWebView2Settings.IsReputationCheckingRequired SDK property.
+    """
+    try:
+        native = getattr(window, "native", None)
+        wv = getattr(native, "webview", None)
+        core = getattr(wv, "CoreWebView2", None)
+        settings = getattr(core, "Settings", None)
+        if settings is not None and hasattr(settings, "IsReputationCheckingRequired"):
+            settings.IsReputationCheckingRequired = False
+    except Exception:
+        pass
+
+
+def webview2_version() -> str | None:
+    """Return the installed Microsoft Edge WebView2 Runtime version on Windows, or None."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+    except ImportError:
+        return None
+    hives = {
+        "HKLM": winreg.HKEY_LOCAL_MACHINE,
+        "HKCU": winreg.HKEY_CURRENT_USER,
+    }
+    for hive_name, subkey in _WEBVIEW2_SUBKEYS:
+        try:
+            with winreg.OpenKey(hives[hive_name], subkey) as key:
+                version, _ = winreg.QueryValueEx(key, "pv")
+        except OSError:
+            continue
+        if isinstance(version, str):
+            cleaned = version.strip()
+            if cleaned and cleaned != "0.0.0.0":
+                return cleaned
+    return None
+
+
+def has_webview2() -> bool:
+    """True when Edge WebView2 Runtime is installed on Windows (always True elsewhere)."""
+    if sys.platform != "win32":
+        return True
+    return webview2_version() is not None
 
 
 def run_app(*, port: int | None = None, browser: bool = False, no_open: bool = False) -> int:
@@ -143,19 +218,130 @@ def run_app(*, port: int | None = None, browser: bool = False, no_open: bool = F
 
     try:
         if not no_open and not browser and has_pywebview():
-            import webview
-            # Enable native save dialogs for blob/attachment downloads in WKWebView.
-            # Downloads still go exclusively through the token-protected, digest-verified endpoints.
-            webview.settings["ALLOW_DOWNLOADS"] = True
-            webview.create_window(
-                "Doc-2-Markdown",
-                url,
-                width=1200,
-                height=820,
-                min_size=(860, 620),
-            )
-            webview.start(debug=False)
-            return 0
+            if sys.platform == "win32":
+                if not has_webview2():
+                    print(
+                        "doc2md: Microsoft Edge WebView2 Runtime not found; opening in your default browser.",
+                        file=sys.stderr,
+                    )
+                else:
+                    winforms_renderer = _pywebview_winforms_renderer()
+                    if winforms_renderer is not None and winforms_renderer != "edgechromium":
+                        print(
+                            f"doc2md: Edge WebView2 backend unavailable (pywebview selected {winforms_renderer}); "
+                            "opening in your default browser.",
+                            file=sys.stderr,
+                        )
+                    else:
+                        fallback_reason: str | None = None
+                        try:
+                            import webview
+                            # Enable native save dialogs for blob/attachment downloads in Edge WebView2,
+                            # and disable file:// URL access (--allow-file-access-from-files).
+                            webview.settings["ALLOW_DOWNLOADS"] = True
+                            webview.settings["ALLOW_FILE_URLS"] = False
+                            window = webview.create_window(
+                                "Doc-2-Markdown",
+                                url,
+                                width=1200,
+                                height=820,
+                                min_size=(860, 620),
+                            )
+
+                            start_kwargs: dict[str, object] = {"gui": "edgechromium", "debug": False}
+                            events_obj = getattr(window, "events", None)
+                            if window is not None and events_obj is not None:
+                                loaded_event = threading.Event()
+                                closed_event = threading.Event()
+                                init_state: dict[str, str | None] = {"reason": None}
+
+                                def _on_loaded():
+                                    loaded_event.set()
+                                    _disable_webview2_reputation_check(window)
+
+                                def _on_closed():
+                                    closed_event.set()
+
+                                if hasattr(events_obj, "loaded"):
+                                    events_obj.loaded += _on_loaded
+                                if hasattr(events_obj, "closed"):
+                                    events_obj.closed += _on_closed
+
+                                def _watch_startup():
+                                    active = getattr(webview, "renderer", None) or getattr(
+                                        getattr(webview, "guilib", None), "renderer", None
+                                    )
+                                    if active and str(active).lower() != "edgechromium":
+                                        init_state["reason"] = f"pywebview fell back to legacy renderer ({active})"
+                                        try:
+                                            window.destroy()
+                                        except Exception:
+                                            pass
+                                        return
+
+                                    # Hook async WebView2 init failure when exposed by EdgeChrome.
+                                    try:
+                                        native_wv = getattr(getattr(window, "native", None), "webview", None)
+                                        if native_wv is not None and hasattr(
+                                            native_wv, "CoreWebView2InitializationCompleted"
+                                        ):
+                                            def _on_init_done(_sender, args):
+                                                if not getattr(args, "IsSuccess", True):
+                                                    init_state["reason"] = "Edge WebView2 failed to initialize"
+                                                    closed_event.set()
+                                                    try:
+                                                        window.destroy()
+                                                    except Exception:
+                                                        pass
+
+                                            native_wv.CoreWebView2InitializationCompleted += _on_init_done
+                                    except Exception:
+                                        pass
+
+                                    deadline = time.monotonic() + _WEBVIEW2_INIT_TIMEOUT_S
+                                    while time.monotonic() < deadline:
+                                        if loaded_event.is_set() or closed_event.is_set():
+                                            return
+                                        loaded_event.wait(0.1)
+
+                                    if not loaded_event.is_set() and not closed_event.is_set():
+                                        init_state["reason"] = "Edge WebView2 window did not finish loading"
+                                        try:
+                                            window.destroy()
+                                        except Exception:
+                                            pass
+
+                                start_kwargs["func"] = _watch_startup
+
+                            webview.start(**start_kwargs)
+                            if window is not None and events_obj is not None:
+                                fallback_reason = init_state["reason"]
+                            if fallback_reason is None:
+                                return 0
+                            print(
+                                f"doc2md: {fallback_reason}; opening in your default browser.",
+                                file=sys.stderr,
+                            )
+                        except Exception as exc:
+                            print(
+                                f"doc2md: Native Edge WebView2 window unavailable ({type(exc).__name__}); "
+                                "opening in your default browser.",
+                                file=sys.stderr,
+                            )
+            else:
+                import webview
+                # Enable native save dialogs for blob/attachment downloads in WKWebView.
+                # Downloads still go exclusively through the token-protected, digest-verified endpoints.
+                webview.settings["ALLOW_DOWNLOADS"] = True
+                webview.create_window(
+                    "Doc-2-Markdown",
+                    url,
+                    width=1200,
+                    height=820,
+                    min_size=(860, 620),
+                )
+                webview.start(debug=False)
+                return 0
         if not no_open:
             webbrowser.open(url)
         while not stop_event.is_set():

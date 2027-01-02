@@ -1,3 +1,4 @@
 tests/golden/cases/**/*.md text eol=lf
 # Legacy job records contain SHA-256 digests and byte offsets for these exact bytes.
 tests/fixtures/legacy/**/*.md text eol=lf
+*.cmd text eol=crlf
