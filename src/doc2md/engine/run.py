@@ -694,6 +694,7 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
         (
             statuses, actual_triages, actual_engines, fallbacks, header_sizes,
             page_warnings, window_warnings, final_windows, audits, missing_model_pages,
+            removed_margins,
         ) = (
             _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, active_rev,
                       progress, total, docling_models_ready, extra_header_sizes=extra_header_sizes)
@@ -712,6 +713,11 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
     for number in selected:
         warnings.extend(page_warnings.get(number, ()))
     method = _doc_method(actual_engines, statuses)
+    stamp_candidates = {
+        n: list(audit.get("_stamps") or ())
+        for n, audit in audits.items()
+        if audit.get("_stamps")
+    }
     bates = validated_bates(audits, len(selected))
     # Review, summaries and volume indexes must all use the same validated series.
     for number, label in bates.items():
@@ -734,6 +740,8 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
         triages=actual_triages,
         engines=actual_engines,
         fallbacks=fallbacks, audits=audits,
+        removed_margins={n: sorted(keys) for n, keys in removed_margins.items() if keys},
+        stamp_candidates=stamp_candidates,
     )
 
 
@@ -876,9 +884,9 @@ def _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, activ
             except OSError:
                 pass
     from .trust import finalize
-    finalize(run, final_windows, audits, header_sizes, runner._raise_if_cancelled)
+    removed_margins = finalize(run, final_windows, audits, header_sizes, runner._raise_if_cancelled)
     return (
         statuses, actual_triages, actual_engines, fallbacks,
         header_sizes, page_warnings, window_warnings, final_windows, audits,
-        missing_model_pages,
+        missing_model_pages, removed_margins,
     )

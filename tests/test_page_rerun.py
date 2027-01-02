@@ -1103,21 +1103,21 @@ def test_failure_notice_tracking_and_phase3c_extra_fields_tolerated(
     clean_rec = json.loads((clean / "job.json").read_text(encoding="utf-8"))
     clean_rec["page_details"][0]["lost_chars"] = 0
     clean_rec["page_details"][0]["lost_ratio"] = 0.0
-    clean_rec["page_details"][0]["bates"] = "ABC-0001"
+    clean_rec["page_details"][0]["bates"] = ["ABC-000001"]
     clean_rec["page_details"][1]["lost_chars"] = 3
     clean_rec["page_details"][1]["lost_ratio"] = 0.02
-    clean_rec["page_details"][1]["bates"] = "ABC-0002"
+    clean_rec["page_details"][1]["bates"] = ["ABC-000002"]
     clean_rec["record_sha256"] = app._compute_record_digest(clean_rec)
     (clean / "job.json").write_text(json.dumps(clean_rec), encoding="utf-8")
 
     _codex_restart()
     assert app._get_job(clean.name)["status"] == "done"
-    monkeypatch.setattr(doc2md, "convert", lambda *_a, **_kw: _stub_result(1, "Updated page one text."))
+    monkeypatch.setattr(doc2md, "convert", lambda *_a, **_kw: _stub_result(1, "Updated page one text. ABC-000001"))
     resp = _codex_post(web, clean, 1)
     assert resp.status_code == 200
     # Untouched page 2 keeps its Phase 3c fields.
     p2 = resp.json["job"]["page_details"][1]
-    assert p2["lost_chars"] == 3 and p2["lost_ratio"] == 0.02 and p2["bates"] == "ABC-0002"
+    assert p2["lost_chars"] == 3 and p2["lost_ratio"] == 0.02 and p2["bates"] == ["ABC-000002"]
 
 
 @pytest.mark.parametrize(
@@ -2016,3 +2016,492 @@ def test_mapless_legacy_ambiguous_markers_fall_back_to_warned_whole_doc(web):
     cp2 = web.get(f"/api/jobs/{clean_id}/pages?page=2")
     assert cp2.status_code == 200 and "Legacy page two." in cp2.json["markdown"]
     assert "Legacy page three." not in cp2.json["markdown"]
+
+
+# ---- Phase 3c + Phase 4b (S3): options, PageReport preservation, trust_summary, margins, Bates ----
+
+
+def _build_two_page_pleading_pdf(path: Path) -> Path:
+    """Synthetic 2-page pleading PDF with full 1-28 left-margin line numbers on both pages."""
+    doc = pymupdf.open()
+    for pno in (1, 2):
+        page = doc.new_page(width=612, height=792)
+        for line_num in range(1, 29):
+            y = 70 + (line_num - 1) * 24
+            page.insert_text((30, y), str(line_num), fontsize=10)
+        page.insert_text((110, 94), f"SYNTHETIC PLEADING PAGE {pno}", fontsize=11)
+        page.insert_text((110, 142), "Plaintiff took 28 tablets on 01/19/2026.", fontsize=11)
+        page.insert_text((110, 190), f"Distinct body paragraph for page {pno}.", fontsize=11)
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+def _build_stamped_production_pdf(path: Path, labels: list[str], *, extra_header: str = "") -> Path:
+    """Synthetic multi-page PDF with Bates stamps in the bottom margin."""
+    doc = pymupdf.open()
+    for idx, label in enumerate(labels, 1):
+        page = doc.new_page(width=612, height=792)
+        if extra_header:
+            page.insert_text((72, 32), extra_header, fontsize=10)
+        page.insert_text((72, 180), f"Synthetic medical record body for page {idx}.", fontsize=11)
+        page.insert_text((72, 220), f"Assessment note {idx} with stable findings.", fontsize=11)
+        if label:
+            page.insert_text((420, 760), label, fontsize=10)
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+def test_s3_rerun_preserves_keep_pleading_numbers_and_bates_prefix(web, tmp_path, monkeypatch):
+    """S3.1: Re-run passes stored keep_pleading_numbers, strip_repeated_headers_footers,
+    and bates_prefix; a job converted with keep_pleading_numbers=True keeps margin
+    line numbers on the re-run page."""
+    pdf = _build_two_page_pleading_pdf(tmp_path / "pleading_two.pdf")
+    resp = submit(
+        web,
+        pdf.name,
+        pdf.read_bytes(),
+        keep_pleading_numbers="true",
+        bates_prefix="CUSTOM",
+    )
+    assert resp.status_code == 200
+    job_id = resp.json["job_id"]
+    state = settled(web, job_id)
+    assert state["status"] == "done"
+    assert state["pages"]["keep_pleading_numbers"] is True
+    assert state["pages"]["bates_prefix"] == "CUSTOM"
+    assert state["trust_summary"]["pleading_numbers_removed"] == 0
+
+    raw_before = (app.TEMP_DIR / job_id / "output.md").read_bytes()
+    spans_before = _extract_spans(job_id, raw_before)
+    assert re.search(r"(?m)^1 *$", spans_before[1].decode("utf-8"))
+    assert re.search(r"(?m)^28 *$", spans_before[1].decode("utf-8"))
+
+    seen_options = []
+    real_convert = doc2md.convert
+
+    def spy_convert(path, options=None, **kwargs):
+        seen_options.append(options)
+        return real_convert(path, options, **kwargs)
+
+    monkeypatch.setattr(doc2md, "convert", spy_convert)
+    rerun = web.post(f"/api/jobs/{job_id}/page/1/rerun", json={"force_ocr": False})
+    assert rerun.status_code == 200
+    assert len(seen_options) == 1
+    assert seen_options[0].keep_pleading_numbers is True
+    assert seen_options[0].strip_repeated_headers_footers is False
+    assert seen_options[0].bates_prefix == "CUSTOM"
+    assert seen_options[0].page_range == (1, 1)
+
+    p1_md = rerun.json["markdown"]
+    assert re.search(r"(?m)^1 *$", p1_md)
+    assert re.search(r"(?m)^28 *$", p1_md)
+    assert rerun.json["page"]["pleading_numbers_removed"] == 0
+    assert rerun.json["job"]["trust_summary"]["pleading_numbers_removed"] == 0
+
+    raw_after = (app.TEMP_DIR / job_id / "output.md").read_bytes()
+    spans_after = _extract_spans(job_id, raw_after)
+    assert spans_after[2] == spans_before[2]
+
+
+def test_s3_rerun_strip_repeated_headers_footers_keeps_strip_and_bates(web, tmp_path):
+    """S3.4: Re-run on a job with strip_repeated_headers_footers=True does not restore
+    the stripped running header, keeps the first copy on page 1, always preserves the
+    Bates stamp, and flags a legacy job without stored margins with a visible note."""
+    from doc2md.lab import synthetic
+
+    pdf = tmp_path / "running_bates.pdf"
+    synthetic.build_running_pdf(pdf)
+    resp = submit(
+        web,
+        pdf.name,
+        pdf.read_bytes(),
+        strip_repeated_headers_footers="true",
+    )
+    assert resp.status_code == 200
+    job_id = resp.json["job_id"]
+    state = settled(web, job_id)
+    assert state["status"] == "done"
+    assert state["trust_summary"]["running_lines_removed"] == 3
+    assert state["trust_summary"]["first_bates"] == "LMDS-000123"
+    assert state["trust_summary"]["last_bates"] == "LMDS-000126"
+    assert state["trust_summary"]["pages_with_bates"] == 4
+    assert "Synthetic clinic record" in (state.get("repeated_margins") or {})
+    assert state["repeated_margins"]["Synthetic clinic record"] == [2, 3, 4]
+
+    raw_before = (app.TEMP_DIR / job_id / "output.md").read_bytes()
+    spans_before = _extract_spans(job_id, raw_before)
+    assert "Synthetic clinic record" not in spans_before[2].decode("utf-8")
+    assert "LMDS-000124" in spans_before[2].decode("utf-8")
+
+    # 1. Re-run page 2: running header stays stripped, protected line & Bates stamp stay intact.
+    rerun2 = web.post(f"/api/jobs/{job_id}/page/2/rerun", json={"force_ocr": False})
+    assert rerun2.status_code == 200
+    assert "Synthetic clinic record" not in rerun2.json["markdown"]
+    assert "Confidential copy" in rerun2.json["markdown"]
+    assert "LMDS-000124" in rerun2.json["markdown"]
+    assert rerun2.json["page"]["bates"] == ["LMDS-000124"]
+    assert rerun2.json["page"]["running_lines_removed"] == 1
+    assert "1 repeated margin line removed" in rerun2.json["page"]["reasons"]
+    ts2 = rerun2.json["job"]["trust_summary"]
+    assert ts2["running_lines_removed"] == 3
+    assert ts2["first_bates"] == "LMDS-000123"
+    assert ts2["last_bates"] == "LMDS-000126"
+    assert ts2["pages_with_bates"] == 4
+
+    raw_after2 = (app.TEMP_DIR / job_id / "output.md").read_bytes()
+    spans_after2 = _extract_spans(job_id, raw_after2)
+    assert spans_after2[1] == spans_before[1]
+    assert spans_after2[3] == spans_before[3]
+    assert spans_after2[4] == spans_before[4]
+
+    # 2. Re-run page 1 (first copy in the run): keeps first copy of header and its Bates stamp.
+    rerun1 = web.post(f"/api/jobs/{job_id}/page/1/rerun", json={"force_ocr": False})
+    assert rerun1.status_code == 200
+    assert "Synthetic clinic record" in rerun1.json["markdown"]
+    assert "LMDS-000123" in rerun1.json["markdown"]
+    assert rerun1.json["page"]["bates"] == ["LMDS-000123"]
+    assert rerun1.json["page"]["running_lines_removed"] == 0
+
+    # 3. Older job without stored repeated_margins: skips strip and shows a visible note while keeping Bates.
+    job_dir = app.TEMP_DIR / job_id
+    rec = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+    rec.pop("repeated_margins", None)
+    rec["record_sha256"] = app._compute_record_digest(rec)
+    (job_dir / "job.json").write_text(json.dumps(rec), encoding="utf-8")
+    _codex_restart()
+    assert app._get_job(job_id)["status"] == "done"
+
+    rerun_legacy = web.post(f"/api/jobs/{job_id}/page/2/rerun", json={"force_ocr": False})
+    assert rerun_legacy.status_code == 200
+    assert "LMDS-000124" in rerun_legacy.json["markdown"]
+    assert rerun_legacy.json["page"]["bates"] == ["LMDS-000124"]
+    assert rerun_legacy.json["page"]["needs_review"] is True
+    assert any("kept on this re-run page" in r.lower() for r in rerun_legacy.json["page"]["reasons"])
+
+
+def test_s3_rerun_stamped_production_bates_rules(web, tmp_path, monkeypatch):
+    """S3.5: Re-run on a stamped production keeps other pages' Bates/flags/ranges unchanged,
+    keeps a matching label on the re-run page, drops & flags a changed or unreadable label
+    (never relabelling), and re-validates a newly recovered candidate against the stored series."""
+    labels = ["LMDS-000101", "LMDS-000102", "LMDS-000103", "LMDS-000104"]
+    pdf = _build_stamped_production_pdf(tmp_path / "stamped.pdf", labels)
+    resp = submit(web, pdf.name, pdf.read_bytes())
+    assert resp.status_code == 200
+    job_id = resp.json["job_id"]
+    state = settled(web, job_id)
+    assert state["status"] == "done"
+    assert [d["bates"] for d in state["page_details"]] == [[lbl] for lbl in labels]
+    orig_summary = dict(state["trust_summary"])
+    assert orig_summary["first_bates"] == "LMDS-000101"
+    assert orig_summary["last_bates"] == "LMDS-000104"
+    assert orig_summary["pages_with_bates"] == 4
+    assert orig_summary["bates_total_pages"] == 4
+    assert orig_summary["bates_range_incomplete"] is False
+    orig_other_details = {d["number"]: dict(d) for d in state["page_details"] if d["number"] != 2}
+
+    # (a) Clean re-run of page 2: keeps matching label; other pages & trust_summary unchanged.
+    ok_resp = web.post(f"/api/jobs/{job_id}/page/2/rerun", json={"force_ocr": False})
+    assert ok_resp.status_code == 200
+    assert ok_resp.json["page"]["bates"] == ["LMDS-000102"]
+    assert ok_resp.json["page"]["needs_review"] is False
+    assert ok_resp.json["job"]["trust_summary"] == orig_summary
+    for n, expected in orig_other_details.items():
+        actual = next(d for d in ok_resp.json["job"]["page_details"] if d["number"] == n)
+        assert actual["bates"] == expected["bates"]
+        assert actual["reasons"] == expected["reasons"]
+        assert actual["needs_review"] == expected["needs_review"]
+
+    # (b) Re-run of page 2 emits a CHANGED label (LMDS-000182): must be dropped and flagged, never relabelled.
+    def _stub_changed(*_a, **_kw):
+        class _Body:
+            stamp_candidates = {2: [("LMDS-000182", "bottom", 0.7, False)]}
+
+            def iter_pages(self):
+                yield (2, "Synthetic medical record body for page 2.\n\nLMDS-000182")
+
+        return SimpleNamespace(
+            pages=(PageReport(2, "ok", triage="digital_clean", engine="pymupdf", bates=["LMDS-000182"]),),
+            body=_Body(),
+            warnings=(),
+            status="ok",
+            release=lambda: None,
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(doc2md, "convert", _stub_changed)
+        changed = web.post(f"/api/jobs/{job_id}/page/2/rerun", json={"force_ocr": False})
+    assert changed.status_code == 200
+    assert changed.json["page"]["bates"] == []
+    assert changed.json["page"]["needs_review"] is True
+    assert "unconfirmed_bates" in changed.json["page"]["reason_codes"]
+    assert any("LMDS-000102" in r for r in changed.json["page"]["reasons"])
+    # Other pages unchanged; coverage drops to 3 of 4.
+    assert [d["bates"] for d in changed.json["job"]["page_details"]] == [
+        ["LMDS-000101"], [], ["LMDS-000103"], ["LMDS-000104"],
+    ]
+    ts_changed = changed.json["job"]["trust_summary"]
+    assert ts_changed["pages_with_bates"] == 3
+    assert ts_changed["bates_total_pages"] == 4
+    assert ts_changed["first_bates"] == "LMDS-000101"
+    assert ts_changed["last_bates"] == "LMDS-000104"
+    assert ts_changed["bates_range_incomplete"] is False
+    assert ts_changed["bates_ranges"] == [
+        {"prefix": "LMDS", "first_bates": "LMDS-000101", "last_bates": "LMDS-000104", "pages_with_bates": 3}
+    ]
+    assert changed.json["job"]["needs_review_count"] == 1
+
+    # (c) Re-run of endpoint page 1 with unreadable/missing stamp: dropped, flagged, range marked incomplete.
+    def _stub_unreadable(*_a, **_kw):
+        class _Body:
+            stamp_candidates = {}
+
+            def iter_pages(self):
+                yield (1, "Synthetic medical record body for page 1.\n\nLMDS-00010X")
+
+        return SimpleNamespace(
+            pages=(PageReport(
+                1, "ok", triage="scan_standard", engine="docling",
+                bates=[], needs_review=True,
+                reasons=["Possible Bates stamp has unreadable digits. Check the original."],
+                reason_codes=["unconfirmed_bates"],
+            ),),
+            body=_Body(),
+            warnings=(),
+            status="ok",
+            release=lambda: None,
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(doc2md, "convert", _stub_unreadable)
+        missing = web.post(f"/api/jobs/{job_id}/page/1/rerun", json={"force_ocr": True})
+    assert missing.status_code == 200
+    assert missing.json["page"]["bates"] == []
+    assert missing.json["page"]["needs_review"] is True
+    assert "unconfirmed_bates" in missing.json["page"]["reason_codes"]
+    ts_missing = missing.json["job"]["trust_summary"]
+    assert ts_missing["pages_with_bates"] == 2
+    assert ts_missing["first_bates"] == "LMDS-000103"
+    assert ts_missing["last_bates"] == "LMDS-000104"
+    assert ts_missing["bates_range_incomplete"] is True
+    assert missing.json["job"]["needs_review_count"] == 2
+
+    # (d) Re-run page 2 (currently unlabeled) with real PDF: LMDS-000102 re-validates against {3: 103, 4: 104}.
+    recovered = web.post(f"/api/jobs/{job_id}/page/2/rerun", json={"force_ocr": False})
+    assert recovered.status_code == 200
+    assert recovered.json["page"]["bates"] == ["LMDS-000102"]
+    assert recovered.json["page"]["needs_review"] is False
+    assert "unconfirmed_bates" not in recovered.json["page"]["reason_codes"]
+    ts_rec = recovered.json["job"]["trust_summary"]
+    assert ts_rec["pages_with_bates"] == 3
+    assert ts_rec["first_bates"] == "LMDS-000102"
+    assert ts_rec["last_bates"] == "LMDS-000104"
+    assert ts_rec["bates_range_incomplete"] is True
+    assert recovered.json["job"]["needs_review_count"] == 1
+
+    # (e) Unstamped multi-page document: a lone unvalidated candidate on re-run is dropped and flagged.
+    unstamped = _build_stamped_production_pdf(tmp_path / "unstamped.pdf", ["", "", ""])
+    uresp = submit(web, unstamped.name, unstamped.read_bytes())
+    assert uresp.status_code == 200
+    uid = uresp.json["job_id"]
+    ustate = settled(web, uid)
+    assert ustate["trust_summary"]["pages_with_bates"] == 0
+
+    def _stub_lone_stamp(*_a, **_kw):
+        class _Body:
+            stamp_candidates = {2: [("XYZ-000555", "bottom", 0.7, False)]}
+
+            def iter_pages(self):
+                yield (2, "Synthetic medical record body for page 2.\n\nXYZ-000555")
+
+        return SimpleNamespace(
+            pages=(PageReport(2, "ok", triage="digital_clean", engine="pymupdf", bates=["XYZ-000555"]),),
+            body=_Body(),
+            warnings=(),
+            status="ok",
+            release=lambda: None,
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(doc2md, "convert", _stub_lone_stamp)
+        lone = web.post(f"/api/jobs/{uid}/page/2/rerun", json={"force_ocr": False})
+    assert lone.status_code == 200
+    assert lone.json["page"]["bates"] == []
+    assert lone.json["page"]["needs_review"] is True
+    assert "unconfirmed_bates" in lone.json["page"]["reason_codes"]
+    assert lone.json["job"]["trust_summary"]["pages_with_bates"] == 0
+
+
+def test_s3_rerun_legacy_job_without_pr17_fields_preserves_other_pages(web, tmp_path):
+    """S3.2: A v2 job.json created before PR #17 (lacking trust_summary and PR #17
+    PageReport fields) still loads, validates, and re-runs cleanly while keeping other
+    pages' details intact."""
+    pdf = _pdf_with_lines(
+        tmp_path / "legacy_v2.pdf",
+        [["Page one synthetic record text."], ["Page two synthetic record text."]],
+    )
+    resp = submit(web, pdf.name, pdf.read_bytes())
+    assert resp.status_code == 200
+    job_id = resp.json["job_id"]
+    settled(web, job_id)
+
+    job_dir = app.TEMP_DIR / job_id
+    rec = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+    rec.pop("trust_summary", None)
+    pr17_detail_keys = {
+        "source_chars", "lost_chars", "lost_ratio", "lost_digits",
+        "pleading_numbers_removed", "running_lines_removed",
+        "bates", "reason_codes",
+    }
+    for detail in rec["page_details"]:
+        for key in pr17_detail_keys:
+            detail.pop(key, None)
+    # Mark page 2 with fallback + review reason as an older PR #16 record would.
+    rec["page_details"][1]["fallback"] = True
+    rec["page_details"][1]["needs_review"] = True
+    rec["page_details"][1]["reasons"] = ["Used fallback OCR"]
+    rec["needs_review_count"] = 1
+    rec["record_sha256"] = app._compute_record_digest(rec)
+    (job_dir / "job.json").write_text(json.dumps(rec), encoding="utf-8")
+
+    _codex_restart()
+    restored = app._get_job(job_id)
+    assert restored["status"] == "done"
+    assert "trust_summary" not in restored
+
+    rerun = web.post(f"/api/jobs/{job_id}/page/1/rerun", json={"force_ocr": False})
+    assert rerun.status_code == 200
+    p2 = rerun.json["job"]["page_details"][1]
+    assert p2["status"] == "ok"
+    assert p2["fallback"] is True
+    assert p2["needs_review"] is True
+    assert p2["reasons"] == ["Used fallback OCR"]
+    assert rerun.json["job"]["needs_review_count"] == 1
+    assert isinstance(rerun.json["job"]["trust_summary"], dict)
+    assert rerun.json["job"]["trust_summary"]["source_chars"] > 0
+
+
+def test_s3_rerun_updates_trust_summary_and_needs_review_count_when_fixing_flagged_page(
+    web, tmp_path
+):
+    """S3.2, S3.3, S3.6: Fixing a flagged page via re-run replaces its lost-text audit
+    with the re-run's own audit, keeps other pages' lost-text details intact, and
+    recomputes trust_summary and needs_review_count."""
+    pdf = _pdf_with_lines(
+        tmp_path / "three_flagged.pdf",
+        [
+            ["Page one synthetic medical summary with intact details."],
+            ["Page two synthetic dosage Metoprolol 25 mg PO BID daily."],
+            ["Page three synthetic discharge note with lab values."],
+        ],
+    )
+    resp = submit(web, pdf.name, pdf.read_bytes())
+    assert resp.status_code == 200
+    job_id = resp.json["job_id"]
+    settled(web, job_id)
+
+    # Simulate a job where pages 2 and 3 both had lost-text flags from the initial run.
+    job_dir = app.TEMP_DIR / job_id
+    rec = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+    rec["page_details"][1].update(
+        source_chars=100,
+        lost_chars=40,
+        lost_ratio=0.40,
+        lost_digits=2,
+        needs_review=True,
+        reasons=[
+            "About 40% of this page's text did not make it into the Markdown",
+            "Digits missing from the Markdown. Check numbers against the original.",
+        ],
+    )
+    rec["page_details"][2].update(
+        source_chars=200,
+        lost_chars=20,
+        lost_ratio=0.10,
+        lost_digits=1,
+        needs_review=True,
+        reasons=["About 10% of this page's text did not make it into the Markdown"],
+    )
+    rec["needs_review_count"] = 2
+    rec["trust_summary"].update(
+        source_chars=rec["page_details"][0]["source_chars"] + 300,
+        lost_chars=60,
+        lost_digits=3,
+        pages_with_loss=2,
+    )
+    rec["record_sha256"] = app._compute_record_digest(rec)
+    (job_dir / "job.json").write_text(json.dumps(rec), encoding="utf-8")
+    _codex_restart()
+    assert app._get_job(job_id)["needs_review_count"] == 2
+
+    # Re-run page 2 cleanly: page 2's audit comes from the re-run (0 lost chars/digits),
+    # page 3 keeps its lost_chars=20 & review reason, and trust_summary / needs_review_count update.
+    rerun = web.post(f"/api/jobs/{job_id}/page/2/rerun", json={"force_ocr": False})
+    assert rerun.status_code == 200
+    job = rerun.json["job"]
+    p2, p3 = job["page_details"][1], job["page_details"][2]
+    assert p2["lost_chars"] == 0
+    assert p2["lost_digits"] == 0
+    assert p2["needs_review"] is False
+    assert p2["reasons"] == []
+    assert p3["lost_chars"] == 20
+    assert p3["lost_digits"] == 1
+    assert p3["needs_review"] is True
+    assert p3["reasons"] == ["About 10% of this page's text did not make it into the Markdown"]
+    assert job["needs_review_count"] == 1
+    assert job["trust_summary"]["lost_chars"] == 20
+    assert job["trust_summary"]["lost_digits"] == 1
+    assert job["trust_summary"]["pages_with_loss"] == 1
+
+
+def test_s3_rerun_multi_prefix_bates_ranges_stay_consistent(web, tmp_path, monkeypatch):
+    """S3.5: Per-prefix bates_ranges and coverage stay consistent after re-run on a
+    combined multi-prefix production."""
+    labels = ["PLF-000001", "PLF-000002", "DEF-000010", "DEF-000011"]
+    pdf = _build_stamped_production_pdf(tmp_path / "combined_prod.pdf", labels)
+    resp = submit(web, pdf.name, pdf.read_bytes())
+    assert resp.status_code == 200
+    job_id = resp.json["job_id"]
+    state = settled(web, job_id)
+    assert state["status"] == "done"
+    assert state["trust_summary"]["bates_ranges"] == [
+        {"prefix": "PLF", "first_bates": "PLF-000001", "last_bates": "PLF-000002", "pages_with_bates": 2},
+        {"prefix": "DEF", "first_bates": "DEF-000010", "last_bates": "DEF-000011", "pages_with_bates": 2},
+    ]
+
+    # Clean re-run of page 3 (DEF-000010): both ranges stay identical.
+    clean = web.post(f"/api/jobs/{job_id}/page/3/rerun", json={"force_ocr": False})
+    assert clean.status_code == 200
+    assert clean.json["job"]["trust_summary"]["bates_ranges"] == state["trust_summary"]["bates_ranges"]
+
+    # Re-run of page 4 drops DEF-000011: PLF range untouched, DEF range narrows to 1 page, incomplete=True.
+    def _stub_drop_last(*_a, **_kw):
+        class _Body:
+            stamp_candidates = {}
+
+            def iter_pages(self):
+                yield (4, "Synthetic medical record body for page 4 without stamp.")
+
+        return SimpleNamespace(
+            pages=(PageReport(4, "ok", triage="digital_clean", engine="pymupdf"),),
+            body=_Body(),
+            warnings=(),
+            status="ok",
+            release=lambda: None,
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(doc2md, "convert", _stub_drop_last)
+        dropped = web.post(f"/api/jobs/{job_id}/page/4/rerun", json={"force_ocr": False})
+    assert dropped.status_code == 200
+    ts = dropped.json["job"]["trust_summary"]
+    assert ts["bates_ranges"] == [
+        {"prefix": "PLF", "first_bates": "PLF-000001", "last_bates": "PLF-000002", "pages_with_bates": 2},
+        {"prefix": "DEF", "first_bates": "DEF-000010", "last_bates": "DEF-000010", "pages_with_bates": 1},
+    ]
+    assert ts["pages_with_bates"] == 3
+    assert ts["bates_total_pages"] == 4
+    assert ts["bates_range_incomplete"] is True
+    assert dropped.json["page"]["bates"] == []
+    assert "unconfirmed_bates" in dropped.json["page"]["reason_codes"]

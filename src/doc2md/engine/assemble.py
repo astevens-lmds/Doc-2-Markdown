@@ -636,6 +636,8 @@ class PageSet:
     engines: dict = field(default_factory=dict)     # number -> engine that produced the page
     fallbacks: dict = field(default_factory=dict)   # number -> bool (True when Docling fell back)
     audits: dict = field(default_factory=dict)
+    removed_margins: dict = field(default_factory=dict)   # number -> sorted list of stripped margin keys
+    stamp_candidates: dict = field(default_factory=dict)  # number -> list of raw (label, band, x, needs_support)
     _chars: Optional[int] = None
 
     # -- pages

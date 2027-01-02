@@ -423,9 +423,9 @@ JOB_FIELDS = {"record_version", "record_sha256", "status", "filename", "input_na
               "started_at", "elapsed_s", "model", "provider", "percent", "current", "total",
               "message", "cost_info", "warnings", "page_warnings", "failed_pages",
               "failure_notice_pages", "error", "resumable", "pages", "accounting",
-              "trust_summary", "page_counts", "volumes", "estimate", "artifacts", "download_name",
-              "volumes_name", "unverified", "output_format", "page_range", "page_details",
-              "page_map", "source_sha256", "screen_findings", "has_source_preview",
+              "trust_summary", "repeated_margins", "page_counts", "volumes", "estimate", "artifacts",
+              "download_name", "volumes_name", "unverified", "output_format", "page_range",
+              "page_details", "page_map", "source_sha256", "screen_findings", "has_source_preview",
               "needs_review_count", "preset", "low_memory", "recovery_pending"}
 _RECORD_DIGEST_FIELDS = (
     "record_version",
@@ -444,6 +444,7 @@ _RECORD_DIGEST_FIELDS = (
     "page_counts",
     "accounting",
     "trust_summary",
+    "repeated_margins",
     "page_range",
     "pages",
     "volumes",
@@ -781,6 +782,36 @@ def _expected_text_blank_pages(pdf_path, blank_page_nums):
     except Exception:
         return set(blank_page_nums)
     return expected
+
+
+_UI_REASON_RE = re.compile(
+    r"^(?:Blank page \(text expected\)|Low text \(\d+ chars\)|Possible failed redaction|Hidden text flagged)$"
+)
+
+
+def _page_report_from_detail(prev):
+    """Rebuild a ``PageReport`` from a stored ``page_details`` entry, keeping all Phase 3c audit fields.
+
+    Tolerates older ``job.json`` records that predate Phase 3c fields (defaulting missing
+    fields to their ``PageReport`` defaults) and strips UI-derived reasons that
+    ``_build_page_details`` recomputes from the page's current stats and screening findings.
+    """
+    from dataclasses import fields as dataclass_fields
+    from doc2md.results import PageReport
+
+    kwargs = {}
+    for f in dataclass_fields(PageReport):
+        if f.name not in prev:
+            continue
+        val = prev[f.name]
+        if f.name == "reasons":
+            val = [r for r in (val or ()) if isinstance(r, str) and not _UI_REASON_RE.match(r)]
+        elif f.name in ("bates", "reason_codes"):
+            val = list(val) if isinstance(val, list) else []
+        elif f.name in ("fallback", "needs_review"):
+            val = bool(val)
+        kwargs[f.name] = val
+    return PageReport(**kwargs)
 
 
 def _build_page_details(pages, output_md_path, screen_findings=None, *,
@@ -1385,13 +1416,13 @@ def _open_artifact(directory, name):
     return os.fdopen(fd, "rb")
 
 
-def _set_job(job_id, durable=False, unique_filename_stem=None, after_save=None, **patch):
+def _set_job(job_id, durable=False, unique_filename_stem=None, after_save=None, review_source=None, **patch):
     """Update a job. ``durable``: the job record must reach disk (else OSError).
 
     When ``durable=True``, the in-memory state is updated only after ``job.json``
-    commits to disk (and optional ``after_save`` completes), so a failed commit
-    never leaves stale commit fields in memory and pollers never observe ``done``
-    before the review source PDF is in place.
+    commits to disk (and optional ``after_save`` / ``review_source`` completes),
+    so a failed commit never leaves stale commit fields in memory and pollers
+    never observe ``done`` before the review source PDF is in place.
     """
     with _JOBS_LOCK:
         if unique_filename_stem is not None:
@@ -1419,6 +1450,24 @@ def _set_job(job_id, durable=False, unique_filename_stem=None, after_save=None, 
                             "Post-commit hook failed (job=%s, type=%s)",
                             job_id, type(exc).__name__,
                         )
+                if review_source is not None:
+                    try:
+                        moved = _keep_review_source(review_source, TEMP_DIR / job_id)
+                    except Exception as exc:
+                        app.logger.warning(
+                            "Post-commit review source move failed (job=%s, type=%s)",
+                            job_id, type(exc).__name__,
+                        )
+                        moved = False
+                    if not moved and candidate.get("has_source_preview"):
+                        candidate["has_source_preview"] = False
+                        try:
+                            _save_job(candidate)
+                        except OSError:
+                            app.logger.warning(
+                                "Unable to persist preview status after move failure (job=%s)",
+                                job_id,
+                            )
         _JOBS[job_id] = candidate
 
 
@@ -1543,7 +1592,7 @@ def _run_conversion(job_id, input_path, output_path,
         _set_job(
             job_id,
             durable=True,
-            after_save=(lambda: _keep_review_source(input_path, job_dir)) if has_preview else None,
+            review_source=input_path if has_preview else None,
             **terminal_patch,
         )
         committed = True
@@ -1725,10 +1774,12 @@ def _run_pages(job_id, job_dir):
         started = time.monotonic()
         _set_job(job_id, status="running", message="Starting conversion...", started_at=time.time())
         page_range = tuple(spec["page_range"]) if spec.get("page_range") else None
+        bates_prefix = spec.get("bates_prefix") if isinstance(spec.get("bates_prefix"), str) else ""
         result = convert_document(input_path,
                                   ConvertOptions(force_ocr=bool(spec.get("use_ocr")), page_range=page_range,
-                                                 keep_pleading_numbers=spec.get("keep_pleading_numbers", False),
-                                                 strip_repeated_headers_footers=spec.get("strip_repeated_headers_footers", False)),
+                                                 keep_pleading_numbers=bool(spec.get("keep_pleading_numbers", False)),
+                                                 strip_repeated_headers_footers=bool(spec.get("strip_repeated_headers_footers", False)),
+                                                 bates_prefix=bates_prefix),
                                   progress=progress, cancel=token, execution=execution)
         failed = result.failed_pages
         warnings = list(result.warnings)
@@ -1809,6 +1860,12 @@ def _run_pages(job_id, job_dir):
             needs_review_count=needs_review_count,
             has_source_preview=is_pdf,
         )
+        if spec.get("strip_repeated_headers_footers"):
+            repeated_margins = {}
+            for pnum, keys in sorted(getattr(result.body, "removed_margins", {}).items()):
+                for key in keys:
+                    repeated_margins.setdefault(key, []).append(int(pnum))
+            terminal_patch["repeated_margins"] = repeated_margins
         state = _get_job(job_id) or state
         digest_state = dict(state)
         digest_state.update(terminal_patch)
@@ -1823,7 +1880,7 @@ def _run_pages(job_id, job_dir):
         _set_job(
             job_id,
             durable=True,
-            after_save=(lambda: _keep_review_source(input_path, job_dir)) if is_pdf else None,
+            review_source=input_path if is_pdf else None,
             **terminal_patch,
         )
         committed = True
@@ -2038,10 +2095,17 @@ def convert():
                     except FileNotFoundError:
                         continue
             (job_dir / identity).touch()
-        extra = {"pages": {"use_ocr": use_ocr, "split_pages": split_pages,
-                           "keep_pleading_numbers": request.form.get("keep_pleading_numbers") == "true",
-                           "strip_repeated_headers_footers": request.form.get("strip_repeated_headers_footers") == "true",
-                           "page_range": page_range, "low_memory": low_memory}} if paged else {}
+        bates_prefix = (request.form.get("bates_prefix") or "").strip()
+        if bates_prefix:
+            from doc2md import ConvertOptions
+            bates_prefix = ConvertOptions(bates_prefix=bates_prefix).bates_prefix
+        pages_spec = {"use_ocr": use_ocr, "split_pages": split_pages,
+                      "keep_pleading_numbers": request.form.get("keep_pleading_numbers") == "true",
+                      "strip_repeated_headers_footers": request.form.get("strip_repeated_headers_footers") == "true",
+                      "page_range": page_range, "low_memory": low_memory}
+        if bates_prefix:
+            pages_spec["bates_prefix"] = bates_prefix
+        extra = {"pages": pages_spec} if paged else {}
         # The job record must reach disk before the job starts: without it a restart
         # could not tell an unfinished job from a finished one.
         _set_job(job_id, durable=True, unique_filename_stem=Path(filename).stem,
@@ -2361,10 +2425,18 @@ def convert_folder():
         try:
             job_dir.mkdir(mode=0o700)
             _stage_local_input(str(candidate), roots, input_path, max_bytes)
-            extra = {"pages": {"use_ocr": use_ocr, "split_pages": split_pages if paged else None,
-                               "keep_pleading_numbers": payload.get("keep_pleading_numbers") is True,
-                               "strip_repeated_headers_footers": payload.get("strip_repeated_headers_footers") is True,
-                               "low_memory": low_memory}} if paged else {}
+            raw_bates_prefix = payload.get("bates_prefix")
+            bates_prefix = raw_bates_prefix.strip() if isinstance(raw_bates_prefix, str) else ""
+            if bates_prefix:
+                from doc2md import ConvertOptions
+                bates_prefix = ConvertOptions(bates_prefix=bates_prefix).bates_prefix
+            pages_spec = {"use_ocr": use_ocr, "split_pages": split_pages if paged else None,
+                          "keep_pleading_numbers": payload.get("keep_pleading_numbers") is True,
+                          "strip_repeated_headers_footers": payload.get("strip_repeated_headers_footers") is True,
+                          "low_memory": low_memory}
+            if bates_prefix:
+                pages_spec["bates_prefix"] = bates_prefix
+            extra = {"pages": pages_spec} if paged else {}
             _set_job(job_id, durable=True, unique_filename_stem=Path(filename).stem,
                      status="queued",
                      input_name=filename, percent=0, current=0, total=1, message="Queued...",
@@ -3355,13 +3427,15 @@ def rerun_job_page(job_id, page_num):
     """Re-run OCR/conversion on a single PDF page and splice its exact byte span atomically."""
     if not RERUN_ENABLED:
         return jsonify(error="Re-running a single page is not available in this version."), 404
+    from dataclasses import replace as dataclass_replace
     from doc2md import CancelToken, ConvertOptions, convert as convert_document
     from doc2md.engine import Execution
     from doc2md.engine.assemble import page_marker_bytes, splice_page_stream
     from doc2md.engine.docling_engine import clear_converter_cache
     from doc2md.engine.slots import default_workers, shared_slots
+    from doc2md.engine.trust import reconcile_rerun_bates, strip_rerun_margins
     from doc2md.errors import Cancelled
-    from doc2md.results import PageReport
+    from doc2md.results import trust_summary_for_pages
 
     if not _valid_job_id(job_id) or page_num < 1:
         return jsonify(error="Unknown page"), 404
@@ -3409,10 +3483,22 @@ def rerun_job_page(job_id, page_num):
             ), 409
 
         payload = request.get_json(silent=True) or {}
+        pages_spec = state.get("pages") if isinstance(state.get("pages"), dict) else {}
         orig_force_ocr = bool(
-            (state.get("pages") or {}).get("use_ocr")
+            pages_spec.get("use_ocr")
             or state.get("preset") == "accurate"
         )
+        keep_pleading_numbers = bool(pages_spec.get("keep_pleading_numbers", False))
+        strip_repeated_headers_footers = bool(pages_spec.get("strip_repeated_headers_footers", False))
+        bates_prefix = pages_spec.get("bates_prefix") if isinstance(pages_spec.get("bates_prefix"), str) else ""
+        if bates_prefix:
+            try:
+                ConvertOptions(bates_prefix=bates_prefix)
+            except ValueError:
+                opened.close()
+                return jsonify(
+                    error="This job's record contains an invalid Bates prefix. Convert the file again."
+                ), 409
         if "force_ocr" in payload and payload["force_ocr"] is not None:
             force_ocr = bool(payload["force_ocr"])
         elif payload.get("mode") == "ocr":
@@ -3438,6 +3524,7 @@ def rerun_job_page(job_id, page_num):
         docling_cap = min(limits.max_page_workers, default_workers(docling=True))
         expected_text_blank_pages = set()
         new_warnings_breakdown = {"general": [], "pages": {}}
+        stamp_candidates = []
         try:
             with tempfile.TemporaryDirectory(dir=job_dir, prefix=".rerun-") as stage_dir:
                 stage_root = Path(stage_dir).resolve(strict=True)
@@ -3469,7 +3556,13 @@ def rerun_job_page(job_id, page_num):
                     ), 409
                 result = convert_document(
                     copy_path,
-                    ConvertOptions(force_ocr=force_ocr, page_range=(page_num, page_num)),
+                    ConvertOptions(
+                        force_ocr=force_ocr,
+                        page_range=(page_num, page_num),
+                        keep_pleading_numbers=keep_pleading_numbers,
+                        strip_repeated_headers_footers=strip_repeated_headers_footers,
+                        bates_prefix=bates_prefix,
+                    ),
                     cancel=cancel_token,
                     execution=Execution(
                         max_workers=1,
@@ -3503,6 +3596,7 @@ def rerun_job_page(job_id, page_num):
                             error="Re-run did not return a single page body. Previous verified output was kept."
                         ), 409
                     new_body_text = emitted[0][1]
+                    stamp_candidates = list(getattr(body_obj, "stamp_candidates", {}).get(page_num, ()))
                     new_has_text = bool(new_body_text.strip())
                     text_expected = (
                         page_num in _expected_text_blank_pages(copy_path, {page_num})
@@ -3558,6 +3652,60 @@ def rerun_job_page(job_id, page_num):
                 cancelled=True,
             ), 409
 
+        # Apply the job's stored repeated header/footer strip targets to the re-run page
+        # (never stripping Bates stamps or protected lines; flag if margins had to be kept).
+        updated_repeated_margins = state.get("repeated_margins")
+        if strip_repeated_headers_footers:
+            if isinstance(updated_repeated_margins, dict):
+                target_keys = {
+                    line for line, pages in updated_repeated_margins.items()
+                    if isinstance(line, str) and isinstance(pages, list)
+                    and (page_num in pages or (prev_status == "failed" and (page_num - 1) in pages))
+                }
+                if target_keys:
+                    new_body_text, page_report, removed_count = strip_rerun_margins(
+                        new_body_text, page_report, target_keys, bates_prefix=bates_prefix,
+                    )
+                    if removed_count == 0:
+                        kept_note = "Repeated headers and footers were kept on this re-run page."
+                        page_report = dataclass_replace(
+                            page_report,
+                            reasons=list(dict.fromkeys([*page_report.reasons, kept_note])),
+                            needs_review=True,
+                        )
+                    elif prev_status == "failed":
+                        updated_repeated_margins = {
+                            k: (sorted(set(v) | {page_num}) if k in target_keys and page_num not in v else list(v))
+                            for k, v in updated_repeated_margins.items()
+                            if isinstance(k, str) and isinstance(v, list)
+                        }
+            else:
+                kept_note = "Repeated headers and footers were kept on this re-run page."
+                page_report = dataclass_replace(
+                    page_report,
+                    reasons=list(dict.fromkeys([*page_report.reasons, kept_note])),
+                    needs_review=True,
+                )
+
+        # Reconcile Bates labels against the whole document's stored series without modifying
+        # any other page. A wrong label is worse than a missing one; missing labels are flagged.
+        other_bates = {
+            d["number"]: d["bates"][0]
+            for d in old_details
+            if d["number"] != page_num and d["status"] != "skipped"
+            and isinstance(d.get("bates"), list) and d["bates"]
+            and isinstance(d["bates"][0], str)
+        }
+        page_report = reconcile_rerun_bates(
+            page_report,
+            new_body_text,
+            prev_bates=prev_entry.get("bates") if isinstance(prev_entry.get("bates"), list) else (),
+            other_bates=other_bates,
+            total_selected=len(expected_pages),
+            stamp_candidates=stamp_candidates,
+            prev_status=prev_status,
+        )
+
         # Stream-verify output.md again while splicing only page_num's byte span into output.next.md.
         splice_info = {}
 
@@ -3598,14 +3746,7 @@ def rerun_job_page(job_id, page_num):
             if n == page_num:
                 reports.append(page_report)
             else:
-                prev = by_num[n]
-                reports.append(PageReport(
-                    n,
-                    prev["status"],
-                    triage=prev.get("triage"),
-                    engine=prev.get("engine"),
-                    fallback=bool(prev.get("fallback")),
-                ))
+                reports.append(_page_report_from_detail(by_num[n]))
         new_details = _build_page_details(
             reports,
             job_dir / "output.next.md",
@@ -3613,6 +3754,7 @@ def rerun_job_page(job_id, page_num):
             expected_text_pages=expected_text_blank_pages,
             page_map=new_page_map,
         )
+        new_trust_summary = trust_summary_for_pages(reports)
         # Preserve any extra per-page fields (e.g., Phase 3c lost_chars/lost_ratio/bates) on untouched pages.
         standard_detail_keys = {
             "number", "status", "chars", "low_text", "needs_review", "reasons",
@@ -3699,6 +3841,7 @@ def rerun_job_page(job_id, page_num):
             page_warnings=next_page_warnings,
             page_counts=counts,
             accounting=accounting,
+            trust_summary=new_trust_summary,
             cost_info=cost_info,
             artifacts=artifacts,
             page_map=new_page_map,
@@ -3707,6 +3850,8 @@ def rerun_job_page(job_id, page_num):
             needs_review_count=sum(1 for p in new_details if p.get("needs_review")),
             updated_at=time.time(),
         )
+        if updated_repeated_margins is not None:
+            next_state["repeated_margins"] = updated_repeated_margins
         next_state.pop("recovery_pending", None)
         next_state["record_sha256"] = _compute_record_digest(next_state)
         if not _validate_job_record(

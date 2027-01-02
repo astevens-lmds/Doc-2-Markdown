@@ -1160,3 +1160,96 @@ test('delayed chunk response at older offset never overwrites newer offset chunk
         assert.notEqual(val.markdown, 'STALE CHUNK ZERO');
     }
 });
+
+test('review header updates trust_summary counts and Bates coverage after a page re-run', async () => {
+    const jobId = 'e'.repeat(32);
+    const initialDetails = [
+        { number: 1, status: 'ok', chars: 80, bates: ['LMDS-000101'], needs_review: false, reasons: [] },
+        { number: 2, status: 'ok', chars: 80, bates: ['LMDS-000102'], needs_review: false, reasons: [] },
+    ];
+    const updatedDetails = [
+        { number: 1, status: 'ok', chars: 80, bates: ['LMDS-000101'], needs_review: false, reasons: [] },
+        { number: 2, status: 'ok', chars: 75, bates: [], needs_review: true, reasons: ['Previous Bates label LMDS-000102 was not found after re-run. Check the original.'], reason_codes: ['unconfirmed_bates'] },
+    ];
+    const initialSummary = {
+        lost_chars: 0, first_bates: 'LMDS-000101', last_bates: 'LMDS-000102',
+        pages_with_bates: 2, bates_total_pages: 2, bates_range_incomplete: false,
+        bates_ranges: [{ prefix: 'LMDS', first_bates: 'LMDS-000101', last_bates: 'LMDS-000102', pages_with_bates: 2 }],
+    };
+    const updatedSummary = {
+        lost_chars: 0, first_bates: 'LMDS-000101', last_bates: 'LMDS-000101',
+        pages_with_bates: 1, bates_total_pages: 2, bates_range_incomplete: true,
+        bates_ranges: [{ prefix: 'LMDS', first_bates: 'LMDS-000101', last_bates: 'LMDS-000101', pages_with_bates: 1 }],
+    };
+    let rerunDone = false;
+    const { get } = makeMockEnv(async (url) => {
+        if (url === '/api/status') return { ok: true, json: async () => ({ status: 'online', supported_extensions: ['.pdf'], features: { rerun_page: true, reveal_in_finder: true, ocr_models: false } }) };
+        if (url === '/api/config') return { ok: true, json: async () => ({ local_base_url: 'http://127.0.0.1:11434/v1', local_model: '', local_acknowledged: false, retention_days: 7, input_roots: [] }) };
+        if (url === '/api/about') return { ok: true, json: async () => ({ version: '3.3.0a2', licences: [] }) };
+        if (url === '/api/jobs') return { ok: true, json: async () => [{
+            job_id: jobId, status: 'done', input_name: 'prod.pdf', filename: 'prod.md',
+            needs_review_count: rerunDone ? 1 : 0, accounting: '2 pages: ok 2, blank 0, failed 0, skipped 0',
+            trust_summary: rerunDone ? updatedSummary : initialSummary,
+        }] };
+        if (url === `/api/jobs/${jobId}/pages`) return {
+            ok: true,
+            json: async () => ({
+                job_id: jobId, filename: 'prod.pdf', status: 'done', total_pages: 2,
+                has_source_preview: true, rerun_available: true, accounting: '2 pages: ok 2',
+                trust_summary: rerunDone ? updatedSummary : initialSummary,
+                page_details: rerunDone ? updatedDetails : initialDetails,
+            }),
+        };
+        if (url.startsWith(`/api/jobs/${jobId}/pages?page=`)) {
+            const p = url.includes('page=2') ? 2 : 1;
+            const list = rerunDone ? updatedDetails : initialDetails;
+            return {
+                ok: true,
+                json: async () => ({
+                    markdown: `[[PAGE_START: ${p}]]\n\nBody ${p}`,
+                    detail: list[p - 1],
+                    rerun_available: true,
+                }),
+            };
+        }
+        if (url.includes('/image')) return { ok: true, blob: async () => ({}) };
+        if (url === `/api/jobs/${jobId}/page/1/rerun`) {
+            rerunDone = true;
+            return {
+                ok: true,
+                json: async () => ({
+                    job: {
+                        job_id: jobId, status: 'done', input_name: 'prod.pdf', filename: 'prod.md',
+                        needs_review_count: 1, accounting: '2 pages: ok 2, blank 0, failed 0, skipped 0',
+                        page_details: updatedDetails, trust_summary: updatedSummary, failed_pages: [], warnings: [],
+                    },
+                    page: updatedDetails[0],
+                    markdown: '[[PAGE_START: 1]]\n\nBody 1',
+                    force_ocr: false,
+                }),
+            };
+        }
+        return { ok: true, json: async () => [] };
+    });
+
+    frontend.initDoc2MdApp();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    const findBtn = (node, label) => {
+        if (node.tagName === 'BUTTON' && node.textContent && node.textContent.startsWith(label)) return node;
+        for (const c of node.children || []) { const f = findBtn(c, label); if (f) return f; }
+        return null;
+    };
+    await findBtn(get('history-list').children[0], 'Review').click();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    assert.match(get('review-accounting').textContent, /detected on 2 of 2 pages/);
+
+    await get('btn-rerun-page').click();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    assert.match(get('review-accounting').textContent, /LMDS-000101 \(incomplete\), detected on 1 of 2 pages/);
+    assert.equal(get('review-filter-needs').textContent, 'Needs review (1)');
+});

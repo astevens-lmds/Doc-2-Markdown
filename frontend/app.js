@@ -1814,6 +1814,7 @@ function initDoc2MdApp() {
                     state.review.meta.page_details = res.job.page_details || state.review.meta.page_details;
                     state.review.meta.status = res.job.status;
                     state.review.meta.accounting = res.job.accounting;
+                    state.review.meta.trust_summary = res.job.trust_summary;
                     state.review.meta.failed_pages = res.job.failed_pages || [];
                     state.review.meta.warnings = res.job.warnings || state.review.meta.warnings;
                     state.review.meta.screen_findings = res.job.screen_findings;

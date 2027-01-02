@@ -579,3 +579,203 @@ def finalize(run, windows, audits, sizes, check_cancel):
     for audit in audits.values():
         if audit:
             finish_audit(audit)
+    return remove
+
+
+def _text_contains_bates(text: str, label: str) -> bool:
+    """True when ``text`` contains ``label`` as a standalone Bates token."""
+    from .pdf_engines import _bates_parts
+
+    cleaned = text.replace("*", "").replace("`", "").replace("\\_", "_")
+    parts = _bates_parts(label)
+    if parts is None:
+        return label in cleaned
+    prefix, width, value = parts
+    digits = str(value).zfill(width)
+    sep = label[len(prefix):len(label) - len(digits)]
+    if sep:
+        pattern = re.escape(prefix) + r"[\s" + re.escape(sep) + r"]?" + re.escape(digits)
+    else:
+        pattern = re.escape(prefix) + r"\s?" + re.escape(digits)
+    return bool(re.search(r"(?<![A-Za-z0-9])" + pattern + r"(?![A-Za-z0-9])", cleaned))
+
+
+def strip_rerun_margins(body_text: str, page_report, target_keys, *, bates_prefix: str = ""):
+    """Apply previously detected repeated header/footer strip targets to a single re-run page.
+
+    Never strips protected lines (dates, patient IDs, confidentiality/protective order
+    notices), table rows, or Bates stamps (including ``bates_prefix``). Never empties a
+    non-empty page. Returns ``(updated_body_text, updated_page_report, removed_count)``.
+    """
+    from dataclasses import replace
+
+    safe_targets = {
+        key for key in target_keys
+        if isinstance(key, str) and key and not key.startswith("|")
+        and not _PROTECTED_MARGIN.search(key) and not labels(key, bates_prefix)
+    }
+    if not safe_targets or not body_text:
+        return body_text, page_report, 0
+
+    raw_lines = body_text.splitlines(keepends=True)
+    emitted = Counter(_plain(row) for row in raw_lines)
+    nonempty_idx = [i for i, row in enumerate(raw_lines) if row.strip()]
+    margin_idx = set(nonempty_idx[:4] + nonempty_idx[-4:])
+
+    kept = []
+    removed_count = 0
+    removed_norm_chars = 0
+    for i, row in enumerate(raw_lines):
+        key = _plain(row)
+        if i in margin_idx and key in safe_targets and emitted[key] == 1:
+            removed_count += 1
+            removed_norm_chars += len(normalize(_BULLET.sub("", key)))
+        else:
+            kept.append(row)
+
+    if not removed_count:
+        return body_text, page_report, 0
+
+    cleaned = re.sub(r"\n{3,}", "\n\n", "".join(kept)).strip()
+    if not cleaned:
+        # Never turn a non-empty page empty by stripping its only text.
+        return body_text, page_report, 0
+
+    new_source_chars = max(0, page_report.source_chars - removed_norm_chars)
+    new_lost_ratio = page_report.lost_chars / max(1, new_source_chars)
+    new_removed = page_report.running_lines_removed + removed_count
+    reasons = [
+        r for r in page_report.reasons
+        if not re.fullmatch(r"\d+ repeated margin lines? removed", r)
+    ]
+    if new_lost_ratio >= LOSS_THRESHOLD:
+        reasons = [
+            r for r in reasons
+            if not re.fullmatch(r"About \d+% of this page's text did not make it into the Markdown", r)
+            and not re.fullmatch(r"\d+ characters of this page's text did not make it into the Markdown", r)
+        ]
+        reasons.append(f"About {new_lost_ratio:.0%} of this page's text did not make it into the Markdown")
+    reasons.append(f"{new_removed} repeated margin line{'s' if new_removed != 1 else ''} removed")
+    updated_report = replace(
+        page_report,
+        source_chars=new_source_chars,
+        lost_ratio=new_lost_ratio,
+        running_lines_removed=new_removed,
+        reasons=list(dict.fromkeys(reasons)),
+        needs_review=True,
+    )
+    return cleaned, updated_report, removed_count
+
+
+def reconcile_rerun_bates(
+    page_report,
+    body_text: str,
+    *,
+    prev_bates,
+    other_bates: dict,
+    total_selected: int,
+    stamp_candidates=(),
+    prev_status: str = "ok",
+):
+    """Reconcile Bates labels and flags for one re-run page against the stored document series.
+
+    A wrong Bates label is worse than a missing one, and a missing label must leave
+    a visible per-page flag. Never alters any other page's label or flags.
+    """
+    from dataclasses import replace
+    from .pdf_engines import _bates_parts, consistent_bates
+
+    page_num = page_report.number
+    prev_label = prev_bates[0] if prev_bates else None
+    candidates = list(stamp_candidates or ())
+    seen_in_cands = {c[0] for c in candidates}
+    for lbl in (page_report.bates or ()):
+        if lbl not in seen_in_cands:
+            candidates.append((lbl, None, None, False))
+            seen_in_cands.add(lbl)
+    candidate_labels = list(dict.fromkeys(c[0] for c in candidates))
+
+    reasons = list(page_report.reasons)
+    reason_codes = list(page_report.reason_codes)
+
+    def _clear_unconfirmed():
+        nonlocal reasons, reason_codes
+        reason_codes = [c for c in reason_codes if c != "unconfirmed_bates"]
+        reasons = [
+            r for r in reasons
+            if not r.startswith("Possible Bates stamp")
+            and not r.startswith("Possible inset Bates stamp")
+            and not r.startswith("Previous Bates label ")
+            and not r.startswith("No Bates label detected on this re-run page")
+        ]
+
+    def _set_unconfirmed(message):
+        nonlocal reasons
+        if "unconfirmed_bates" not in reason_codes:
+            reason_codes.append("unconfirmed_bates")
+        reasons = [
+            r for r in reasons
+            if r != "Possible Bates stamp could not be confirmed. Check the original."
+        ]
+        if message not in reasons:
+            reasons.append(message)
+
+    if prev_label is not None:
+        if prev_label in candidate_labels or (not candidate_labels and _text_contains_bates(body_text, prev_label)):
+            final_bates = [prev_label]
+            _clear_unconfirmed()
+        else:
+            final_bates = []
+            if candidate_labels:
+                _set_unconfirmed(
+                    f"Previous Bates label {prev_label} did not match after re-run; label dropped. Check the original."
+                )
+            else:
+                _set_unconfirmed(
+                    f"Previous Bates label {prev_label} was not found after re-run. Check the original."
+                )
+    elif total_selected <= 1:
+        final_bates = list(page_report.bates or ())
+    else:
+        other_values = set(other_bates.values())
+        other_series = {
+            (parts[0], parts[1], parts[2] - n)
+            for n, lbl in other_bates.items()
+            for parts in (_bates_parts(lbl),)
+            if parts is not None
+        }
+        passing = []
+        for cand in candidate_labels:
+            if cand in other_values:
+                continue
+            parts = _bates_parts(cand)
+            if parts is None:
+                continue
+            cand_entries = [c for c in candidates if c[0] == cand]
+            if cand_entries and all(c[3] for c in cand_entries):
+                if (parts[0], parts[1], parts[2] - page_num) not in other_series:
+                    continue
+            trial = dict(other_bates)
+            trial[page_num] = cand
+            validated = consistent_bates(trial, total_selected)
+            if validated.get(page_num) == cand and all(validated.get(k) == v for k, v in other_bates.items()):
+                passing.append(cand)
+        if len(passing) == 1:
+            final_bates = [passing[0]]
+            _clear_unconfirmed()
+        else:
+            final_bates = []
+            if candidate_labels:
+                _set_unconfirmed("Possible Bates stamp could not be confirmed. Check the original.")
+            elif other_bates and prev_status == "failed" and page_report.status != "blank":
+                _set_unconfirmed("No Bates label detected on this re-run page. Check the original.")
+
+    reasons = list(dict.fromkeys(reasons))
+    reason_codes = list(dict.fromkeys(reason_codes))
+    return replace(
+        page_report,
+        bates=final_bates,
+        reasons=reasons,
+        reason_codes=reason_codes,
+        needs_review=bool(reasons),
+    )
