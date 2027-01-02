@@ -137,16 +137,18 @@ if (-not (Test-Path $VenvPython)) {
 }
 
 function Get-ManifestHash {
-    $parts = @()
-    foreach ($rel in @("pyproject.toml", "src\doc2md\__init__.py", "requirements.txt")) {
-        $full = Join-Path $BundleDir $rel
-        if (Test-Path $full) {
-            $parts += (Get-FileHash -Path $full -Algorithm SHA256).Hash
-        }
-    }
-    $joined = ($parts -join "`n")
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
+        $parts = @()
+        foreach ($rel in @("pyproject.toml", "src\doc2md\__init__.py", "requirements.txt")) {
+            $full = Join-Path $BundleDir $rel
+            if (Test-Path $full) {
+                $fileBytes = [System.IO.File]::ReadAllBytes($full)
+                $fileHash = ([BitConverter]::ToString($sha.ComputeHash($fileBytes))).Replace("-", "").ToLowerInvariant()
+                $parts += $fileHash
+            }
+        }
+        $joined = ($parts -join "`n")
         $bytes = [System.Text.Encoding]::UTF8.GetBytes($joined)
         return ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace("-", "").ToLowerInvariant()
     } finally {

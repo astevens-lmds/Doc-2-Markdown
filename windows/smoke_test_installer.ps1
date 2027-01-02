@@ -91,7 +91,7 @@ try {
             throw "Installed app exited early (code $($ServerProc.ExitCode)).`nSTDOUT:`n$outText`nSTDERR:`n$errText"
         }
         try {
-            $resp = Invoke-RestMethod -Uri "$BaseUrl/api/status" -TimeoutSec 2
+            $resp = Invoke-RestMethod -Uri "$BaseUrl/api/status" -TimeoutSec 2 -NoProxy
             if ($resp.status -eq "online") {
                 $Ready = $true
                 break
@@ -121,8 +121,8 @@ try {
         throw "Expected doc2md to create $PrivateDataDir on startup."
     }
     $acl = Get-Acl -Path $PrivateDataDir
-    if (-not $acl.AreAccessRulesProtected -or $acl.Access.Count -ne 1) {
-        throw "Expected owner-only protected ACL on $PrivateDataDir (protected=$($acl.AreAccessRulesProtected), aces=$($acl.Access.Count))."
+    if (-not $acl.AreAccessRulesProtected -or @($acl.Access).Count -ne 1) {
+        throw "Expected owner-only protected ACL on $PrivateDataDir (protected=$($acl.AreAccessRulesProtected), aces=$(@($acl.Access).Count))."
     }
     Write-Host "   Confirmed: $PrivateDataDir created by doc2md with protected owner-only ACL."
 
