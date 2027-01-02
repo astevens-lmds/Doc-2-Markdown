@@ -1,4 +1,5 @@
 """Typed errors, cancellation and the source hash (PR #9 review, medium 11)."""
+from pathlib import Path
 import hashlib
 import os
 from unittest.mock import Mock
@@ -76,6 +77,11 @@ def test_hash_describes_the_converted_bytes(tmp_path, monkeypatch):
 
     def edited_meanwhile(self, path):
         # The readers get a private read-only copy, not the caller's file.
+        if os.name == "nt":
+            from tests.private_access import private_mode
+            assert private_mode(Path(path)) == 0o600
+            with pytest.raises(PermissionError):
+                open(path, "ab").close()
         seen.append((str(path), os.stat(path).st_mode & 0o777))
         with open(source, "a", encoding="utf-8") as stream:
             stream.write("Added while converting.\n")
@@ -84,7 +90,7 @@ def test_hash_describes_the_converted_bytes(tmp_path, monkeypatch):
     result = doc2md.convert(source)
     assert "Added while converting" not in result.markdown
     assert result.source.sha256 == hashlib.sha256(first).hexdigest()
-    assert seen[0][0] != str(source) and seen[0][1] == 0o400
+    assert seen[0][0] != str(source) and (os.name == "nt" or seen[0][1] == 0o400)
     assert not os.path.exists(seen[0][0])  # the private copy is gone
 
 
@@ -99,6 +105,7 @@ def test_reader_os_errors_are_typed(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads anything")
+@pytest.mark.skipif(os.name == "nt", reason="chmod(0) only sets the Windows read-only attribute. See test_exclusive_reader.")
 def test_unreadable_sources_are_typed_for_convert_and_inspect(tmp_path):
     source = build("note_txt", tmp_path / "t")
     pdf = build("text_pdf", tmp_path / "p")

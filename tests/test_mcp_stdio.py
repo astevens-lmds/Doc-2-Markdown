@@ -16,6 +16,8 @@ import psutil
 import pymupdf
 import pytest
 
+from tests.private_access import private_mode
+
 from doc2md.mcp_schemas import TOOLS
 
 
@@ -38,8 +40,17 @@ class Wire:
         self.sequence += 1
         self.send(id=self.sequence, method=method, params=params)
         while True:
-            assert select.select([self.proc.stdout], [], [], 90)[0], "MCP timed out"
-            line = self.proc.stdout.readline()
+            if os.name == "nt":
+                # select on Windows accepts sockets only. Keep the pipe timeout.
+                import msvcrt
+                import win32pipe
+                deadline = time.monotonic() + 90
+                while not win32pipe.PeekNamedPipe(msvcrt.get_osfhandle(self.proc.stdout.fileno()), 0)[1]:
+                    assert time.monotonic() < deadline, "MCP timed out"
+                    time.sleep(.01)
+            else:
+                assert select.select([self.proc.stdout], [], [], 90)[0], "MCP timed out"
+            line = self.proc.stdout.readline().replace(b"\r\n", b"\n")
             assert line.startswith(b'{"jsonrpc":"2.0",') and line.endswith(b"}\n"), line[:120]
             data = json.loads(line)
             if data.get("method") == "roots/list":
@@ -107,6 +118,11 @@ sys.addaudithook(audit)
                HF_HUB_DISABLE_TELEMETRY="0", ORT_DISABLE_TELEMETRY="0", HF_HUB_OFFLINE="0")
     env.update(settings)
     cmd = [str(Path(sys.executable).with_name("doc2md-mcp"))]
+    if os.name == "nt":
+        env.update(SystemRoot=os.environ["SystemRoot"], USERPROFILE=env["HOME"], TEMP=env["TMPDIR"],
+                   TMP=env["TMPDIR"], LOCALAPPDATA=env["HOME"], PYTHONUTF8="1")
+        # Avoid a console-script wrapper process in parent/worker kill tests.
+        cmd = [sys.executable, "-m", "doc2md.mcp_server"]
     if sys.platform == "darwin":
         assert shutil.which("sandbox-exec")
         cmd = ["sandbox-exec", "-p", "(version 1)(allow default)(deny network*)", *cmd]
@@ -117,7 +133,7 @@ sys.addaudithook(audit)
         finally:
             proc.stdin.close()
             try:
-                assert proc.wait(timeout=90) == (-signal.SIGKILL if killed else 0)
+                assert proc.wait(timeout=90) == ((1 if os.name == "nt" else -signal.SIGKILL) if killed else 0)
             finally:
                 if proc.poll() is None:
                     proc.kill()
@@ -150,7 +166,7 @@ def test_stdio_contract_pdf_ocr_resources_and_restart(tmp_path):
                 jsonschema.Draft202012Validator.check_schema(tool[key])
         caps = client.call("get_capabilities")
         assert caps["egress"].startswith("LOCAL ONLY")
-        assert caps["version"] == "3.3.0a2"
+        assert caps["version"] == "3.4.0a1"
         assert client.call("inspect_document", path="doc.pdf")["page_count"] == 2
         client.call("convert_document", path="doc.pdf", mode="cloud_vision", error="CLOUD_DISABLED")
         client.call("convert_document", path="doc.pdf", ai={"provider": "remote"}, error="INVALID_OPTIONS")
@@ -189,7 +205,7 @@ def test_stdio_contract_pdf_ocr_resources_and_restart(tmp_path):
             assert "Synthetic" in ocr["markdown"] and not ocr["files"][0]["failed_pages"]
         assert client.call("list_jobs", status="done")["jobs"]
     db = tmp_path / "data/.doc2md-mcp/jobs.sqlite3"
-    assert not db.stat().st_mode & 0o077
+    assert private_mode(db) == 0o600
     assert "doc.pdf" not in (db.parent / "egress.log").read_text()
     with session(tmp_path, roots=[root]) as client:
         assert client.call("get_job", job_id=job_id)["status"] == "done"
@@ -324,7 +340,10 @@ def test_nonregular_overwrite_returns_output_exists(tmp_path):
     root.mkdir()
     (root / "note.txt").write_text("synthetic")
     (root / "folder.md").mkdir()
-    os.mkfifo(root / "pipe.md")
+    if os.name == "nt":
+        (root / "pipe.md").mkdir()
+    else:
+        os.mkfifo(root / "pipe.md")
     (root / "link.md").symlink_to(root / "note.txt")
     (root / "folder.md" / "keep").write_text("keep")
     (root / "hard.md").hardlink_to(root / "folder.md" / "keep")
@@ -333,7 +352,7 @@ def test_nonregular_overwrite_returns_output_exists(tmp_path):
             client.call("convert_document", path="note.txt", output=dict(path=name, overwrite=True),
                         error="OUTPUT_EXISTS")
         assert (root / "folder.md" / "keep").read_text() == "keep"
-        assert (root / "link.md").is_symlink() and (root / "pipe.md").is_fifo()
+        assert (root / "link.md").is_symlink() and ((root / "pipe.md").is_dir() if os.name == "nt" else (root / "pipe.md").is_fifo())
 
 
 @pytest.mark.skipif(not shutil.which("tesseract"), reason="needs Tesseract")
@@ -421,7 +440,10 @@ def test_batch_reports_unsafe_files_and_converts_the_rest(tmp_path):
     outside.write_text("synthetic")
     (root / "link.txt").symlink_to(outside)
     (root / "hard.txt").hardlink_to(outside)
-    os.mkfifo(root / "fifo.txt")
+    if os.name == "nt":
+        (root / "fifo.txt").symlink_to(outside)
+    else:
+        os.mkfifo(root / "fifo.txt")
     with session(tmp_path) as client:
         job = client.wait(client.call("convert_folder", folder=".")["job_id"])
         assert job["status"] == "done" and job["skipped"] == 3 and job["file_count"] == 4
@@ -453,13 +475,16 @@ def test_overwrite_refuses_source_and_nonregular_batch_targets(tmp_path):
         (root / f"{name}.txt").write_text("synthetic")
     (dest / "dir.md").mkdir()
     (dest / "dir.md/keep").write_text("original")
-    os.mkfifo(dest / "fifo.md")
+    if os.name == "nt":
+        (dest / "fifo.md").mkdir()
+    else:
+        os.mkfifo(dest / "fifo.md")
     (dest / "link.md").symlink_to(tmp_path / "outside")
     with session(tmp_path) as client:
         data = client.wait(client.call("convert_folder", folder=".", overwrite=True)["job_id"])
         assert [i.get("error_code") for i in data["files"]] == ["OUTPUT_EXISTS"] * 3 + [None]
         assert (dest / "dir.md/keep").read_text() == "original"
-        assert (dest / "link.md").is_symlink() and (dest / "fifo.md").is_fifo()
+        assert (dest / "link.md").is_symlink() and ((dest / "fifo.md").is_dir() if os.name == "nt" else (dest / "fifo.md").is_fifo())
         client.call("convert_document", path="ok.txt", output=dict(path="ok.txt", format="txt", overwrite=True),
                     error="OUTPUT_EXISTS")
         assert (root / "ok.txt").read_text() == "synthetic"

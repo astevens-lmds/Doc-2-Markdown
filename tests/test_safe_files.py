@@ -1,0 +1,149 @@
+"""Synthetic cross-process safety tests. No dependency on fork or a live share."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from doc2md import _safe_files as fs, export
+from doc2md.engine.slots import SlotPool
+from doc2md.security import Limits, PathDenied, PathPolicy, private_dir
+from tests.private_access import private_mode
+
+
+@pytest.mark.parametrize("name", ["con", "NUL.pdf", "COM1.txt", "lpt².md", "CON .txt", "a.", "a ",
+                                  "note.md:stream", "a/b", r"a\b", "x?", "..", "x\0"])
+def test_windows_aliases(name):
+    assert not fs.valid_windows_name(name)
+    assert fs.valid_windows_name("Exhibit..A.pdf")
+
+
+def test_exclusive_create_and_collision(tmp_path):
+    source, target = tmp_path / "a", tmp_path / "b"
+    for path in (source, target):
+        with os.fdopen(fs.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+            out.write(path.name.encode())
+        assert private_mode(path) == 0o600
+        with pytest.raises(FileExistsError):
+            fs.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with pytest.raises(FileExistsError):
+        fs.rename_noreplace(source, target)
+    assert source.read_bytes() == b"a" and target.read_bytes() == b"b"
+
+
+def test_crashed_stage_and_backup(tmp_path):
+    # Hard exit after an overwrite moved the old file, before installation.
+    program = """
+import os, sys
+from pathlib import Path
+from doc2md import export
+out = Path(sys.argv[1])
+stage = export._Stage.create(out)
+with export.destination_lock(out):
+    export._back_up(stage, out / "note.md")
+    built = stage / "set"
+    built.mkdir()
+    for name in ("keep", "remove"):
+        path = built / name
+        stage.keep(path, export._write_stage(path, "synthetic"))
+    (built / "keep").write_bytes(b"edited")
+    (built / "unknown").write_bytes(b"unknown")
+    os._exit(9)
+"""
+    (tmp_path / "note.md").write_bytes(b"previous")
+    child = subprocess.run([sys.executable, "-c", program, str(tmp_path)], timeout=30)
+    assert child.returncode == 9
+    stage, = export.recover(tmp_path)
+    assert (stage / "set/keep").read_bytes() == b"edited"
+    assert (stage / "set/unknown").read_bytes() == b"unknown"
+    assert not (stage / "set/remove").exists()
+    export.publish_output(tmp_path / "note.txt", tmp_path / "note.md", "new\n")
+    assert (tmp_path / "note.md").read_bytes() == b"new\n"
+    backup, = (tmp_path / export.REPLACED_FOLDER).iterdir()
+    assert backup.read_bytes() == b"previous"
+
+
+def test_worker_death_releases_both_slots(tmp_path):
+    program = """
+from doc2md.engine.slots import SlotPool
+import sys
+pool = SlotPool(sys.argv[1], 1, docling_folder=sys.argv[2], docling_count=1)
+held = pool.acquire(docling=True)
+print("held", flush=True)
+sys.stdin.read()
+"""
+    pages, docling = tmp_path / "page-slots", tmp_path / "docling-slots"
+    pool = SlotPool(pages, 1, docling_folder=docling, docling_count=1)
+    with subprocess.Popen([sys.executable, "-c", program, str(pages), str(docling)],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+        assert child.stdout.readline().strip() == b"held"
+        assert pool.acquire(cancelled=lambda: True) is None
+        assert pool.acquire(cancelled=lambda: True, docling=True) is None
+        child.kill()
+    held = pool.acquire(cancelled=lambda: True, docling=True)
+    assert held is not None
+    pool.release(held)
+
+
+windows = pytest.mark.skipif(not fs.WINDOWS, reason="Windows handle, ACL and namespace semantics")
+
+
+@windows
+def test_junction_and_roots(tmp_path, monkeypatch):
+    a, b, outside = (tmp_path / name for name in ("a", "b", "outside"))
+    for folder in (a, b, outside):
+        folder.mkdir()
+    (outside / "note.txt").write_text("outside")
+    subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(a / "junction"), str(outside)], check=True)
+    private = private_dir(tmp_path / "private")
+    monkeypatch.setenv("DOC2MD_ALLOWED_ROOTS", f"{a};{b}")
+    policy = PathPolicy(private, Limits())
+    assert len(policy.roots) == 2
+    assert policy.check(str(b).upper(), directory=True) == b
+    with pytest.raises(PathDenied):
+        policy.check("junction/note.txt")
+    with pytest.raises(OSError):
+        fs.open(a / "junction" / "bad.txt", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    assert not (outside / "bad.txt").exists()
+    for name in ("CON.txt", "note.md:stream", "x.", "x "):
+        with pytest.raises(PathDenied):
+            policy.check(name, write=True)
+    for broad in (Path.home(), tmp_path.anchor):
+        monkeypatch.setenv("DOC2MD_ALLOWED_ROOTS", str(broad))
+        with pytest.raises(PathDenied):
+            PathPolicy(private, Limits())
+
+
+@windows
+def test_windows_paths(tmp_path, monkeypatch):
+    from doc2md import config, models
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert config._default_data_dir() == tmp_path / "Doc-2-Markdown"
+    assert models.platform_models_dir() == config._default_data_dir() / "models/docling"
+    assert fs._extended(Path(r"\\server\share\records")) == r"\\?\UNC\server\share\records"
+    folder = tmp_path / ("x" * 100) / ("y" * 100) / ("z" * 80)
+    fs.makedirs(folder)
+    ref = fs.open(folder, fs.DIRECTORY)
+    try:
+        fs.close(fs.open("a", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=ref))
+        assert fs.listdir(ref) == ["a"]
+    finally:
+        fs.close(ref)
+
+
+@windows
+def test_exclusive_reader(tmp_path):
+    import doc2md
+    import win32file
+    path = tmp_path / "source.txt"
+    path.write_text("synthetic")
+    handle = win32file.CreateFile(str(path), win32file.GENERIC_READ, 0, None, win32file.OPEN_EXISTING, 0, None)
+    try:
+        with pytest.raises(doc2md.SourceUnreadable):
+            doc2md.convert(path)
+        with pytest.raises(PermissionError, match="in use"):
+            fs.rename_noreplace(path, tmp_path / "new.txt")
+    finally:
+        handle.Close()
+    assert path.read_text() == "synthetic"

@@ -3,9 +3,40 @@
 [![Python 3.11–3.13](https://img.shields.io/badge/python-3.11%E2%80%933.13-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**Version 3.3.0a2 · Internal firm use only.** Convert PDF, DOCX, TIFF (multi-page), JPG, PNG, TXT, MSG, EML, EPUB and MOBI documents to Markdown on this Mac. Nothing ever leaves your computer.
+**Version 3.4.0a1 · Internal firm use only.** Convert PDF, DOCX, TIFF (multi-page), JPG, PNG, TXT, MSG, EML, EPUB and MOBI documents to Markdown locally on macOS or Windows 11.
 
-## Getting started (for attorneys, paralegals & staff)
+## Windows 11 preview
+
+From a checkout, install 64-bit Python 3.12 and Tesseract OCR with English and orientation data. Add the Tesseract installation folder to PATH. In PowerShell run
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python -m pip install -e ".[web]"
+tesseract --version
+.\.venv\Scripts\doc2md models download
+.\.venv\Scripts\doc2md app --browser
+```
+
+The model download is a one-time network operation for public weights. For offline setup use the verified model bundle described below. Run `doc2md convert`, `batch`, or `doc2md-mcp.exe` from the same Scripts folder. **Show in Explorer** selects a verified output. The installer, WebView2 launcher and built-in Windows OCR evaluation are outside this preview.
+
+Data defaults to `%LOCALAPPDATA%\Doc-2-Markdown` and models to its `models\docling` subfolder. The independent overrides are `DOC2MD_DATA_DIR` and `DOC2MD_MODELS_DIR`. Keep private storage on local NTFS. Use a new directory so the app can create an owner-only ACL. Use trusted local inputs and outputs. Windows directory pins block renaming, reparse points including junctions are refused, and publishing uses a non-replacing rename. Close editors holding an output open if Windows refuses a move. Existing backups stay in place. Windows flushes checkpoint files before rename but lacks the POSIX directory fsync used here. Crash recovery tests cover process termination, not power loss.
+
+Drive-qualified and UNC paths are supported where the filesystem provides ACLs, final-path checks and locking. Remote shares can transfer data off the machine and have not been qualified for firm use. Avoid sync folders and cloud placeholders. Extended-length paths are used for Win32 file operations. For long paths throughout Python and third-party readers, enable Win32 long paths on the workstation. Device names, alternate data streams, trailing dots and trailing spaces are refused.
+
+For Claude Desktop on Windows, edit `%APPDATA%\Claude\claude_desktop_config.json` with your actual absolute paths. Separate Windows roots with a semicolon. For example
+
+```json
+{
+  "mcpServers": {
+    "doc2md": {
+      "command": "C:\\Tools\\Doc-2-Markdown\\.venv\\Scripts\\doc2md-mcp.exe",
+      "env": { "DOC2MD_ALLOWED_ROOTS": "C:\\Demo\\Inputs;C:\\Demo\\Outputs", "DOC2MD_WRITE_ROOTS": "C:\\Demo\\Outputs" }
+    }
+  }
+}
+```
+
+## Getting started on macOS (for attorneys, paralegals & staff)
 
 No terminal knowledge is required. Everything runs locally on your Mac with zero cloud uploads.
 
@@ -125,7 +156,7 @@ Direct launches store settings, logs and jobs in the source directory unless `DO
 
 **Internal firm use only. Use synthetic files with cloud-backed clients.** A stdio connection keeps the server on this machine. The calling host can still forward tool results, images, file paths, and conversation history to its model or logs. Client records require a verified offline host and model, local unsynced storage, and outbound network controls. Never point the examples below at real matters on a hosted agent.
 
-Install with `uv tool install --python 3.12 .` from the checkout. Run `command -v doc2md-mcp` to find the executable. Install Tesseract for scans and make sure the host's PATH includes it. The server uses the [official Python SDK](https://github.com/modelcontextprotocol/python-sdk/tree/v2.4.1) over stdio. It opens no listening port. This version requires POSIX directory descriptors and was tested on macOS. Create a local folder for synthetic testing with `mkdir -p "$HOME/Doc2mdDemo"`. Replace the example paths with absolute paths on your machine.
+Install with `uv tool install --python 3.12 .` from the checkout. Run `command -v doc2md-mcp` to find the executable. Install Tesseract for scans and make sure the host's PATH includes it. The server uses the [official Python SDK](https://github.com/modelcontextprotocol/python-sdk/tree/v2.4.1) over stdio. It opens no listening port. See the Windows 11 preview above for PowerShell and Claude Desktop setup. Create a local folder for synthetic testing with `mkdir -p "$HOME/Doc2mdDemo"`. Replace the example paths with absolute paths on your machine.
 
 ### Client setup
 
@@ -169,7 +200,7 @@ env = { DOC2MD_ALLOWED_ROOTS = "/Users/me/Doc2mdDemo", DOC2MD_ALLOW_CLOUD = "0" 
 
 | Environment variable | Default and effect |
 | --- | --- |
-| `DOC2MD_ALLOWED_ROOTS` | Required for file tools. List existing absolute folders separated by `:` on macOS. Relative paths use the first effective root. |
+| `DOC2MD_ALLOWED_ROOTS` | Required for file tools. List existing absolute folders separated by `:` on macOS or `;` on Windows. Relative paths use the first effective root. |
 | `DOC2MD_WRITE_ROOTS` | Defaults to allowed roots. Can restrict exports further. An empty value disables exports. |
 | `DOC2MD_DATA_DIR` | Uses the application data directory described above. Prefer a private, local folder outside the allowed roots and any repository. |
 | `DOC2MD_MAX_WORKERS` | Half the CPU count, at least one and at most four by default, per server. |

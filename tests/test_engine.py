@@ -8,8 +8,6 @@ import json
 import os
 import random
 import re
-import signal
-import stat
 import subprocess
 import sys
 import threading
@@ -19,6 +17,8 @@ from pathlib import Path
 import psutil
 import pymupdf
 import pytest
+
+from tests.private_access import private_mode
 
 import doc2md
 import pdf_to_markdown as core
@@ -181,15 +181,15 @@ def test_cli_resume_after_sigkill_gives_the_same_output(tmp_path):
     deadline = time.monotonic() + 60
     while len(list(pages.glob("*/w*.json"))) < 3 and time.monotonic() < deadline:
         time.sleep(.01)
-    proc.send_signal(signal.SIGKILL)
+    proc.kill()
     proc.wait()
     assert not (tmp_path / "out.md").exists()
     run, = [p for p in pages.iterdir() if p.is_dir()]
     # Plaintext checkpoints are private: 0700 folders and 0600 files.
     for folder in (data / "checkpoints", pages, run):
-        assert stat.S_IMODE(folder.stat().st_mode) == 0o700, folder
+        assert private_mode(folder) == 0o700, folder
     files = [p for p in run.iterdir() if p.name != ".lock"]
-    assert files and all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in files)
+    assert files and all(private_mode(p) == 0o600 for p in files)
     saved = len(list(run.glob("w*.json")))
 
     resumed = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
@@ -255,7 +255,7 @@ def test_checkpoint_retention_purge_and_live_lock(tmp_path):
     store = PageCheckpointStore(root, retention_days=1)
     assert store.sweep() == 1  # only the idle expired run
     assert not store.exists("a" * 64) and store.exists("b" * 64) and store.exists("c" * 64)
-    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+    assert private_mode(root) == 0o700
     assert store.purge() == 1 and store.exists("b" * 64)
     holder.close()
     assert store.purge() == 1 and not list(store.keys())
@@ -266,10 +266,18 @@ def test_checkpoints_refuse_foreign_or_shared_files(tmp_path):
     run = store.open("d" * 64)
     run.write_json("manifest.json", {"page_count": 2})
     target = tmp_path / "pages" / ("d" * 64) / "manifest.json"
-    assert stat.S_IMODE(target.stat().st_mode) == 0o600
-    target.chmod(0o644)
-    assert run.read_json("manifest.json") is None
-    target.chmod(0o600)
+    assert private_mode(target) == 0o600
+    if os.name == "nt":
+        import win32security as ws
+        sd = ws.GetFileSecurity(str(target), ws.DACL_SECURITY_INFORMATION)
+        shared = ws.GetFileSecurity(str(tmp_path), ws.DACL_SECURITY_INFORMATION)
+        ws.SetFileSecurity(str(target), ws.DACL_SECURITY_INFORMATION, shared)
+        assert run.read_json("manifest.json") is None
+        ws.SetFileSecurity(str(target), ws.DACL_SECURITY_INFORMATION, sd)
+    else:
+        target.chmod(0o644)
+        assert run.read_json("manifest.json") is None
+        target.chmod(0o600)
     os.link(target, tmp_path / "extra")
     assert run.read_json("manifest.json") is None
     run.discard()
@@ -409,6 +417,11 @@ def test_discard_never_deletes_a_second_conversions_windows(tmp_path, monkeypatc
     run.discard()
     assert not store.exists(key)
     ghost = store.open(key)
+    if os.name == "nt":
+        assert not store_module._remove_tree(store._pin(), key)  # held directory blocks removal
+        ghost.close()
+        assert store_module._remove_tree(store._pin(), key)
+        return
     store_module._remove_tree(store._pin(), key)
     with pytest.raises(store_module.StaleCheckpoint):
         ghost.lock(wait=False)
@@ -506,13 +519,13 @@ def test_page_worker_ocr_temporaries_never_reach_the_system_temp_folder(tmp_path
         seen.update(p.name for p in system.rglob("*"))
         time.sleep(.01)
     scratch = list(pages.glob(".scratch-*"))
-    proc.send_signal(signal.SIGKILL)   # killed mid-OCR: no cleanup runs
+    proc.kill()   # killed mid-OCR: no cleanup runs
     proc.wait()
     seen.update(p.name for p in system.rglob("*"))
     # Only the CLI's private source copy (a 0700 doc2md-* folder, as in 3.0) uses the
     # system temp folder; every OCR temporary goes to the private scratch folder.
     assert not [name for name in seen if not (name.startswith("doc2md-") or name == "scans.pdf")], seen
-    assert len(scratch) == 1 and stat.S_IMODE(scratch[0].stat().st_mode) == 0o700
+    assert len(scratch) == 1 and private_mode(scratch[0]) == 0o700
     time.sleep(1)   # let the orphaned workers notice and exit
     done = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300)
     assert done.returncode == 0, done.stderr

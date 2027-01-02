@@ -12,9 +12,10 @@ import logging
 import os
 import shutil
 import stat
-import tempfile
 import time
 from pathlib import Path
+
+from . import _safe_files as fs
 from typing import Callable, Optional
 
 from . import _clone
@@ -33,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 IMAGE_EXTENSIONS = (".tif", ".tiff", ".jpg", ".jpeg", ".png")
 SUPPORTED_EXTENSIONS = (".pdf", ".docx", ".txt", ".msg", ".eml", ".epub", ".mobi") + IMAGE_EXTENSIONS
-_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_NOFOLLOW = fs.NOFOLLOW
 _METHODS = {".docx": "python-docx", ".txt": "text", ".msg": "extract-msg", ".eml": "email",
             ".epub": "ebooklib", ".mobi": "mobi"}
 
@@ -51,8 +52,8 @@ class _Fingerprint:
         digest, size, sink = hashlib.sha256(), 0, None
         self.cloned = False
         try:
-            with open(path, "rb") as stream:
-                before = os.fstat(stream.fileno())
+            with fs.read_source(path) as stream:
+                before = fs.fstat(stream.fileno())
                 if copy_to is not None:
                     if not stat.S_ISREG(before.st_mode):
                         raise DocumentNotFound(f"Not a file: {path}")
@@ -63,15 +64,15 @@ class _Fingerprint:
                         self.cloned = True
                         stream = open(copy_to, "rb")
                         try:
-                            os.fchmod(stream.fileno(), 0o400)
-                            before = os.fstat(stream.fileno())
+                            fs.fchmod(stream.fileno(), 0o400)
+                            before = fs.fstat(stream.fileno())
                             for block in iter(lambda: stream.read(1 << 20), b""):
                                 digest.update(block)
                                 size += len(block)
                         finally:
                             stream.close()
                     else:
-                        sink = os.fdopen(os.open(copy_to, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW,
+                        sink = os.fdopen(fs.open(copy_to, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW,
                                                  0o600), "wb")
                 if not self.cloned:
                     for block in iter(lambda: stream.read(1 << 20), b""):
@@ -81,8 +82,8 @@ class _Fingerprint:
                             sink.write(block)
                 if sink is not None:
                     sink.flush()
-                    os.fchmod(sink.fileno(), 0o400)
-                    before = os.fstat(sink.fileno())
+                    fs.fchmod(sink.fileno(), 0o400)
+                    before = fs.fstat(sink.fileno())
         except FileNotFoundError as error:
             raise DocumentNotFound(f"File not found: {path}") from error
         except IsADirectoryError as error:
@@ -93,6 +94,9 @@ class _Fingerprint:
             if sink is not None:
                 sink.close()
         self.sha256, self.size = digest.hexdigest(), size
+        if fs.WINDOWS and copy_to is not None:
+            # NTFS updates last-write time when the write handle closes.
+            before = os.stat(copy_to)
         self.signature = self._signature(before)
 
     @staticmethod
@@ -115,10 +119,12 @@ def _private_copy(path: Path):
     """Read ``path`` once into a private 0700 temporary folder (same file
     name, so the output is unchanged) and yield ``(copy, fingerprint)``. The
     folder is removed afterwards, whatever happens."""
-    folder = Path(tempfile.mkdtemp(prefix="doc2md-"))
+    folder = Path(fs.mkdtemp(prefix="doc2md-"))
     try:
         copy = folder / path.name
-        yield copy, _Fingerprint(path, copy_to=copy)
+        fingerprint = _Fingerprint(path, copy_to=copy)
+        with fs.protect_copy(copy):
+            yield copy, fingerprint
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
@@ -131,6 +137,7 @@ def _source_info(path: Path, fingerprint: _Fingerprint, page_count=None) -> Sour
 def _check_source(path) -> Path:
     path = Path(path)
     try:
+        fs.validate(path, missing=True)
         exists, is_file = path.exists(), path.is_file()
     except OSError as error:
         raise SourceUnreadable(f"Cannot read {path.name}") from error

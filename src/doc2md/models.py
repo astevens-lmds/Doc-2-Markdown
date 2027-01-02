@@ -17,6 +17,8 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+from . import _safe_files as fs
 from typing import Callable, Optional
 
 
@@ -90,7 +92,7 @@ DOCLING_MODEL_REVISION = "+".join(f"{spec.name}:{spec.revision[:12]}" for spec i
 MANIFEST_NAME = "doc2md-models.json"
 DOWNLOAD_COMMAND = "doc2md models download"
 OFFLINE_INSTALL_HINT = "doc2md models download --from <folder>"
-_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_NOFOLLOW = fs.NOFOLLOW
 _HF_RESOLVE = "https://huggingface.co/{repo_id}/resolve/{revision}/{path}"
 
 
@@ -119,7 +121,7 @@ def platform_models_dir() -> Path:
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "Doc-2-Markdown" / "models" / "docling"
     if os.name == "nt":
-        return Path(os.environ.get("APPDATA") or Path.home()) / "Doc-2-Markdown" / "models" / "docling"
+        return fs.local_data() / "models" / "docling"
     return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "doc2md" / "models" / "docling"
 
 
@@ -149,7 +151,7 @@ def _check_no_symlink_components(base: Path, rel: Path) -> bool:
             return True
         except OSError:
             return False
-        if stat.S_ISLNK(info.st_mode):
+        if fs.reparse(info) or stat.S_ISLNK(info.st_mode):
             return False
     return True
 
@@ -168,7 +170,7 @@ def _validate_models_root(root: Path, *, allow_missing: bool = False) -> tuple[b
         return False, "missing"
     except OSError as exc:
         return False, f"unreadable ({type(exc).__name__})"
-    if stat.S_ISLNK(info.st_mode):
+    if fs.reparse(info) or stat.S_ISLNK(info.st_mode):
         return False, "models folder must not be a symlink"
     if not stat.S_ISDIR(info.st_mode):
         return False, "models path is not a directory"
@@ -290,14 +292,14 @@ def active_model_revision(target_dir: Optional[Path | str] = None) -> str:
 
 
 def _ensure_private_dirs(path: Path) -> None:
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fs.makedirs(path)
 
 
 def _stage_and_verify(dest: Path, expected: ModelFile, reader: Callable[[Callable[[bytes], None]], None]) -> None:
     """Stream bytes into a private staged file, verify exact size and SHA-256, then rename."""
     _ensure_private_dirs(dest.parent)
     staged = dest.parent / f".tmp-{secrets.token_hex(8)}"
-    fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
+    fd = fs.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
     digest = hashlib.sha256()
     written = 0
     try:
@@ -322,10 +324,10 @@ def _stage_and_verify(dest: Path, expected: ModelFile, reader: Callable[[Callabl
                 f"SHA-256 verification failed for {expected.path}: "
                 f"got {actual_sha}, expected {expected.sha256}"
             )
-        os.replace(staged, dest)
+        fs.replace(staged, dest)
     except BaseException:
         try:
-            os.unlink(staged)
+            fs.unlink(staged)
         except OSError:
             pass
         raise
@@ -349,7 +351,7 @@ def _find_offline_source(raw_source: Path, resolved_root: Path, spec: ModelSpec,
             continue
         except OSError:
             continue
-        if stat.S_ISLNK(info.st_mode):
+        if fs.reparse(info) or stat.S_ISLNK(info.st_mode):
             raise ValueError(f"Refusing symlink in offline model bundle: {candidate}")
         if not stat.S_ISREG(info.st_mode):
             continue
@@ -380,17 +382,17 @@ def _write_manifest(root: Path) -> None:
         },
     }
     staged = root / f".tmp-{secrets.token_hex(8)}"
-    fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
+    fd = fs.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(manifest, stream, indent=2)
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(staged, root / MANIFEST_NAME)
+        fs.replace(staged, root / MANIFEST_NAME)
     except BaseException:
         try:
-            os.unlink(staged)
+            fs.unlink(staged)
         except OSError:
             pass
         raise
@@ -424,7 +426,7 @@ def download_models(
             src_info = os.lstat(raw_source)
         except FileNotFoundError as exc:
             raise ValueError(f"Offline model folder not found: {raw_source}") from exc
-        if stat.S_ISLNK(src_info.st_mode):
+        if fs.reparse(src_info) or stat.S_ISLNK(src_info.st_mode):
             raise ValueError(f"Offline model folder must not be a symlink: {raw_source}")
         if not stat.S_ISDIR(src_info.st_mode):
             raise ValueError(f"Offline model folder is not a directory: {raw_source}")
@@ -456,9 +458,9 @@ def download_models(
                     progress(f"Installing offline {spec.name}/{mf.path} ({mf.size:,} bytes)...")
 
                 def copy_from_disk(write_chunk, _src=src):
-                    fd = os.open(_src, os.O_RDONLY | _NOFOLLOW)
+                    fd = fs.open(_src, os.O_RDONLY | _NOFOLLOW)
                     try:
-                        info = os.fstat(fd)
+                        info = fs.fstat(fd)
                         if not stat.S_ISREG(info.st_mode):
                             raise ValueError(f"Offline model source is not a regular file: {_src}")
                         with os.fdopen(fd, "rb") as inp:
@@ -467,7 +469,7 @@ def download_models(
                                 write_chunk(block)
                     finally:
                         if fd >= 0:
-                            os.close(fd)
+                            fs.close(fd)
 
                 _stage_and_verify(dest, mf, copy_from_disk)
             else:

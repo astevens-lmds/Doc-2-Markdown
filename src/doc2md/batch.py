@@ -40,6 +40,8 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from . import _safe_files as fs
+
 from ._paths import identity, is_appledouble, is_within
 from .api import SUPPORTED_EXTENSIONS as _SUPPORTED, convert
 from .errors import Doc2MdError
@@ -69,6 +71,23 @@ def find_convertible_files(directory: str, extensions: list = None, recursive: b
 
     if not root.is_dir():
         return []
+
+    if fs.WINDOWS:
+        files = []
+        base = fs.open(root, fs.DIRECTORY)
+        try:
+            for rel, dirs, names, parent in fs.fwalk(".", dir_fd=base):
+                if not recursive:
+                    dirs.clear()
+                for name in names:
+                    if Path(name).suffix.lower() not in exts:
+                        continue
+                    info = fs.stat_at(name, dir_fd=parent)
+                    if stat.S_ISREG(info.st_mode) and not fs.reparse(info) and not is_appledouble(name, parent):
+                        files.append(root / rel / name)
+        finally:
+            fs.close(base)
+        return sorted(files)
 
     candidates = root.rglob('*') if recursive else root.iterdir()
     # macOS ._name metadata companions (exFAT/SMB volumes) are not documents.
@@ -118,7 +137,10 @@ def convert_file(input_path: str, output_dir: str = None, output_format: str = '
 
         # Determine output path
         out_dir = Path(output_dir) if output_dir else input_path.parent / "markdown"
-        out_dir.mkdir(parents=True, exist_ok=True)
+        if fs.WINDOWS:
+            fs.makedirs(out_dir)
+        else:
+            out_dir.mkdir(parents=True, exist_ok=True)
 
         out_path = out_dir / (input_path.stem + OUTPUT_SUFFIX[output_format])
         if expected is _UNCHECKED:
@@ -177,14 +199,14 @@ def partial_path(target):
 
 
 MANIFEST = ".doc2md-exports.json"
-_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_NOFOLLOW = fs.NOFOLLOW
 
 
 def _sha256(path, *, dir_fd=None):
     """SHA-256 of a regular file, never read through a link."""
-    fd = os.open(path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd)
+    fd = fs.open(path, os.O_RDONLY | _NOFOLLOW | fs.NONBLOCK, dir_fd=dir_fd)
     with os.fdopen(fd, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        if not stat.S_ISREG(fs.fstat(stream.fileno()).st_mode):
             raise OSError("not a regular file")
         digest = hashlib.sha256()
         for block in iter(lambda: stream.read(1 << 20), b""):
@@ -199,12 +221,12 @@ def read_manifest(folder, *, dir_fd=None) -> dict:
     linked or malformed manifest vouches for nothing.
     """
     try:
-        fd = os.open(Path(folder) / MANIFEST, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd)
+        fd = fs.open(Path(folder) / MANIFEST, os.O_RDONLY | _NOFOLLOW | fs.NONBLOCK, dir_fd=dir_fd)
     except OSError:
         return {}
     try:
         with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
+            info = fs.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 return {}
             data = json.loads(stream.read(16 << 20))
@@ -226,6 +248,7 @@ def record_exports(output_root, published) -> None:
     if not published:
         return
     output_root = Path(output_root)
+    fs.validate(output_root)
     prior = read_manifest(output_root)
     if os.path.lexists(output_root / MANIFEST) and not prior:
         raise FileExistsError("Unrecognized export manifest")
@@ -236,10 +259,10 @@ def record_exports(output_root, published) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(payload)
-        os.replace(staged, output_root / MANIFEST)
+        fs.replace(staged, output_root / MANIFEST)
     except BaseException:
         try:
-            os.unlink(staged)
+            fs.unlink(staged)
         except OSError:
             pass
         raise

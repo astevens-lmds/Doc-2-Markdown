@@ -4,6 +4,7 @@ must not take ``._record.pdf`` as input (it failed and made the batch exit 1).
 Synthetic files only."""
 import os
 
+import pytest
 import pymupdf
 
 from doc2md import cli
@@ -54,6 +55,7 @@ def test_mcp_folder_plan_leaves_out_appledouble_companions(tmp_path, monkeypatch
     assert sorted(os.path.basename(i["source"]) for i in spec["items"]) == ["._named.pdf", "record.pdf"]
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="NTFS has no FIFO directory entries")
 def test_a_fifo_named_like_a_companion_never_blocks(tmp_path):
     fifo = tmp_path / "._waiting.pdf"
     os.mkfifo(fifo)

@@ -30,7 +30,7 @@ from doc2md import export
 from doc2md.export import publish_output, publish_volumes, verify_volume_set
 
 ROOT = Path(__file__).resolve().parents[1]
-FORK = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+FORK = pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork fault injection. Windows uses test_crashed_stage_and_backup and native rename only.")
 
 
 def note_pdf(path, pages, word):
@@ -306,6 +306,7 @@ SINGLE_WRITE_KILL = textwrap.dedent("""
 """)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX placeholder fallback only. Windows always uses exclusive rename.")
 def test_exfat_copy_never_writes_bytes_under_the_final_name(tmp_path):
     """Review 3, blocker 2 as reproduced: on exFAT the fallback copied into note.md, a kill left
     a 65,536-byte file, and the next publish deleted the saved original."""
@@ -384,7 +385,8 @@ def test_a_refused_install_leaves_the_previous_export_in_the_backup_folder(tmp_p
     source.write_text("x")
     record = export.ExportRecord()
     publish_output(source, out / "record.vol01.md", "my synthetic export\n" * 100, record=record)
-    monkeypatch.setattr(export, "_rename_noreplace", lambda s, t: False)   # exFAT
+    if os.name != "nt":
+        monkeypatch.setattr(export, "_rename_noreplace", lambda s, t: False)   # exFAT
     real_install = export._install
 
     def occupied(stage, src, target, directory=False):
@@ -434,6 +436,9 @@ def test_edit_through_an_open_descriptor_after_any_check_is_kept(tmp_path, monke
             replaced = True
         except FileExistsError:
             replaced = False
+        except PermissionError:
+            assert os.name == "nt"  # editor denied delete sharing
+            replaced = False
         monkeypatch.setattr(export.hashlib, "file_digest", real_digest)
         editor.close()
         if seen[0] < k:
@@ -442,7 +447,7 @@ def test_edit_through_an_open_descriptor_after_any_check_is_kept(tmp_path, monke
         assert "synthetic original\nMY EDIT\n" in texts.values(), (k, texts)   # never lost
         if replaced:
             moved.append((out, proof, inode))
-    assert k > 2 and moved   # the check under the lock was reached, and an overwrite went through
+    assert k > 2 and (moved or os.name == "nt")   # the check under the lock was reached, and an overwrite went through
     for out, proof, inode in moved:
         assert (out / "note.md").read_text() == "synthetic replacement\n"
         assert proof.backup.stat().st_ino == inode and "MY EDIT" in proof.backup.read_text()
@@ -701,6 +706,8 @@ def test_publish_lock_from_a_dead_process_is_broken_and_a_foreign_one_is_not(tmp
 
 
 def _plant(path, kind, tmp_path):
+    if os.name == "nt" and kind in ("fifo", "socket"):
+        pytest.skip("POSIX special file. NTFS reparse cases run separately.")
     if kind == "fifo":
         try:
             os.mkfifo(path)
@@ -769,7 +776,10 @@ def test_publish_lock_holds_where_flock_is_unavailable(tmp_path, monkeypatch):
     record still serialize publishers, and a live owner's lock is never broken."""
     def no_flock(fd, op):
         raise OSError(errno.ENOTSUP, "flock unsupported")
-    monkeypatch.setattr(export.fcntl, "flock", no_flock)
+    if os.name == "nt":
+        monkeypatch.setattr(export.fs, "lock", lambda *a, **kw: no_flock(None, None))
+    else:
+        monkeypatch.setattr(export.fcntl, "flock", no_flock)
     out = tmp_path / "out"
     out.mkdir()
     order = []
@@ -799,6 +809,7 @@ def test_publish_lock_holds_where_flock_is_unavailable(tmp_path, monkeypatch):
     assert (out / "b.md").exists()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows never creates POSIX fallback placeholders")
 def test_placeholder_is_removed_only_while_it_is_ours_and_empty(tmp_path, monkeypatch):
     """exFAT fallback: the name is claimed with an O_EXCL zero-byte placeholder, recorded in the
     journal. Something written into it meanwhile is never replaced or removed."""

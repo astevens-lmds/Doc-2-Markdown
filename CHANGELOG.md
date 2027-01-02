@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.4.0a1] - 2027-01-02 — Windows 11 core preview
+
+- Added Windows 11 support for conversion, batch, CLI, browser UI and MCP stdio. Windows uses local Tesseract CLI for OCR, per-user LocalAppData storage and Show in Explorer.
+- Added shared file operations with Windows handle checks, reparse-point rejection, private ACLs, exclusive publication and process-released locks.
+- Added synthetic Python and frontend CI on Windows and macOS. The Windows installer and double-click launcher are planned separately.
+
 ## [3.3.0a2] - 2027-01-01 — Single-page re-run
 
 - **Rebuilt single-page re-run with out-of-band byte-offset page maps (`RERUN_ENABLED = True`).**

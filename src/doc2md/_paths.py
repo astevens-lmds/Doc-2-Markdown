@@ -10,6 +10,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from . import _safe_files as fs
+
 
 APPLEDOUBLE_MAGIC = b"\x00\x05\x16\x07"
 
@@ -25,12 +27,12 @@ def is_appledouble(name, dir_fd=None):
         return False
     try:
         # O_NONBLOCK: opening a FIFO named ._x.pdf must never wait for a writer.
-        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+        fd = fs.open(name, os.O_RDONLY | fs.NONBLOCK | fs.NOFOLLOW, dir_fd=dir_fd)
     except OSError:
         return False
     try:
         import stat as _stat
-        info = os.fstat(fd)
+        info = fs.fstat(fd)
         # Checked on the open descriptor: a link added after any earlier path check
         # still stops the read.
         if not _stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -39,7 +41,7 @@ def is_appledouble(name, dir_fd=None):
     except OSError:
         return False
     finally:
-        os.close(fd)
+        fs.close(fd)
 
 
 def identity(path):

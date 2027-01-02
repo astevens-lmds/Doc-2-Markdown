@@ -17,17 +17,19 @@ import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
+
+from . import _safe_files as fs
 from urllib.parse import urlsplit, urlunsplit
 
 
 def _default_data_dir():
+    if fs.WINDOWS:
+        return fs.local_data()
     checkout = Path(__file__).resolve().parents[2]
     if (checkout / "pdf_to_markdown.py").is_file():
         return checkout
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "Doc-2-Markdown"
-    if os.name == "nt":
-        return Path(os.environ.get("APPDATA") or Path.home()) / "Doc-2-Markdown"
     return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "doc2md"
 
 
@@ -47,8 +49,8 @@ LOGS_DIR = DATA_DIR / "logs"
 def ensure_data_dir(folder=None):
     """Create a data folder on first write (never at import or conversion)."""
     folder = Path(folder or DATA_DIR)
-    if not folder.is_dir():
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if fs.WINDOWS or not folder.is_dir():
+        fs.makedirs(folder)
     return folder
 
 def setup_java_environment(config):
@@ -179,7 +181,7 @@ def save_config(config):
         staged = Path(stage) / CONFIG_FILE.name
         staged.write_text(json.dumps(config, indent=4), encoding="utf-8")
         staged.chmod(0o600)
-        os.replace(staged, CONFIG_FILE)
+        fs.replace(staged, CONFIG_FILE)
 
 
 def load_usage():

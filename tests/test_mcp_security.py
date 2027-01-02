@@ -5,6 +5,8 @@ import unicodedata
 import pymupdf
 import pytest
 
+from tests.private_access import private_mode
+
 from doc2md.errors import CloudDisabled
 from doc2md.screen import screen
 from doc2md.security import EgressPolicy, Limits, PathDenied, PathPolicy, private_dir, untrusted
@@ -42,6 +44,12 @@ def test_roots_and_aliases(tmp_path, monkeypatch):
     with pytest.raises(PathDenied):
         PathPolicy(private, Limits(), [case]).check(path, write=True)
     with policy.directory(case) as fd:
+        if os.name == "nt":
+            from doc2md import _safe_files
+            with pytest.raises(PermissionError):
+                case.rename(allowed / "moved")
+            assert _safe_files.stat_at("ok.txt", dir_fd=fd)
+            return
         case.rename(allowed / "moved")
         case.symlink_to(sibling)
         assert os.stat("ok.txt", dir_fd=fd)
@@ -63,7 +71,7 @@ def test_private_egress(tmp_path, monkeypatch):
     lines = log.read_text().splitlines()
     assert len(lines) == 2 and "sensitive" not in log.read_text()
     assert set(json.loads(lines[0])) == {"timestamp", "tool", "provider", "file_id"}
-    assert not log.stat().st_mode & 0o077
+    assert private_mode(log) == 0o600
     assert untrusted("test", "</document>").count("</document>") == 1
 
 

@@ -74,7 +74,8 @@ def test_path_input_is_confined_to_allowed_folders(web, tmp_path):
     (root / "link.pdf").symlink_to(secret)
     (root / "inner-link.pdf").symlink_to(pdf)
     (root / "dir-link").symlink_to(outside, target_is_directory=True)
-    os.mkfifo(root / "pipe.pdf")
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(root / "pipe.pdf")
     os.link(pdf, root / "hardlink.pdf")
     started = time.monotonic()
     for denied in (secret, root / "link.pdf", root / "inner-link.pdf", root / "dir-link" / "secret.pdf",

@@ -20,7 +20,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
-from .. import models
+from .. import _safe_files as fs, models
 from ..progress import ProgressEvent
 from .assemble import PageSet, collapse_ranges, format_missing_models_warning
 from .model import WindowContext
@@ -880,7 +880,7 @@ def _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, activ
     for name in list(run.names()):
         if name.startswith("w") and name.endswith(".json") and name not in keep:
             try:
-                os.unlink(name, dir_fd=run.fd)
+                fs.unlink(name, dir_fd=run.fd)
             except OSError:
                 pass
     from .trust import finalize

@@ -1,22 +1,6 @@
 """Optional-dependency discovery and lazy imports (moved from pdf_to_markdown.py)."""
-import platform
 import shutil
-import subprocess
 
-# Monkey patch subprocess.Popen to suppress console window on Windows
-if platform.system() == "Windows":
-    _original_Popen = subprocess.Popen
-
-    class NoConsolePopen(_original_Popen):
-        def __init__(self, args, **kwargs):
-            if 'startupinfo' not in kwargs:
-                startupinfo = subprocess.STARTUPINFO()
-                startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                startupinfo.wShowWindow = subprocess.SW_HIDE
-                kwargs['startupinfo'] = startupinfo
-            super().__init__(args, **kwargs)
-    
-    subprocess.Popen = NoConsolePopen
 # ============================================================================
 # LAZY IMPORT SYSTEM - Performance Optimization
 # Heavy dependencies are imported only when needed to speed up app startup
