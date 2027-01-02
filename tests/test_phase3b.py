@@ -1017,7 +1017,10 @@ def test_n1_cross_process_batch_and_convert_share_docling_slots(tmp_path):
 
     # sitecustomize patches models_ready=True and DoclingEngine.run_window in every process
     # (parent + spawned page workers) to measure true cross-process concurrent Docling holders.
-    events_log = tmp_path / "events.jsonl"
+    # Concurrent appenders can race at EOF on Windows. Give each observed
+    # window an exclusive record, separate from its live occupancy marker.
+    events_dir = tmp_path / "events"
+    events_dir.mkdir()
     (probe_dir / "sitecustomize.py").write_text(f"""
 import json, os, threading, time
 from pathlib import Path
@@ -1026,7 +1029,7 @@ from doc2md.engine import docling_engine
 from doc2md.engine.model import PageResult, WindowOutput
 
 ACTIVE = Path({str(active_dir)!r})
-EVENTS = Path({str(events_log)!r})
+EVENTS = Path({str(events_dir)!r})
 models.models_ready = lambda *a, **kw: True
 models.active_model_revision = lambda *a, **kw: "test-rev"
 
@@ -1035,7 +1038,7 @@ def fake_run_window(self, ctx, pages, check_cancel, page_done):
     marker.write_text("1")
     try:
         peak = len(list(ACTIVE.iterdir()))
-        with open(EVENTS, "a") as f:
+        with open(EVENTS / marker.name, "x") as f:
             f.write(json.dumps({{"pid": os.getpid(), "concurrent": peak, "pages": pages}}) + "\\n")
         time.sleep(0.18)
         out = []
@@ -1079,7 +1082,7 @@ docling_engine.DoclingEngine.run_window = fake_run_window
     assert p_conv.returncode == 0, f"convert failed: {out_c}\n{err_c}"
     assert len(list(batch_out.glob("*.md"))) == 4
 
-    records = [json.loads(line) for line in events_log.read_text().splitlines() if line.strip()]
+    records = [json.loads(event.read_text()) for event in events_dir.iterdir()]
     assert len(records) >= 7  # 4 batch files + 3 windows in convert
     assert len({r["pid"] for r in records}) >= 2  # distinct OS processes exercised Docling
     assert max(r["concurrent"] for r in records) <= 2, f"Exceeded docling_count=2: {records}"
