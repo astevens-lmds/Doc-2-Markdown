@@ -1,7 +1,9 @@
 """One-click local app launcher for ``doc2md app``.
 
-Starts the loopback-only Flask server and opens either a native macOS window
-via ``pywebview`` (BSD-3-Clause, WKWebView, local-only) or the default browser.
+Starts the loopback-only Flask server (127.0.0.1) and opens either a native
+window via ``pywebview`` (BSD-3-Clause: WKWebView on macOS, Edge WebView2 on
+Windows) or the default browser when pywebview/WebView2 is unavailable or
+``--browser`` is requested.
 """
 from __future__ import annotations
 
@@ -10,6 +12,10 @@ import os as _os
 _os.environ["ORT_DISABLE_TELEMETRY"] = "1"
 _os.environ["HF_HUB_OFFLINE"] = "1"
 _os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+_os.environ["HF_HUB_DISABLE_UPDATE_CHECK"] = "1"
+_os.environ["TRANSFORMERS_OFFLINE"] = "1"
+_os.environ["DO_NOT_TRACK"] = "1"
+_os.environ["OTEL_SDK_DISABLED"] = "true"
 
 import importlib.util
 import signal
@@ -85,8 +91,48 @@ def _wait_ready(url: str, timeout: float = 20.0) -> bool:
     return False
 
 
+_WEBVIEW2_GUID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+_WEBVIEW2_SUBKEYS = (
+    ("HKLM", rf"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{_WEBVIEW2_GUID}"),
+    ("HKCU", rf"Software\Microsoft\EdgeUpdate\Clients\{_WEBVIEW2_GUID}"),
+    ("HKLM", rf"SOFTWARE\Microsoft\EdgeUpdate\Clients\{_WEBVIEW2_GUID}"),
+)
+
+
 def has_pywebview() -> bool:
     return importlib.util.find_spec("webview") is not None
+
+
+def webview2_version() -> str | None:
+    """Return the installed Microsoft Edge WebView2 Runtime version on Windows, or None."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+    except ImportError:
+        return None
+    hives = {
+        "HKLM": winreg.HKEY_LOCAL_MACHINE,
+        "HKCU": winreg.HKEY_CURRENT_USER,
+    }
+    for hive_name, subkey in _WEBVIEW2_SUBKEYS:
+        try:
+            with winreg.OpenKey(hives[hive_name], subkey) as key:
+                version, _ = winreg.QueryValueEx(key, "pv")
+        except OSError:
+            continue
+        if isinstance(version, str):
+            cleaned = version.strip()
+            if cleaned and cleaned != "0.0.0.0":
+                return cleaned
+    return None
+
+
+def has_webview2() -> bool:
+    """True when Edge WebView2 Runtime is installed on Windows (always True elsewhere)."""
+    if sys.platform != "win32":
+        return True
+    return webview2_version() is not None
 
 
 def run_app(*, port: int | None = None, browser: bool = False, no_open: bool = False) -> int:
@@ -143,19 +189,47 @@ def run_app(*, port: int | None = None, browser: bool = False, no_open: bool = F
 
     try:
         if not no_open and not browser and has_pywebview():
-            import webview
-            # Enable native save dialogs for blob/attachment downloads in WKWebView.
-            # Downloads still go exclusively through the token-protected, digest-verified endpoints.
-            webview.settings["ALLOW_DOWNLOADS"] = True
-            webview.create_window(
-                "Doc-2-Markdown",
-                url,
-                width=1200,
-                height=820,
-                min_size=(860, 620),
-            )
-            webview.start(debug=False)
-            return 0
+            if sys.platform == "win32":
+                if not has_webview2():
+                    print(
+                        "doc2md: Microsoft Edge WebView2 Runtime not found; opening in your default browser.",
+                        file=sys.stderr,
+                    )
+                else:
+                    try:
+                        import webview
+                        # Enable native save dialogs for blob/attachment downloads in Edge WebView2.
+                        # Downloads still go exclusively through the token-protected, digest-verified endpoints.
+                        webview.settings["ALLOW_DOWNLOADS"] = True
+                        webview.create_window(
+                            "Doc-2-Markdown",
+                            url,
+                            width=1200,
+                            height=820,
+                            min_size=(860, 620),
+                        )
+                        webview.start(gui="edgechromium", debug=False)
+                        return 0
+                    except Exception as exc:
+                        print(
+                            f"doc2md: Native Edge WebView2 window unavailable ({type(exc).__name__}); "
+                            "opening in your default browser.",
+                            file=sys.stderr,
+                        )
+            else:
+                import webview
+                # Enable native save dialogs for blob/attachment downloads in WKWebView.
+                # Downloads still go exclusively through the token-protected, digest-verified endpoints.
+                webview.settings["ALLOW_DOWNLOADS"] = True
+                webview.create_window(
+                    "Doc-2-Markdown",
+                    url,
+                    width=1200,
+                    height=820,
+                    min_size=(860, 620),
+                )
+                webview.start(debug=False)
+                return 0
         if not no_open:
             webbrowser.open(url)
         while not stop_event.is_set():

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.4.0a3] - 2027-01-02 — Windows 11 launcher, installer & OCR evaluation
+
+- **Native Edge WebView2 window on Windows (`doc2md app`).** Detects Microsoft Edge WebView2 Runtime via the official registry keys, opens a loopback-only (`127.0.0.1`) native `pywebview` window using `gui="edgechromium"` with `ALLOW_DOWNLOADS=True`, and falls back cleanly to the default browser when WebView2 is absent or fails to initialize. Keeps `doc2md app --browser`. Hardened Show in Explorer for comma-containing paths against MTA worker threads when hosted alongside WebView2.
+- **Windows double-click launcher (`Doc2MD.cmd`, `start_windows.ps1`, `windows/check_prereqs.ps1`).** Creates an isolated Python 3.12 virtual environment on first run (kept outside `%LOCALAPPDATA%\Doc-2-Markdown` so doc2md always creates its own owner-only private data folders), sets all telemetry-off variables (`ORT_DISABLE_TELEMETRY`, `HF_HUB_OFFLINE`, `HF_HUB_DISABLE_TELEMETRY`, `HF_HUB_DISABLE_UPDATE_CHECK`, `TRANSFORMERS_OFFLINE`, `DO_NOT_TRACK`, `OTEL_SDK_DISABLED`), never sets `DOC2MD_ALLOW_CLOUD`, adds standard Tesseract install folders to the process `PATH`, and launches `doc2md app`.
+- **Unsigned per-user Windows 11 installer (`windows/Doc-2-Markdown.iss`, `windows/build_windows_installer.ps1`).** Built with Inno Setup 6 (`PrivilegesRequired=lowest`, no admin rights), staged strictly from a runtime file allowlist. Installs to `%LOCALAPPDATA%\Programs\Doc-2-Markdown` with Start Menu shortcuts, never pre-creates `%LOCALAPPDATA%\Doc-2-Markdown`, checks for Python 3.12, Edge WebView2, and Tesseract with opt-in official Microsoft / UB-Mannheim links (zero silent downloads), offers an opt-in post-install `doc2md models download`, and uninstalls cleanly while preserving user data and exports.
+- **CI installer build & smoke test.** Added a `windows-latest` job that builds the installer artifact (build files only, never converted text) and smoke-tests silent install, private-ACL folder creation, `127.0.0.1` startup, synthetic PDF conversion, and uninstall preservation.
+- **Windows OCR evaluation (`docs/review/windows-ocr-eval.md`, `scripts/eval_windows_ocr.py`).** Evaluated offline `Windows.Media.Ocr` (via `winrt`) against the default Docling + Tesseract pipeline on the synthetic scan, Bates, and lab fixtures under the 16 GB profile.
+- **Documentation.** Added Windows 11 install/first-run instructions, SmartScreen "More info → Run anyway" guidance, IT allow-list notes, and data-folder documentation to `README.md`.
+
 ## [3.4.0a1] - 2027-01-02 — Windows 11 core preview
 
 - Added Windows 11 support for conversion, batch, CLI, browser UI and MCP stdio. Windows uses local Tesseract CLI for OCR, per-user LocalAppData storage and Show in Explorer.

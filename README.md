@@ -3,23 +3,53 @@
 [![Python 3.11–3.13](https://img.shields.io/badge/python-3.11%E2%80%933.13-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**Version 3.4.0a1 · Internal firm use only.** Convert PDF, DOCX, TIFF (multi-page), JPG, PNG, TXT, MSG, EML, EPUB and MOBI documents to Markdown locally on macOS or Windows 11.
+**Version 3.4.0a3 · Internal firm use only.** Convert PDF, DOCX, TIFF (multi-page), JPG, PNG, TXT, MSG, EML, EPUB and MOBI documents to Markdown locally on macOS or Windows 11.
 
-## Windows 11 preview
+## Getting started on Windows 11
 
-From a checkout, install 64-bit Python 3.12 and Tesseract OCR with English and orientation data. Add the Tesseract installation folder to PATH. In PowerShell run
+Target OS: **Windows 11 (64-bit)**. Everything runs strictly on this PC (`127.0.0.1` only) with zero cloud uploads and telemetry disabled.
+
+### 1. Install (per-user, no administrator rights required)
+
+1. Run **`Doc-2-Markdown-3.4.0a3-win64-setup.exe`** (built with Inno Setup 6; installs to `%LOCALAPPDATA%\Programs\Doc-2-Markdown` and adds Start Menu shortcuts).
+2. **Windows Defender SmartScreen (unsigned installer):** Because the installer is currently unsigned, Windows SmartScreen will display *"Windows protected your PC"* on first run. Click **More info**, then click **Run anyway** once.
+3. **IT allow-listing:** Firm IT can verify the accompanying `.sha256` checksum file and allow-list the installer hash or `%LOCALAPPDATA%\Programs\Doc-2-Markdown` in Defender / AppLocker / WDAC policy so staff do not see SmartScreen prompts.
+4. **Local prerequisites check (no silent downloads):** During setup, the installer checks whether **Python 3.12 (64-bit)**, **Microsoft Edge WebView2 Runtime**, and **Tesseract OCR** are present. Nothing is downloaded silently or without your consent. If any prerequisite is missing, the wizard explains why it is used and offers unchecked opt-in boxes to open the official installer pages:
+   - **Microsoft Edge WebView2 Runtime** (optional — displays Doc-2-Markdown in a native Windows window; if skipped, the app opens in your default browser): `https://go.microsoft.com/fwlink/p/?LinkId=2124703`
+   - **UB-Mannheim Tesseract OCR** (local OCR for scanned PDFs; choose English and Orientation/OSD data): `https://github.com/UB-Mannheim/tesseract/wiki`
+   - **Python 3.12 (64-bit)** (required for the isolated local environment): `https://www.python.org/downloads/windows/`
+5. **Optional Docling OCR models:** On the final installer screen you may optionally check *"Download local Docling OCR and table models (~384 MB)"* to run `doc2md models download` (pinned public weights only, verified by SHA-256). Leave it unchecked for completely offline installs and use `doc2md models download --from <folder>` later.
+
+### 2. First run and daily use
+
+- **Start Menu or double-click:** Open **Doc-2-Markdown** from the Start Menu, or double-click **`Doc2MD.cmd`** inside `%LOCALAPPDATA%\Programs\Doc-2-Markdown` (or a source checkout).
+- On first launch, `Doc2MD.cmd` / `start_windows.ps1` creates an isolated Python 3.12 virtual environment (`.venv-3.12` inside the program folder when installed, or `%LOCALAPPDATA%\Doc-2-Markdown-Runtime\.venv-3.12` from a checkout), installs local dependencies, sets all telemetry-off environment variables (`ORT_DISABLE_TELEMETRY=1`, `HF_HUB_OFFLINE=1`, `HF_HUB_DISABLE_TELEMETRY=1`, `HF_HUB_DISABLE_UPDATE_CHECK=1`, `TRANSFORMERS_OFFLINE=1`, `DO_NOT_TRACK=1`, `OTEL_SDK_DISABLED=true`; never sets `DOC2MD_ALLOW_CLOUD`), and starts `doc2md app`.
+- `doc2md app` binds to **`127.0.0.1` only** and opens a native Edge WebView2 window via `pywebview`. If Edge WebView2 Runtime is not installed, it automatically falls back to your default web browser. You can always force browser mode with **`doc2md app --browser`** or Start Menu → **Doc-2-Markdown (Browser Mode)**.
+- **Show in Explorer** selects verified conversion outputs or allowed files in File Explorer (including paths containing commas).
+- **Uninstall:** Use **Settings → Apps → Installed apps → Doc-2-Markdown** or Start Menu → **Uninstall Doc-2-Markdown**. Uninstalling removes only `%LOCALAPPDATA%\Programs\Doc-2-Markdown` (including its `.venv-3.12`) and Start Menu shortcuts — your private data in `%LOCALAPPDATA%\Doc-2-Markdown` and all exported Markdown files stay untouched.
+
+### 3. Where Windows data lives
+
+- **Program files:** `%LOCALAPPDATA%\Programs\Doc-2-Markdown` (removed on uninstall).
+- **Private user data (settings, jobs, logs, checkpoints):** `%LOCALAPPDATA%\Doc-2-Markdown` (override with `DOC2MD_DATA_DIR`).
+- **Local Docling models:** `%LOCALAPPDATA%\Doc-2-Markdown\models\docling` (override independently with `DOC2MD_MODELS_DIR`).
+- **Important ACL rule:** Neither the installer nor the launcher pre-creates `%LOCALAPPDATA%\Doc-2-Markdown` or its subfolders. `doc2md` creates those folders itself on first write with owner-only NTFS permissions and refuses pre-created folders with inherited permissions. Keep private storage on local NTFS.
+
+### 4. Developer / command-line setup on Windows 11
+
+From a checkout, install 64-bit Python 3.12 and Tesseract OCR with English and orientation data. Add the Tesseract installation folder to PATH (or double-click `Doc2MD.cmd`). In PowerShell run
 
 ```powershell
 py -3.12 -m venv .venv
-.\.venv\Scripts\python -m pip install -e ".[web]"
+.\.venv\Scripts\python -m pip install -e ".[app]"
 tesseract --version
 .\.venv\Scripts\doc2md models download
-.\.venv\Scripts\doc2md app --browser
+.\.venv\Scripts\doc2md app           # native Edge WebView2 window (or add --browser)
 ```
 
-The model download is a one-time network operation for public weights. For offline setup use the verified model bundle described below. Run `doc2md convert`, `batch`, or `doc2md-mcp.exe` from the same Scripts folder. **Show in Explorer** selects a verified output. The installer, WebView2 launcher and built-in Windows OCR evaluation are outside this preview.
+The model download is a one-time network operation for public weights. For offline setup use the verified model bundle described below. Run `doc2md convert`, `batch`, or `doc2md-mcp.exe` from the same `Scripts` folder. To build the unsigned installer locally with Inno Setup 6 (`ISCC.exe`), run `.\windows\build_windows_installer.ps1`.
 
-Data defaults to `%LOCALAPPDATA%\Doc-2-Markdown` and models to its `models\docling` subfolder. The independent overrides are `DOC2MD_DATA_DIR` and `DOC2MD_MODELS_DIR`. Keep private storage on local NTFS. Use a new directory so the app can create an owner-only ACL. Use trusted local inputs and outputs. Windows directory pins block renaming, reparse points including junctions are refused, and publishing uses a non-replacing rename. Close editors holding an output open if Windows refuses a move. Existing backups stay in place. Windows flushes checkpoint files before rename but lacks the POSIX directory fsync used here. Crash recovery tests cover process termination, not power loss.
+Use trusted local inputs and outputs. Windows directory pins block renaming, reparse points including junctions are refused, and publishing uses a non-replacing rename. Close editors holding an output open if Windows refuses a move. Existing backups stay in place. Windows flushes checkpoint files before rename but lacks the POSIX directory fsync used here. Crash recovery tests cover process termination, not power loss.
 
 Use a local NTFS folder for inputs and outputs. Mapped network drives, `subst` drives and OneDrive Files On-Demand reparse points are refused in this preview. Copy the file to a local folder first. Support is planned for Phase 6b. Explicit UNC paths require ACLs, final-path checks and locking. Remote shares can transfer data off the machine and have not been qualified for firm use.
 

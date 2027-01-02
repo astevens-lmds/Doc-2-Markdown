@@ -205,7 +205,8 @@ def get_about():
             {"name": "PyMuPDF / pymupdf4llm", "licence": "AGPL-3.0",
              "note": "Approved for internal firm use. Distribution outside the firm requires counsel review or a commercial licence."},
             {"name": "Flask", "licence": "BSD-3-Clause", "note": "Local loopback web server."},
-            {"name": "pywebview (optional)", "licence": "BSD-3-Clause", "note": "Optional native window on macOS."},
+            {"name": "pywebview (optional)", "licence": "BSD-3-Clause",
+             "note": "Optional native window on macOS (WKWebView) and Windows (Edge WebView2)."},
             {"name": "Tesseract OCR", "licence": "Apache-2.0", "note": "Local optical character recognition."},
         ],
     )
@@ -4175,14 +4176,38 @@ def _show_in_explorer(target):
     # the folder and selected item directly to the shell API, with no parser.
     import pythoncom
     from win32com.shell import shell
-    pythoncom.CoInitialize()
+
+    def _select_sta():
+        pythoncom.CoInitialize()
+        try:
+            item, _ = shell.SHILCreateFromPath(str(target), 0)
+            shell.SHOpenFolderAndSelectItems(item[:-1], (item[-1:],), 0)
+        finally:
+            pythoncom.CoUninitialize()
+
     try:
-        item, _ = shell.SHILCreateFromPath(str(target), 0)
-        shell.SHOpenFolderAndSelectItems(item[:-1], (item[-1:],), 0)
+        _select_sta()
     except pythoncom.com_error as error:
+        # RPC_E_CHANGED_MODE (-2147417850): current worker thread already uses MTA
+        # (possible when hosted alongside WebView2/pythonnet). Run on a fresh STA thread.
+        if error.args and error.args[0] == -2147417850:
+            err = []
+
+            def _worker():
+                try:
+                    _select_sta()
+                except Exception as exc:
+                    err.append(exc)
+
+            t = threading.Thread(target=_worker, daemon=True)
+            t.start()
+            t.join(timeout=15)
+            if t.is_alive():
+                raise OSError("Timed out selecting item in Explorer") from error
+            if err:
+                raise OSError("Unable to select this item") from err[0]
+            return
         raise OSError("Unable to select this item") from error
-    finally:
-        pythoncom.CoUninitialize()
 
 
 @app.post("/api/reveal")
