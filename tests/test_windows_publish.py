@@ -29,7 +29,9 @@ class _Body:
 
 def _publish(out, word, split):
     source, target = out / "record.pdf", out / "record.md"
-    source.touch(exist_ok=True)
+    # Leave missing folders for the publisher to create. Overwrites check samefile().
+    if out.is_dir():
+        source.touch(exist_ok=True)
     if split:
         return export.publish_volumes(source, target, _Body(word), 1, overwrite=True)["folder"]
     return export.publish_output(source, target, word, overwrite=True)
@@ -79,7 +81,7 @@ def test_scanner_during_overwrite(tmp_path, monkeypatch, split, occupied):
     assert _check_generation(saved, split) == "Original"
 
 
-windows = pytest.mark.skipif(not fs.WINDOWS, reason="NTFS inheritance, junctions and native Windows crash points")
+windows = pytest.mark.skipif(not fs.WINDOWS, reason="NTFS inheritance and junctions")
 
 
 @windows
@@ -91,7 +93,7 @@ def test_published_acl_and_private_backups(tmp_path, monkeypatch):
     # Give BUILTIN Users read access to this synthetic case, regardless of runner defaults.
     user = ws.ConvertSidToStringSid(fs._user())
     sd = ws.ConvertStringSecurityDescriptorToSecurityDescriptor(
-        f"D:P(A;OICI;FA;;;{user})(A;OICI;FR;;;BU)", ws.SDDL_REVISION_1)
+        f"D:PAI(A;OICI;FA;;;{user})(A;OICI;FR;;;BU)", ws.SDDL_REVISION_1)
     ws.SetFileSecurity(str(case), ws.DACL_SECURITY_INFORMATION, sd)
     users = ws.CreateWellKnownSid(ws.WinBuiltinUsersSid, None)
 
@@ -153,7 +155,6 @@ def _crash_publish(out, split, kill_after):
     _publish(out, "Revised", split)
 
 
-@windows
 @pytest.mark.parametrize("split", [False, True])
 def test_native_publish_death_at_every_step(tmp_path, monkeypatch, split):
     monkeypatch.setattr(export, "ABANDONED_AGE", 0.0)
