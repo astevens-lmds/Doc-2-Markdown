@@ -15,6 +15,7 @@ from pathlib import Path
 
 from . import _safe_files as fs
 from ._deps import get_docx
+from .errors import Doc2MdError
 
 if not fs.WINDOWS:
     fcntl = fs.fcntl  # exposed to POSIX lock probes
@@ -71,6 +72,15 @@ def _is_regular(path):
         return False
 
 
+class ExportPermissionsError(Doc2MdError, PermissionError):
+    code = "EXPORT_PERMISSIONS"
+
+
+RECOVERY_HINT = (" If an interrupted export is owner-only, use Explorer > Properties > Security > Advanced "
+                 "> Enable inheritance. If the export was not recorded, rename it and run the conversion again."
+                 if fs.WINDOWS else "")
+
+
 @dataclass
 class ExportRecord:
     """Manifest proof for the prior file and hash of the bytes we actually staged.
@@ -81,6 +91,9 @@ class ExportRecord:
     prior: str | None = None
     digest: str | None = None
     backup: Path | None = None
+    # Only when this very folder owns the manifest (single-file CLI/MCP).
+    commit_here: bool = False
+    recorded: bool = False
 
     def matches(self, path):
         if not self.prior:
@@ -135,7 +148,7 @@ def publish_output(source, target, content, output_format="markdown", *, overwri
     name: the finished file is moved there by one rename (see
     :func:`_install`) while this process holds the destination's publish lock.
     """
-    source, target = Path(source), Path(target)
+    source, target = Path(source), fs.stable_path(Path(target))
     if source.resolve() == target.resolve() or (target.exists() and source.samefile(target)):
         raise ValueError("Input and output refer to the same file")
     if isinstance(content, str):
@@ -174,7 +187,7 @@ def publish_output(source, target, content, output_format="markdown", *, overwri
             # A preflight existence check alone races concurrent writers.
             for candidate in numbered_paths(target):
                 try:
-                    _publish(stage, staged, candidate)
+                    _publish(stage, staged, candidate, record=record)
                     return candidate
                 except FileExistsError:
                     if not unique:
@@ -491,24 +504,41 @@ def _install(stage, source, target, directory=False):
     or its ``.doc2md-replaced/``.
     """
     target = Path(target)
-    if _rename_noreplace(source, target):
+    # On Windows, SMB file publishes claim the name first. Win32 cannot
+    # replace a directory placeholder, so sets require a native, non-replacing
+    # directory rename. Refuse a server that reports it unsupported.
+    remote_file = fs.WINDOWS and not directory and target.absolute().drive.startswith("\\\\")
+    if not remote_file and _rename_noreplace(source, target):
         return
     folder = stage.path.parent
     # Journaled before the placeholder exists: a kill right after the create leaves a
     # placeholder the next sweep recognises.
-    stage.note(placeholder={"path": os.path.relpath(target, folder), "source": os.path.relpath(source, folder),
-                            "directory": directory, "pid": os.getpid(), "token": stage.token})
+    placeholder = {"path": Path(os.path.relpath(target, folder)).as_posix(),
+                   "source": Path(os.path.relpath(source, folder)).as_posix(),
+                   "directory": directory, "pid": os.getpid(), "token": stage.token}
+    stage.note(placeholder=placeholder)
     try:
         if directory:
             fs.mkdir(target, 0o700)
         else:
-            fs.close(fs.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600))
+            fd = fs.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
+            try:
+                if fs.WINDOWS:
+                    info = fs.fstat(fd)
+                    claimed = (info.st_dev, info.st_ino)
+                    stage.note(placeholder=dict(placeholder, identity=claimed))
+            finally:
+                fs.close(fd)
     except FileExistsError:
         stage.note(placeholder=None)
         raise
-    claimed = file_identity(target)
+    if not fs.WINDOWS or directory:
+        claimed = file_identity(target)
     try:
         # The recheck under the lock (see the residual risk above).
+        if fs.WINDOWS:
+            fs.replace_claim(source, target, lambda dst: _placeholder_intact(dst, claimed, directory))
+            return
         if not _placeholder_intact(target, claimed, directory):
             raise FileExistsError(errno.EEXIST, "Output appeared while publishing", str(target))
         try:
@@ -534,6 +564,8 @@ def _drop_placeholder(target, claimed, directory):
     if not _placeholder_intact(target, claimed, directory):
         return False
     try:
+        if fs.WINDOWS and not directory:
+            return fs.remove_verified(target, hashlib.sha256(b"").hexdigest(), identity=tuple(claimed))
         fs.rmdir(target) if directory else fs.unlink(target)
     except OSError:
         return False
@@ -545,6 +577,8 @@ def _empty_entry(path, directory):
     try:
         info = os.lstat(path)
     except FileNotFoundError:
+        return False
+    if fs.WINDOWS and (fs.reparse(info) or (not directory and info.st_nlink != 1)):
         return False
     if directory:
         try:
@@ -593,6 +627,16 @@ def _publish(stage, staged, target, *, members=(), backup=None, previous=None, r
                   else "Could not install the new export. Check permissions and close other programs before retrying.")
         raise OSError(error.errno or errno.EIO, f"{reason} {detail}", str(target)) from None
     if fs.WINDOWS:
+        # Once installed, commit the digest before inheritance. A new
+        # --overwrite can then verify the file even after an ACL interruption.
+        # Never record uninstalled bytes, or grant overwrite on a name alone.
+        if record is not None and record.commit_here:
+            from .batch import record_exports
+            try:
+                record_exports(target.parent, {target.name: record.digest})
+                record.recorded = True
+            except OSError:
+                pass  # The caller retries its normal manifest write.
         # An ACL failure here is distinct from an install failure. Never roll
         # back over the newly installed bytes.
         try:
@@ -603,8 +647,10 @@ def _publish(stage, staged, target, *, members=(), backup=None, previous=None, r
                 fs.export_acl(target / name, child_id)
         except OSError:
             detail = f" The previous export is in {backup}." if backup else ""
-            raise PermissionError(errno.EACCES, "Export installed but could not inherit folder permissions." + detail,
-                                  str(target)) from None
+            fix = (" Re-run with overwrite to retry." if directory or (record and record.recorded)
+                   else RECOVERY_HINT)
+            raise ExportPermissionsError(errno.EACCES, "Export installed but could not inherit folder permissions."
+                                         + detail + fix, str(target)) from None
 
 
 def _replace_verified(staged, target, expected, stage, record=None):
@@ -622,7 +668,7 @@ def _replace_verified(staged, target, expected, stage, record=None):
     if expected is None or not os.path.lexists(target):
         # Nothing was there, or what was there is gone: the new file is created exclusively.
         try:
-            _publish(stage, staged, target)
+            _publish(stage, staged, target, record=record)
         except FileExistsError:
             raise FileExistsError(errno.EEXIST, "Output changed during conversion", str(target)) from None
         return None
@@ -845,12 +891,20 @@ def _finish_stage(stage):
     folder = stage.parent
 
     held = journal.get("placeholder")
-    if isinstance(held, dict) and not fs.WINDOWS:  # Windows never creates placeholders
+    if isinstance(held, dict):
         target = _journaled(folder, held.get("path"), (REPLACED_FOLDER,))
         source = _journaled(folder, held.get("source"), (_STAGE_NAME, REPLACED_FOLDER))
         directory = bool(held.get("directory"))
         if target is not None:
-            if _empty_entry(target, directory):
+            if fs.WINDOWS:
+                # A kill between exclusive create and journaling the file ID
+                # leaves an ambiguous name. Never remove it by name alone.
+                claimed = held.get("identity")
+                if os.path.lexists(target) and source is not None and os.path.lexists(source):
+                    if (directory or not isinstance(claimed, list)
+                            or not _drop_placeholder(target, claimed, False)):
+                        kept.append(target)
+            elif _empty_entry(target, directory):
                 try:
                     fs.rmdir(target) if directory else fs.unlink(target)
                 except OSError:
@@ -1179,7 +1233,7 @@ def publish_volumes(source, target, body, split_pages, output_format="markdown",
     if output_format != "markdown":
         raise ValueError("Volumes are Markdown only")
     from .engine.assemble import volume_names
-    target = Path(target)
+    target = fs.stable_path(Path(target))
     if Path(source).resolve() == target.resolve():
         raise ValueError("Input and output refer to the same file")
     if fs.WINDOWS:

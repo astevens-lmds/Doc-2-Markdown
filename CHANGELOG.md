@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.4.0a2] - 2027-01-02 — Windows folders preview
+
+- Support mapped drives, substituted drives, UNC shares and Cloud Files placeholders. Preserve drive spelling in Settings and confine access to the approved destination.
+- Use exclusive file claims on Windows SMB shares. Keep directory publication conditional on a non-replacing rename.
+- Record single-file CLI and MCP exports before applying inherited permissions so a verified retry can recover. Explain how to handle unrecorded files and pre-created private folders.
+- Add Windows drive, reparse-tag, ACL and recovery tests, installer guidance and a synthetic firm PC checklist.
+
 ## [3.4.0a1] - 2027-01-02 — Windows 11 core preview
 
 - Added Windows 11 support for conversion, batch, CLI, browser UI and MCP stdio. Windows uses local Tesseract CLI for OCR, per-user LocalAppData storage and Show in Explorer.

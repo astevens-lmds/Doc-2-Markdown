@@ -1,0 +1,11 @@
+# Windows 11 firm PC check
+
+Use a standard staff account, an approved test share and **synthetic fixtures only**. Keep app state on local NTFS. Record Windows build, OneDrive version, file server type and each result. Keep client names and paths out of reports.
+
+- [ ] Follow the [installer notes](windows-installer-notes.md). Verify first launch, private slot folders, a checkpoint resume and MCP startup. Try a pre-created checkpoint directory with ordinary inherited permissions and check the recovery instructions.
+- [ ] Convert a synthetic text file and a multi-page synthetic PDF locally. Save the Markdown and sealed set as comparison copies.
+- [ ] Map a real SMB share to S and use a test subfolder. Add it in **Allowed input folders**, reload Settings and verify the exact drive spelling. Repeat with its UNC spelling. Inspect a file and a folder, convert from the browser, then test CLI batch and MCP with restricted read and write roots.
+- [ ] In the share test folder, verify collision refusal, a second writer blocked by the publish lock, overwrite with the old file preserved in .doc2md-replaced, inherited access for the published file and owner-only access for the backup. Verify a complete split set and its index. Test a disconnected share and confirm a clear failure. Check that neither junctions nor a remapped drive grant access to another tree.
+- [ ] In OneDrive-managed Documents or Desktop, use **Free up space** on the fixtures and confirm online-only status. Inspect and convert an online-only file while connected. Confirm OneDrive hydrates it, repeat while locally available, and compare bytes with the local reference. Check folder enumeration and publication, including backup and ACLs. Try a different online-only fixture while offline and check for a readable error and no partial export.
+- [ ] Confirm which files the sync client or server replicates, including staging and backups. Windows ACLs do not determine cloud sharing. Review permissions from a second approved test account. Use local NTFS outside sync for any workflow requiring all bytes to stay on this PC.
+- [ ] Hold the staged export open during overwrite and verify a restored file has its original permissions. If a permissions update is interrupted, retry a verified overwrite and check access from the test account again.

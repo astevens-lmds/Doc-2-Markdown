@@ -275,6 +275,11 @@ def failure(code, job_id=None):
         payload["job_id"] = job_id
     if code == PathDenied.code:
         payload["message"] = "Check DOC2MD_ALLOWED_ROOTS, write roots and client roots."
+    if code in ("OUTPUT_EXISTS", "EXPORT_PERMISSIONS") and _os.name == "nt":
+        from .export import RECOVERY_HINT
+        message = ("Export installed with restricted permissions. Retry with overwrite enabled."
+                   if code == "EXPORT_PERMISSIONS" else "The existing file was kept.")
+        payload["message"] = message + RECOVERY_HINT
     return types.CallToolResult(is_error=True, content=[types.TextContent(text=json.dumps(payload))],
                                 structured_content=payload)
 
@@ -307,7 +312,9 @@ def main():
     logging.disable(logging.CRITICAL)
     try:
         asyncio.run(serve(args.allow_cloud))
-    except PathDenied:
+    except PathDenied as error:
+        if _os.name == "nt" and str(error):
+            parser.error(f"PATH_NOT_ALLOWED: {error}")
         parser.error("PATH_NOT_ALLOWED: use specific project roots and a private data directory")
 
 

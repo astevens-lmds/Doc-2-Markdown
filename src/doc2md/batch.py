@@ -300,6 +300,13 @@ def run(input_dir, output=None, output_format="markdown", recursive=False, worke
     # With --json, stdout carries only the JSON summary; progress goes to stderr.
     out = sys.stderr if as_json else sys.stdout
 
+    if fs.WINDOWS:
+        try:
+            input_dir = fs.stable_path(Path(input_dir))
+            if output:
+                output = fs.stable_path(Path(output))
+        except OSError as exc:
+            fail(str(exc))
     # Find files
     files = find_convertible_files(input_dir, extensions=extensions or None, recursive=recursive)
 

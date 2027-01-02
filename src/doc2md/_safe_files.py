@@ -1,7 +1,7 @@
 """No-follow file operations shared by the converters, publishers and servers.
 
 POSIX uses the original *at operations. Windows pins every directory component
-without delete sharing, opens reparse points themselves and rejects them, and
+without delete sharing, checks reparse tags without following links, and
 checks the final handle path before handing a binary descriptor to Python.
 Only single components are accepted relative to a pin. No process-wide patches.
 """
@@ -48,8 +48,28 @@ def local_data():
     return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "Doc-2-Markdown"
 
 
+def _unsafe_reparse(attributes, tag):
+    # MS-FSCC: IO_REPARSE_TAG_CLOUD and CLOUD_1 through CLOUD_F vary
+    # only in bits 12..15. Unknown/missing tags fail closed. In particular
+    # never accept a name surrogate (symlink, junction or volume mount).
+    if not attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return False
+    return not isinstance(tag, int) or bool(tag & 0x20000000) or (tag & ~0xF000) != 0x9000001A
+
+
 def reparse(info):
-    return bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    """Whether a directory entry must be excluded from a no-follow walk."""
+    return _unsafe_reparse(getattr(info, "st_file_attributes", 0), getattr(info, "st_reparse_tag", 0))
+
+
+def _handle_tag(handle):
+    # FileAttributeTagInfo (9) is two DWORDs. Query the actual open object,
+    # never a second lookup by path that could refer to a different file.
+    info = (ctypes.c_uint32 * 2)()
+    if not ctypes.windll.kernel32.GetFileInformationByHandleEx(
+            ctypes.c_void_p(int(handle)), 9, ctypes.byref(info), ctypes.sizeof(info)):
+        raise ctypes.WinError()
+    return info[1]
 
 
 def linked(path):
@@ -155,32 +175,49 @@ def owned(path, info):
         close(ref)
 
 
-UNSUPPORTED_FOLDER = ("Network, substituted or cloud-synced folders aren't supported "
-                      "on Windows yet. Copy the file to a local folder.")
+UNSUPPORTED_FOLDER = ("Windows could not verify this path. Links, junctions, mount points and unknown "
+                      "reparse tags are refused. Copy the file to a local folder.")
+PRIVATE_FOLDER_HINT = ("Use a new folder on local NTFS and let doc2md create it with owner-only permissions. "
+                       "If the folder was created in advance, close doc2md and rename it first. Keep its contents.")
 
 
-def _check(handle, path, directory):
+def _check(handle, path, directory, *, anchor=False):
     attributes = _call(wf.GetFileInformationByHandle, handle)[0]
-    if attributes & wc.FILE_ATTRIBUTE_REPARSE_POINT:
+    if attributes & wc.FILE_ATTRIBUTE_REPARSE_POINT and _unsafe_reparse(attributes, _handle_tag(handle)):
         raise PermissionError(errno.EACCES, UNSUPPORTED_FOLDER, str(path))
-    if bool(attributes & wc.FILE_ATTRIBUTE_DIRECTORY) != directory:
+    if directory is not None and bool(attributes & wc.FILE_ATTRIBUTE_DIRECTORY) != directory:
         raise PermissionError(errno.EACCES, "Refusing a link or unexpected file type", str(path))
     final = _call(wf.GetFinalPathNameByHandle, handle, 0)
-    if os.path.normcase(final.rstrip("\\")) != os.path.normcase(_extended(path).rstrip("\\")):
-        # TEMP and the Python launcher may supply an 8.3 short-name alias.
-        if "~" in str(path) and os.path.samefile(final, _extended(path)):
-            return
-        raise PermissionError(errno.EACCES, UNSUPPORTED_FOLDER, str(path))
+    if os.path.normcase(final.rstrip("\\")) == os.path.normcase(_extended(path).rstrip("\\")):
+        return path
+    # A mapped drive may name a subfolder of a share, and SUBST can
+    # name a local subfolder. Only a drive anchor can change namespaces.
+    # An 8.3 component may expand, but must name the very same object.
+    if (anchor and not path.drive.startswith("\\\\")) or "~" in path.name:
+        try:
+            if final.startswith("\\\\?\\") and os.path.samefile(final, _extended(path)):
+                name = "\\\\" + final[8:] if final[:8].upper() == "\\\\?\\UNC\\" else final[4:]
+                resolved = Path(name)
+                if resolved.is_absolute() and (anchor or resolved.parent == path.parent):
+                    return _absolute(resolved)
+        except OSError:
+            pass
+    raise PermissionError(errno.EACCES, UNSUPPORTED_FOLDER, str(path))
 
 
 class _Directory:
     """Parent and child share references to handles until both pins close."""
 
     def __init__(self, path, parent=None):
-        self.path = _absolute(path)
+        path = _absolute(path)
         self.handles = list(parent.handles) if parent else []
-        components = [self.path] if parent else [*reversed(self.path.parents), self.path]
-        for part in components:
+        # Resolve the anchor just once. All subsequent opens, creates and
+        # renames use the pinned spelling, even if the letter is reassigned.
+        self.path = parent.path if parent else Path(path.anchor)
+        parts = [path.name] if parent else path.parts
+        for index, name in enumerate(parts):
+            anchor = parent is None and index == 0
+            part = self.path if anchor else self.path / name
             # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES. Holding only metadata
             # access would not participate in Windows sharing checks.
             # A rename opens the destination parent for adding a child.
@@ -189,7 +226,7 @@ class _Directory:
                            wc.FILE_SHARE_READ | wc.FILE_SHARE_WRITE, None, wc.OPEN_EXISTING,
                            wc.FILE_FLAG_BACKUP_SEMANTICS | wf.FILE_FLAG_OPEN_REPARSE_POINT, None)
             self.handles.append(handle)
-            _check(handle, part, True)
+            self.path = _check(handle, part, True, anchor=anchor)
 
     def child(self, name):
         if not self.handles or not valid_windows_name(str(name)):
@@ -207,6 +244,77 @@ def pin(path):
         yield ref
     finally:
         close(ref)
+
+
+def stable_path(path):
+    """Freeze a Windows drive mapping across multi-step publication."""
+    if not WINDOWS:
+        return path
+    absolute = _absolute(path)
+    with pin(absolute.anchor) as root:
+        if root.path != Path(absolute.anchor):
+            return root.path.joinpath(*absolute.parts[1:])
+    return path
+
+
+def resolved_directory(path):
+    """Resolve an approved root through a no-follow directory walk."""
+    if WINDOWS:
+        with pin(path) as ref:
+            return ref.path
+    return path.resolve(strict=True)
+
+
+def entry_info(path):
+    """Classify the entry itself in the same namespace as its handle."""
+    return os.lstat(_extended(_absolute(path))) if WINDOWS else path.lstat()
+
+
+def checked_path(path, *, missing=False):
+    """Resolve the existing prefix without a second, following realpath on SMB.
+
+    Pin every parent. For an existing leaf use a metadata handle, which
+    neither reads a placeholder nor needs to open an export for data access.
+    A missing suffix is allowed only after all components pass _absolute.
+    """
+    if not WINDOWS:
+        return path.resolve(strict=not missing)
+    path = _absolute(path)
+    if path == path.parent:
+        return resolved_directory(path)
+    parent = _Directory(path.anchor)
+    try:
+        for index, name in enumerate(path.parts[1:-1], 1):
+            try:
+                parent = _Directory(parent.child(name), parent)
+            except FileNotFoundError:
+                if missing:
+                    return parent.path.joinpath(*path.parts[index:])
+                raise
+        leaf = parent.child(path.name)
+        try:
+            handle = _call(wf.CreateFile, _extended(leaf), 0x80,
+                           wc.FILE_SHARE_READ | wc.FILE_SHARE_WRITE | wc.FILE_SHARE_DELETE,
+                           None, wc.OPEN_EXISTING,
+                           wc.FILE_FLAG_BACKUP_SEMANTICS | wf.FILE_FLAG_OPEN_REPARSE_POINT, None)
+        except FileNotFoundError:
+            if missing:
+                return leaf
+            raise
+        try:
+            return _check(handle, leaf, None)
+        finally:
+            handle.Close()
+    finally:
+        close(parent)
+
+
+def map_root(path, aliases):
+    """Translate only configured aliases, without probing an untrusted drive."""
+    for alias, resolved in aliases.items():
+        if alias != resolved and path.is_relative_to(alias):
+            return resolved / path.relative_to(alias)
+    return path
 
 
 def validate(path, *, missing=False):
@@ -230,8 +338,8 @@ def _parent(path, dir_fd):
         yield dir_fd.child(path)
     else:
         path = _absolute(path)
-        with pin(path.parent):
-            yield path
+        with pin(path.parent) as parent:
+            yield parent.child(path.name)
 
 
 def open(path, flags, mode=0o777, *, dir_fd=None):
@@ -406,6 +514,17 @@ def replace(source, target, *, src_dir_fd=None, dst_dir_fd=None):
         _retry(os.replace, _extended(src), _extended(dst))
 
 
+def replace_claim(source, target, intact):
+    """Pin both parents before checking an SMB claim. Recheck on every retry."""
+    with _parent(source, None) as src, _parent(target, None) as dst:
+        def move(source_name, target_name):
+            if not intact(dst):
+                raise FileExistsError(errno.EEXIST, "Output appeared while publishing", str(dst))
+            os.replace(source_name, target_name)
+
+        _retry(move, _extended(src), _extended(dst))
+
+
 def unlink(name, *, dir_fd=None):
     if not WINDOWS:
         return os.unlink(name, dir_fd=dir_fd)
@@ -514,7 +633,7 @@ def rename_noreplace(source, target):
     raise OSError(code, os.strerror(code), str(source))
 
 
-def remove_verified(path, digest):
+def remove_verified(path, digest, *, identity=None):
     """On Windows, hash and mark the very same file for deletion under a deny-write handle."""
     with _parent(path, None) as target:
         handle = _call(wf.CreateFile, _extended(target), wc.GENERIC_READ | wc.DELETE,
@@ -522,12 +641,19 @@ def remove_verified(path, digest):
         try:
             _check(handle, target, False)
             if _call(wf.GetFileInformationByHandle, handle)[7] != 1:
-                return
+                handle.Close()
+                return False
             fd = msvcrt.open_osfhandle(int(handle), os.O_BINARY | os.O_RDONLY)
             handle.Detach()
         except BaseException:
             handle.Close()
             raise
         with os.fdopen(fd, "rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() == digest:
-                _call(wf.SetFileInformationByHandle, _handle(fd), wf.FileDispositionInfo, True)
+            if identity is not None:
+                info = fstat(fd)
+                if (info.st_dev, info.st_ino) != identity:
+                    return False
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                return False
+            _call(wf.SetFileInformationByHandle, _handle(fd), wf.FileDispositionInfo, True)
+            return True

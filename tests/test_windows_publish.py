@@ -51,6 +51,16 @@ def _check_generation(path, split):
 @pytest.mark.parametrize("occupied", [False, True])
 def test_scanner_during_overwrite(tmp_path, monkeypatch, split, occupied):
     target = _publish(tmp_path, "Original", split)
+    if fs.WINDOWS and not split:
+        import win32security as ws
+
+        def permissions():
+            sd = ws.GetFileSecurity(str(target), ws.DACL_SECURITY_INFORMATION)
+            assert not sd.GetSecurityDescriptorControl()[0] & ws.SE_DACL_PROTECTED
+            return ws.ConvertSecurityDescriptorToStringSecurityDescriptor(
+                sd, ws.SDDL_REVISION_1, ws.DACL_SECURITY_INFORMATION)
+
+        before = permissions()
     previous = export.file_identity(target)
     install = export._install
 
@@ -77,6 +87,8 @@ def test_scanner_during_overwrite(tmp_path, monkeypatch, split, occupied):
     else:
         assert not backups and "restored" in caught.value.strerror
         saved = target
+        if fs.WINDOWS and not split:
+            assert permissions() == before
     assert export.file_identity(saved) == previous
     assert _check_generation(saved, split) == "Original"
 

@@ -312,7 +312,8 @@ def _publish(policy, spec, item, result):
         manifest = batch.read_manifest(".", dir_fd=fd)
         if not manifest and batch.MANIFEST in fs.listdir(fd):
             raise PathDenied()
-        record = ExportRecord(manifest.get(target.relative_to(dest).as_posix()))
+        record = ExportRecord(manifest.get(target.relative_to(dest).as_posix()),
+                              commit_here=fs.WINDOWS and "folder" not in spec and dest == target.parent)
     volumes, digests, recovered = [], {}, []
     with policy.output_directory(target.parent):
         name = Path(target.name)
@@ -339,6 +340,8 @@ def _publish(policy, spec, item, result):
             if record.backup:
                 recovered.append(str(target.parent / record.backup))
     actual = target.parent / actual
+    if record.recorded:
+        return str(actual), volumes, recovered
     with policy.output_directory(dest):
         from .security import _directory_lock
         with (destination_lock(Path(".")) if fs.WINDOWS else _directory_lock(Path("."))):

@@ -826,7 +826,6 @@ def test_publish_lock_holds_where_flock_is_unavailable(tmp_path, monkeypatch):
     assert (out / "b.md").exists()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Windows never creates POSIX fallback placeholders")
 def test_placeholder_is_removed_only_while_it_is_ours_and_empty(tmp_path, monkeypatch):
     """exFAT fallback: the name is claimed with an O_EXCL zero-byte placeholder, recorded in the
     journal. Something written into it meanwhile is never replaced or removed."""

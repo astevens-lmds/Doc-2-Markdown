@@ -130,6 +130,7 @@ def cmd_convert(args):
     import doc2md
     from .batch import MANIFEST, read_manifest
     from .export import ExportRecord
+    from . import _safe_files as fs
 
     def progress(event):
         if event.phase == "estimate":
@@ -146,7 +147,10 @@ def cmd_convert(args):
     if args.split_pages is not None and (args.split_pages < 1 or not args.output or args.format != "markdown"):
         return _error("--split-pages needs -o and Markdown output, and must be at least 1")
     if args.output:
-        target = Path(args.output)
+        try:
+            target = fs.stable_path(Path(args.output))
+        except OSError as error:
+            return _error(str(error))
         suffix = {"markdown": ".md", "html": ".html", "txt": ".txt", "docx": ".docx"}[args.format]
         if target.is_dir():
             target = target / (Path(args.file).stem + suffix)
@@ -160,7 +164,7 @@ def cmd_convert(args):
         if target.name.casefold() == MANIFEST:
             return _error("Reserved export manifest name")
         expected = file_identity(target)
-        record = ExportRecord(read_manifest(target.parent).get(target.name))
+        record = ExportRecord(read_manifest(target.parent).get(target.name), commit_here=fs.WINDOWS)
     try:
         execution = _execution(args)
     except (OSError, ValueError) as error:
@@ -250,15 +254,17 @@ def _finish_convert(args, result, target, expected, record):
                     print(f"Moved the previous {target.name} to {record.backup}; doc2md never deletes it.",
                           file=sys.stderr)
                 try:
-                    record_exports(target.parent, {target.name: record.digest})
+                    if not record.recorded:
+                        record_exports(target.parent, {target.name: record.digest})
                 except OSError:
                     print(f"Warning: could not update {MANIFEST}", file=sys.stderr)
         except FileExistsError:
+            from .export import RECOVERY_HINT
             if args.overwrite:
                 kept = f" The previous export is in {record.backup}." if record.backup else ""
                 return _error(f"{target} changed during conversion or is not an unmodified doc2md export; "
-                              f"kept it.{kept}")
-            return _error(f"{target} exists. Use --overwrite only for unmodified doc2md exports.")
+                              f"kept it.{kept}{RECOVERY_HINT}")
+            return _error(f"{target} exists. Use --overwrite only for unmodified doc2md exports.{RECOVERY_HINT}")
         except (OSError, ValueError) as error:
             return _error(str(error))
         print(f"Wrote {written}", file=sys.stderr)

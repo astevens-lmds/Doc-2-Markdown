@@ -3,7 +3,7 @@
 [![Python 3.11–3.13](https://img.shields.io/badge/python-3.11%E2%80%933.13-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**Version 3.4.0a1 · Internal firm use only.** Convert PDF, DOCX, TIFF (multi-page), JPG, PNG, TXT, MSG, EML, EPUB and MOBI documents to Markdown locally on macOS or Windows 11.
+**Version 3.4.0a2 · Internal firm use only.** Convert PDF, DOCX, TIFF (multi-page), JPG, PNG, TXT, MSG, EML, EPUB and MOBI documents to Markdown locally on macOS or Windows 11.
 
 ## Windows 11 preview
 
@@ -19,11 +19,19 @@ tesseract --version
 
 The model download is a one-time network operation for public weights. For offline setup use the verified model bundle described below. Run `doc2md convert`, `batch`, or `doc2md-mcp.exe` from the same Scripts folder. **Show in Explorer** selects a verified output. The installer, WebView2 launcher and built-in Windows OCR evaluation are outside this preview.
 
-Data defaults to `%LOCALAPPDATA%\Doc-2-Markdown` and models to its `models\docling` subfolder. The independent overrides are `DOC2MD_DATA_DIR` and `DOC2MD_MODELS_DIR`. Keep private storage on local NTFS. Use a new directory so the app can create an owner-only ACL. Use trusted local inputs and outputs. Windows directory pins block renaming, reparse points including junctions are refused, and publishing uses a non-replacing rename. Close editors holding an output open if Windows refuses a move. Existing backups stay in place. Windows flushes checkpoint files before rename but lacks the POSIX directory fsync used here. Crash recovery tests cover process termination, not power loss.
+Data defaults to `%LOCALAPPDATA%\Doc-2-Markdown` and models to its `models\docling` subfolder. Keep private storage on local NTFS. **The installer must not pre-create private data folders.** Let doc2md create them under the user's account. This also applies to `DOC2MD_DATA_DIR` and user-selected checkpoints. If a pre-created folder has inherited permissions, close doc2md, rename that folder and restart. Preserve its contents. See [installer notes](docs/windows-installer-notes.md). `DOC2MD_MODELS_DIR` independently overrides the model path.
 
-Use a local NTFS folder for inputs and outputs. Mapped network drives, `subst` drives and OneDrive Files On-Demand reparse points are refused in this preview. Copy the file to a local folder first. Support is planned for Phase 6b. Explicit UNC paths require ACLs, final-path checks and locking. Remote shares can transfer data off the machine and have not been qualified for firm use.
+### Windows folders and permissions
 
-Published files, volume sets and newly created output directories inherit the destination folder's Windows permissions. Choose a destination restricted to the intended readers. Stages, private review copies, job data and single-file backups in `.doc2md-replaced` remain owner-only. If a scanner blocks an overwrite, Doc-2-Markdown tries to restore the previous file or volume set without replacing any new arrival. If restoration fails, the error names the saved copy.
+Use an approved subfolder such as `S:\Clients\Example`, `\\server\share\Example`, a `subst` folder or OneDrive-managed Documents. **Allowed input folders** keeps the spelling you enter. Windows resolves the pinned drive root and checks each component without following symlinks, junctions or mount points. Unknown reparse tags are refused. Reapprove a changed mapping in Settings and restart MCP after changing operator roots. Drive and share roots and the entire user profile are too broad.
+
+Conversion stays local. Windows accesses network shares and OneDrive may download online-only files when read or sync outputs, staging files and backups. doc2md adds no network client. Local ACLs do not control cloud sharing. For strictly on-device storage use local NTFS outside synced folders. Verify each firm's setup with the [firm PC checklist](docs/windows-firm-pc-checklist.md).
+
+Windows publication holds the destination lock. Local files use no-replace rename. SMB files use the [exclusive placeholder fallback](#external-drives-exfat-and-the-remaining-risk) with an identity and emptiness check. An unrelated program can still race that final check. After interruption an ambiguous empty claim is kept for inspection. Split sets require a non-replacing directory rename because Windows cannot rename over a directory placeholder. Shares must support the required ACL, identity, locking and rename operations. Use local NTFS if the server refuses them. Windows flushes checkpoint files before rename but lacks the POSIX directory fsync used here. Crash tests cover process termination, not power loss.
+
+Published files, volume sets and new output directories inherit destination permissions. Stages, review copies and jobs stay private. An overwrite moves the previous single file into private `.doc2md-replaced` storage, verifies its identity and restricts its ACL before installing the replacement. A crash between the move and ACL change can leave that backup readable by its former readers. Restricting the visible original earlier could leave it inaccessible to colleagues if the move fails. No new readers are granted access by this move. doc2md never deletes backups. If a scanner blocks installation, doc2md tries to restore the old export and its permissions without replacing a new arrival. Otherwise the error names the saved copy.
+
+For an interrupted permission change, retry a single-file CLI or MCP conversion with overwrite enabled. The digest is recorded before inheritance. If the process stopped before the record was saved, rename the unrecorded file and convert again. To restore sharing on that file, check the parent folder's permissions, then use **Properties > Security > Advanced > Enable inheritance** in Explorer.
 
 Extended-length paths are used for Win32 file operations. For long paths throughout Python and third-party readers, enable Win32 long paths on the workstation. Device names, alternate data streams, trailing dots and trailing spaces are refused.
 
