@@ -688,10 +688,12 @@ def test_b4_multipage_tiff_uses_page_window_engine_checkpoints_and_mcp_page_limi
     try:
         assert res1.status == "ok" and res1.method == "docling"
         assert len(res1.pages) == 6
-        assert "TIFF RECORD PAGE 1" in res1.markdown and "TIFF RECORD PAGE 6" in res1.markdown
-        res1.body.keep()
+        # Markdown is streamed from the open run. Snapshot it before keep()
+        # closes the run, so a resumed writer cannot change both operands.
+        original = res1.markdown
+        assert "TIFF RECORD PAGE 1" in original and "TIFF RECORD PAGE 6" in original
     finally:
-        pass
+        res1.body.keep()
     (key,) = store.keys()
     saved_windows = sorted(p.name for p in (tmp_path / "tiff-checkpoints" / key).glob("w*.json"))
     assert saved_windows == ["w000001-000002.json", "w000003-000004.json", "w000005-000006.json"]
@@ -700,7 +702,7 @@ def test_b4_multipage_tiff_uses_page_window_engine_checkpoints_and_mcp_page_limi
     res2 = doc2md.convert(tiff_path, execution=ex, progress=events.append)
     try:
         assert any("Resumed: 6 pages from checkpoints" in e.message for e in events)
-        assert res2.markdown == res1.markdown
+        assert res2.markdown == original
     finally:
         res2.release()
 

@@ -877,7 +877,7 @@ def test_restart_retries_interrupted_swap(web, monkeypatch):
     (folder / "output.md").write_bytes(original)
     (folder / "output.next.md").write_bytes(new[0])
     (folder / "output.prev.md").write_bytes(original)
-    replace = app.os.replace
+    replace = app.fs.replace
 
     def interrupted(src, dst, *args, **kw):
         if Path(src) == folder / "output.next.md":
@@ -885,7 +885,7 @@ def test_restart_retries_interrupted_swap(web, monkeypatch):
         return replace(src, dst, *args, **kw)
 
     with monkeypatch.context() as mp:
-        mp.setattr(app.os, "replace", interrupted)
+        mp.setattr(app.fs, "replace", interrupted)
         _codex_restart()
         assert (folder / "output.next.md").is_file()
         assert app._get_job(folder.name)["status"] == "error"
@@ -972,7 +972,7 @@ def test_swap_and_record_rollback(web, monkeypatch, rollback_ok):
     """Finding 4: failed output swap + failed record rollback keeps output.next.md and recovers on restart."""
     folder = _codex_start(web, _codex_make_pdf(_CODEX_MARKERS))
     before = _codex_snapshot(folder)
-    real_replace = app.os.replace
+    real_replace = app.fs.replace
     swapping = False
 
     def fault(src, dst, *args, **kwargs):
@@ -986,7 +986,7 @@ def test_swap_and_record_rollback(web, monkeypatch, rollback_ok):
 
     with monkeypatch.context() as mp:
         mp.setattr(doc2md, "convert", lambda *a, **kw: _stub_result(2, "Updated synthetic second page."))
-        mp.setattr(app.os, "replace", fault)
+        mp.setattr(app.fs, "replace", fault)
         assert _codex_post(web, folder, 2).status_code == 500
     assert swapping and _codex_snapshot(folder)[0] == before[0]
     if rollback_ok:
@@ -1855,7 +1855,7 @@ def test_recovery_rename_failure_keeps_private_pdf_for_next_restart(web, monkeyp
     pdf_bytes = review_pdf.read_bytes()
 
     os.replace(review_pdf, input_pdf)
-    real_replace = app.os.replace
+    real_replace = app.fs.replace
 
     def fail_review_rename(src, dst, *args, **kwargs):
         if Path(src) == input_pdf and Path(dst) == review_pdf:
@@ -1863,7 +1863,7 @@ def test_recovery_rename_failure_keeps_private_pdf_for_next_restart(web, monkeyp
         return real_replace(src, dst, *args, **kwargs)
 
     with monkeypatch.context() as mp:
-        mp.setattr(app.os, "replace", fail_review_rename)
+        mp.setattr(app.fs, "replace", fail_review_rename)
         _codex_restart()
 
     # Private PDF must STILL exist (not deleted on rename failure!).

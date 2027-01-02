@@ -74,7 +74,18 @@ def build(kind: str, pages: int, path: Path, dpi: int = 200) -> Path:
                 _scanned_page(doc, number, scratch, dpi)
             else:
                 _text_page(doc, number)
-        doc.save(path, garbage=3, deflate=True)
+        if fs.WINDOWS:
+            # Elevated Windows processes can otherwise create fixtures owned by
+            # Administrators, which --reuse correctly refuses as foreign files.
+            from types import SimpleNamespace
+            fd = fs.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w+b") as stream:
+                # PyMuPDF treats a file with .name as a path and reopens it.
+                sink = SimpleNamespace(write=stream.write, seek=stream.seek,
+                                       tell=stream.tell, truncate=stream.truncate)
+                doc.save(sink, garbage=3, deflate=True)
+        else:
+            doc.save(path, garbage=3, deflate=True)
     return path
 
 

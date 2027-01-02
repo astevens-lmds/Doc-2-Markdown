@@ -114,6 +114,8 @@ def _configure_logging():
 
     for h in list(app.logger.handlers):
         app.logger.removeHandler(h)
+        if isinstance(h, RotatingFileHandler):
+            h.close()
     app.logger.addHandler(file_handler)
     app.logger.addHandler(stream_handler)
     app.logger.setLevel(logging.INFO)

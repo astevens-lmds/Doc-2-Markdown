@@ -289,13 +289,19 @@ class PathPolicy:
         """Bound the read even for a growing file. All parsers see these same bytes."""
         if self.check(path) != path:
             raise PathDenied()
+        with _snapshot_folder(self.private) as folder:
+            self._copy_snapshot(path, folder / path.name)
+            yield folder / path.name
+
+    def _copy_snapshot(self, path, copy):
+        # Close the source before exposing the copy. On NTFS even a handle
+        # sharing DELETE can prevent a rename of its enclosing volume set.
         with self.directory(path.parent) as parent:
             fd = fs.open(path.name, os.O_RDONLY | fs.NOFOLLOW | fs.NONBLOCK, dir_fd=parent)
-        with os.fdopen(fd, "rb") as source, _snapshot_folder(self.private) as folder:
+        with os.fdopen(fd, "rb") as source:
             info = fs.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise PathDenied()
-            copy = Path(folder) / path.name
             from . import _clone
             if _clone.clone_fd(fd, copy):
                 # APFS: an instant private clone. Its size is fixed at clone time.
@@ -310,7 +316,6 @@ class PathPolicy:
                         if size > self.limits.max_file_mb << 20:
                             raise LimitExceeded()
                         dest.write(block)
-            yield copy
 
     @contextmanager
     def output_directory(self, folder):

@@ -206,8 +206,8 @@ def _write_output(staged, content, output_format):
         text = content if isinstance(content, str) else "".join(content.iter_markdown())
         export = {"html": ExportManager.to_html, "txt": ExportManager.to_txt,
                   "docx": ExportManager.to_docx}[output_format]
-        if fs.WINDOWS:
-            # Hand the exporter the exclusive, checked file, including for ZIP-based DOCX.
+        if fs.WINDOWS and output_format == "docx":
+            # Give the DOCX zip writer an exclusive file instead of a truncating open.
             fd = fs.open(staged, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as stream:
                 success = export(text, stream)
@@ -1324,8 +1324,10 @@ def _render_safe_html_body(markdown_content: str) -> str:
 
 
 def _export_text(output, text):
-    if hasattr(output, "write"):
-        output.write(text.encode("utf-8"))
+    if fs.WINDOWS:
+        fd = fs.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(text.encode("utf-8"))
     else:
         with open(output, "w", encoding="utf-8") as stream:
             stream.write(text)

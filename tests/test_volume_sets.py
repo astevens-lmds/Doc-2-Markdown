@@ -868,9 +868,10 @@ def _read(policy, egress, path):
 def _set(tmp_path, word, pages=6, overwrite=False):
     source = note_pdf(tmp_path / "record.pdf", pages, word)
     result = converted(source)
-    published = publish_volumes(source, tmp_path / "out" / "record.md", result.body, 2, overwrite=overwrite)
-    result.release()
-    return published
+    try:
+        return publish_volumes(source, tmp_path / "out" / "record.md", result.body, 2, overwrite=overwrite)
+    finally:
+        result.release()
 
 
 def test_mcp_never_calls_a_truncated_snapshot_complete(tmp_path, monkeypatch):

@@ -683,7 +683,7 @@ def test_a_runner_holding_one_slot_never_waits_for_another(tmp_path):
 def _tmp_alias_dir():
     """A fresh folder under the literal ``/tmp/`` path (not ``/private/tmp``), as a user may set."""
     import tempfile
-    return Path(tempfile.mkdtemp(prefix="d2m-r4-", dir="/tmp"))
+    return Path(tempfile.mkdtemp(prefix="d2m-r4-", dir=None if os.name == "nt" else "/tmp"))
 
 
 @pytest.mark.skipif(sys.platform != "darwin" or not __import__("shutil").which("tesseract"),

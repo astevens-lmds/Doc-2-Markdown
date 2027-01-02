@@ -59,3 +59,5 @@ jobs:
         run: doc2md models download
       - run: node --test tests/frontend.test.js tests/frontend_safe_render.test.js tests/frontend_rerun_copy.test.js
       - run: pytest -q -p no:warnings
+        env:
+          PYTEST_ADDOPTS: -rfs
