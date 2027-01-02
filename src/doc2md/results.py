@@ -7,6 +7,24 @@ from typing import Literal, Optional
 PageStatus = Literal["ok", "blank", "failed", "skipped"]
 
 
+def trust_summary_for_pages(pages) -> dict:
+    """Aggregate per-page trust counts and validated Bates ranges for a document."""
+    from .engine.pdf_engines import bates_ranges
+
+    pages = list(pages)
+    totals = {key: sum(getattr(p, key, 0) for p in pages)
+              for key in ("source_chars", "lost_chars", "lost_digits", "pleading_numbers_removed", "running_lines_removed")}
+    selected = [p for p in pages if getattr(p, "status", None) != "skipped"]
+    labeled = [p for p in selected if getattr(p, "bates", None)]
+    return dict(**totals, lost_ratio=totals["lost_chars"] / max(1, totals["source_chars"]),
+                pages_with_loss=sum(bool(getattr(p, "lost_chars", 0)) for p in pages),
+                bates_ranges=bates_ranges(p.bates[0] for p in labeled),
+                pages_with_bates=len(labeled), bates_total_pages=len(selected),
+                bates_range_incomplete=bool(labeled and (not selected[0].bates or not selected[-1].bates)),
+                first_bates=labeled[0].bates[0] if labeled else None,
+                last_bates=labeled[-1].bates[-1] if labeled else None)
+
+
 @dataclass(frozen=True)
 class PageReport:
     number: int                     # 1-based
@@ -70,6 +88,9 @@ class TextBody:
     def write(self, stream, volume=None, volumes=0) -> int:
         stream.write(self._text.encode("utf-8"))
         return len(self._text)
+
+    def write_with_page_map(self, stream, volume=None, volumes=0):
+        return self.write(stream, volume, volumes), None
 
     def segments(self, pages_per_segment: int = 100):
         yield 0, 0, self._text
@@ -138,6 +159,12 @@ class ConversionResult:
         """Write the Markdown as UTF-8 to a binary stream; return characters written."""
         return self.body.write(stream)
 
+    def write_markdown_with_map(self, stream):
+        """Write UTF-8 Markdown and return ``(chars, page_map_entries or None)``."""
+        if hasattr(self.body, "write_with_page_map"):
+            return self.body.write_with_page_map(stream)
+        return self.body.write(stream), None
+
     def release(self) -> None:
         """Delete page checkpoints behind this result (after publishing it)."""
         self.body.release()
@@ -194,19 +221,7 @@ class ConversionResult:
         return line
 
     def trust_summary(self) -> dict:
-        from .engine.pdf_engines import bates_ranges
-
-        totals = {key: sum(getattr(p, key) for p in self.pages)
-                  for key in ("source_chars", "lost_chars", "lost_digits", "pleading_numbers_removed", "running_lines_removed")}
-        selected = [p for p in self.pages if p.status != "skipped"]
-        labeled = [p for p in selected if p.bates]
-        return dict(**totals, lost_ratio=totals["lost_chars"] / max(1, totals["source_chars"]),
-                    pages_with_loss=sum(bool(p.lost_chars) for p in self.pages),
-                    bates_ranges=bates_ranges(p.bates[0] for p in labeled),
-                    pages_with_bates=len(labeled), bates_total_pages=len(selected),
-                    bates_range_incomplete=bool(labeled and (not selected[0].bates or not selected[-1].bates)),
-                    first_bates=labeled[0].bates[0] if labeled else None,
-                    last_bates=labeled[-1].bates[-1] if labeled else None)
+        return trust_summary_for_pages(self.pages)
 
     def to_dict(self, include_markdown: bool = True) -> dict:
         pages_data = []

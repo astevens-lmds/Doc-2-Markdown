@@ -121,7 +121,10 @@ def bates_ranges(labels):
     """Summarize validated labels in page order without spanning two productions."""
     ranges = {}
     for label in labels:
-        prefix = _bates_parts(label)[0]
+        parts = _bates_parts(label)
+        if parts is None:
+            continue
+        prefix = parts[0]
         item = ranges.setdefault(prefix, dict(prefix=prefix, first_bates=label, pages_with_bates=0))
         item["last_bates"] = label
         item["pages_with_bates"] += 1

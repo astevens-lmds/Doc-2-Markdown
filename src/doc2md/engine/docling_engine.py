@@ -402,6 +402,8 @@ class DoclingEngine:
 
         check_cancel()
         artifacts = self._artifacts_path(ctx)
+        if not ctx.allow_docling:
+            return _fallback_image_window(ctx, pages, check_cancel, page_done, _MISSING_MODELS_REASON, models_missing=True)
         if not _docling_available():
             return _fallback_image_window(ctx, pages, check_cancel, page_done, "DoclingNotInstalled", models_missing=True)
         if not models.models_ready(artifacts):
@@ -577,6 +579,8 @@ class DoclingEngine:
 
         check_cancel()
         artifacts = self._artifacts_path(ctx)
+        if not ctx.allow_docling:
+            return _fallback_window(ctx, pages, check_cancel, page_done, _MISSING_MODELS_REASON, models_missing=True)
         if not _docling_available():
             return _fallback_window(ctx, pages, check_cancel, page_done, "DoclingNotInstalled", models_missing=True)
         if not models.models_ready(artifacts):

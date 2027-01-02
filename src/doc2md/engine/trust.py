@@ -579,3 +579,121 @@ def finalize(run, windows, audits, sizes, check_cancel):
     for audit in audits.values():
         if audit:
             finish_audit(audit)
+    return remove
+
+
+def reconcile_rerun_bates(
+    page_report,
+    *,
+    accepted_bates: str | None,
+    was_unresolved: bool = False,
+    prev_unresolved_reason: str | None = None,
+    stamp_candidates=(),
+    repaired_failed_page: bool = False,
+):
+    """Confirm or drop a re-run page's previously accepted Bates label. Never discovers or changes labels.
+
+    A single-page re-run lacks document-wide context to validate new stamps:
+      - If the page had an originally accepted label, keep it only when the re-run's
+        stamp-band candidates contain that exact label; otherwise drop it and flag the page.
+      - If the page had no accepted label, never accept a label from the re-run; keep
+        any prior unresolved flag (or flag unconfirmed candidates seen on re-run).
+      - Returns ``(updated_page_report, updated_bates_state_entry)``.
+    """
+    from dataclasses import replace
+
+    candidates = list(stamp_candidates or ())
+    candidate_labels = list(dict.fromkeys(c[0] for c in candidates if c and isinstance(c[0], str)))
+    # Only a candidate measured in the top or bottom stamp band can confirm a label. Text-only
+    # candidates (no band or position, e.g. from a body line) may prompt review but never confirm.
+    band_labels = {
+        c[0] for c in candidates
+        if c and isinstance(c[0], str) and len(c) >= 3 and c[1] in ("top", "bottom") and c[2] is not None
+    }
+
+    reasons = list(page_report.reasons)
+    reason_codes = list(page_report.reason_codes)
+
+    def _clear_unconfirmed():
+        nonlocal reasons, reason_codes
+        reason_codes = [c for c in reason_codes if c != "unconfirmed_bates"]
+        reasons = [
+            r for r in reasons
+            if not r.startswith("Possible Bates stamp")
+            and not r.startswith("Possible inset Bates stamp")
+            and not r.startswith("Previous Bates label ")
+            and not r.startswith("No Bates label detected on this re-run page")
+        ]
+
+    def _set_unconfirmed(message):
+        nonlocal reasons
+        if "unconfirmed_bates" not in reason_codes:
+            reason_codes.append("unconfirmed_bates")
+        reasons = [
+            r for r in reasons
+            if r != "Possible Bates stamp could not be confirmed. Check the original."
+        ]
+        if message and message not in reasons:
+            reasons.append(message)
+
+    def _existing_bates_reason():
+        for r in reasons:
+            if "bates" in r.lower():
+                return r
+        return None
+
+    if accepted_bates is not None:
+        if accepted_bates in band_labels:
+            final_bates = [accepted_bates]
+            _clear_unconfirmed()
+            next_state = {"accepted": accepted_bates, "unresolved": False, "reason": None}
+        else:
+            final_bates = []
+            if accepted_bates in candidate_labels:
+                msg = (
+                    f"Previous Bates label {accepted_bates} was read on this re-run only as text, "
+                    "without its position on the page, so it could not be confirmed. Check the original."
+                )
+            elif candidate_labels:
+                msg = (
+                    f"Previous Bates label {accepted_bates} did not match after re-run; "
+                    "label dropped. Check the original."
+                )
+            else:
+                msg = f"Previous Bates label {accepted_bates} was not found after re-run. Check the original."
+            _set_unconfirmed(msg)
+            next_state = {"accepted": accepted_bates, "unresolved": True, "reason": msg}
+    else:
+        final_bates = []
+        existing_reason = _existing_bates_reason()
+        if was_unresolved or candidate_labels or "unconfirmed_bates" in reason_codes or repaired_failed_page:
+            no_new_label = (
+                "A single-page re-run cannot assign a new Bates label; convert the whole file again "
+                "to reassess it. Check the original."
+            )
+            if existing_reason:
+                msg = existing_reason
+            elif candidate_labels:
+                msg = f"A possible Bates stamp ({candidate_labels[0]}) was read on this re-run. {no_new_label}"
+            elif repaired_failed_page and not was_unresolved:
+                msg = (
+                    "This page could not be read before and no Bates stamp was found after re-run, "
+                    f"while other pages have Bates stamps. {no_new_label}"
+                )
+            else:
+                msg = prev_unresolved_reason or "Possible Bates stamp could not be confirmed. Check the original."
+            _set_unconfirmed(msg)
+            next_state = {"accepted": None, "unresolved": True, "reason": msg}
+        else:
+            next_state = {"accepted": None, "unresolved": False, "reason": None}
+
+    reasons = list(dict.fromkeys(reasons))
+    reason_codes = list(dict.fromkeys(reason_codes))
+    updated = replace(
+        page_report,
+        bates=final_bates,
+        reasons=reasons,
+        reason_codes=reason_codes,
+        needs_review=bool(reasons),
+    )
+    return updated, next_state

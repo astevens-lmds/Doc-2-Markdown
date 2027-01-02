@@ -22,7 +22,7 @@ from typing import Optional
 
 from .. import models
 from ..progress import ProgressEvent
-from .assemble import PageSet, collapse_ranges
+from .assemble import PageSet, collapse_ranges, format_missing_models_warning
 from .model import WindowContext
 from .route import DOCLING, FAST, PER_PAGE, Router, plan_windows
 from .slots import SlotPool, clip_docling_workers, default_workers, shared_slots
@@ -276,11 +276,18 @@ class _Runner:
                       str(self.scratch[0]) if self.scratch else None))
 
     def run(self, kind, jobs, on_result, on_page):
+        needs_docling_window = (
+            kind == "window"
+            and any(engine == DOCLING and getattr(ctx, "allow_docling", True) for engine, ctx, _ in jobs)
+        )
+        if needs_docling_window and not self.docling:
+            if self.pool is not None:
+                self.close()
+            self.docling = True
+            self.workers = self.execution.worker_count(len(jobs), docling=True)
         isolate_docling = (
-            self.docling
-            and kind == "window"
+            needs_docling_window
             and self.execution.min_parallel_windows <= 1
-            and any(engine == DOCLING for engine, _, _ in jobs)
         )
         if self.pool is None and not isolate_docling and (self.workers <= 1 or len(jobs) <= 1):
             return self._run_here(kind, jobs, on_result, on_page)
@@ -292,7 +299,9 @@ class _Runner:
         for job in jobs:
             self._raise_if_cancelled()
             engine, ctx, pages = job
-            use_docling_slot = bool(self.docling and kind == "window" and engine == DOCLING)
+            use_docling_slot = bool(
+                kind == "window" and engine == DOCLING and getattr(ctx, "allow_docling", True)
+            )
             slot = slots.acquire(self.cancelled, docling=use_docling_slot) if slots else None
             if slots and slot is None:
                 self._raise_if_cancelled()
@@ -622,9 +631,13 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
         page_routes = router.route_pages(page_triages)
         plan = plan_windows(selected, page_routes, window)
 
-        # Adjust worker count and slot mode to exact window count if pool hasn't started yet.
+        # Adjust worker count and slot mode to exact window count. If a preflight pool
+        # started without Docling slots and the final plan uses Docling, close it so
+        # Docling windows run in a Docling-budgeted isolated pool.
+        uses_docling = any(eng == DOCLING for _, _, _, eng in plan) and docling_models_ready
+        if runner.pool is not None and uses_docling and not runner.docling:
+            runner.close()
         if runner.pool is None:
-            uses_docling = any(eng == DOCLING for _, _, _, eng in plan) and docling_models_ready
             runner.docling = uses_docling
             runner.workers = execution.worker_count(len(plan), docling=uses_docling)
 
@@ -674,10 +687,15 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
             detect_headers=options.detect_headers,
             ocr_engine=getattr(options, "ocr_engine", "auto"),
             models_dir=resolved_models_dir,
+            allow_docling=bool(docling_models_ready and runner.docling),
             mixed_orientations=mixed_orientations,
             untrusted=set(manifest.get("untrusted", ())),
         )
-        statuses, actual_triages, actual_engines, fallbacks, header_sizes, page_warnings, window_warnings, final_windows, audits = (
+        (
+            statuses, actual_triages, actual_engines, fallbacks, header_sizes,
+            page_warnings, window_warnings, final_windows, audits, missing_model_pages,
+            removed_margins,
+        ) = (
             _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, active_rev,
                       progress, total, docling_models_ready, extra_header_sizes=extra_header_sizes)
         )
@@ -690,10 +708,16 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
             if number in page_kinds:
                 raise ConversionFailed(f"Page {number} has no result. Convert again.")
             statuses[number] = "skipped"
-    warnings = list(dict.fromkeys(window_warnings))
+    dedup_window_warnings = list(dict.fromkeys(window_warnings))
+    warnings = list(dedup_window_warnings)
     for number in selected:
         warnings.extend(page_warnings.get(number, ()))
     method = _doc_method(actual_engines, statuses)
+    stamp_candidates = {
+        n: list(audit.get("_stamps") or ())
+        for n, audit in audits.items()
+        if audit.get("_stamps")
+    }
     bates = validated_bates(audits, len(selected))
     # Review, summaries and volume indexes must all use the same validated series.
     for number, label in bates.items():
@@ -710,9 +734,14 @@ def _convert(run, path, source_name, options, execution, progress, cancel, page_
         metadata=metadata if options.include_metadata else None,
         wrap_xml=options.wrap_xml,
         warnings=warnings,
+        page_warnings={int(n): list(w) for n, w in page_warnings.items() if w},
+        window_warnings=dedup_window_warnings,
+        missing_model_pages=missing_model_pages,
         triages=actual_triages,
         engines=actual_engines,
         fallbacks=fallbacks, audits=audits,
+        removed_margins={n: sorted(keys) for n, keys in removed_margins.items() if keys},
+        stamp_candidates=stamp_candidates,
     )
 
 
@@ -817,6 +846,7 @@ def _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, activ
                 detect_headers=ctx.detect_headers,
                 ocr_engine=ctx.ocr_engine,
                 models_dir=ctx.models_dir,
+                allow_docling=ctx.allow_docling,
                 kinds={n: page_kinds[n] for n in pages},
                 triages={n: page_triages[n] for n in pages},
                 mixed_orientations=ctx.mixed_orientations,
@@ -839,14 +869,11 @@ def _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, activ
         jobs, job_meta = make_jobs(fb_specs)
         runner.run("window", jobs, finished, page_finished)
 
+    missing_model_pages = sorted(set(missing_model_pages))
     if missing_model_pages:
-        label = (f"page {missing_model_pages[0]}" if len(missing_model_pages) == 1
-                 else f"pages {collapse_ranges(missing_model_pages)}")
-        window_warnings.insert(
-            0,
-            f"Docling models are not installed; {label} fell back to local OCR. "
-            f"Run '{models.DOWNLOAD_COMMAND}' (or '{models.OFFLINE_INSTALL_HINT}' offline).",
-        )
+        mm_warning = format_missing_models_warning(missing_model_pages)
+        if mm_warning:
+            window_warnings.insert(0, mm_warning)
 
     final_windows = [(first, last) for first, last, _, _ in plan]
     keep = {run.window_name(first, last) for first, last in final_windows}
@@ -857,8 +884,9 @@ def _run_plan(run, runner, plan, ctx, page_kinds, page_triages, preflight, activ
             except OSError:
                 pass
     from .trust import finalize
-    finalize(run, final_windows, audits, header_sizes, runner._raise_if_cancelled)
+    removed_margins = finalize(run, final_windows, audits, header_sizes, runner._raise_if_cancelled)
     return (
         statuses, actual_triages, actual_engines, fallbacks,
         header_sizes, page_warnings, window_warnings, final_windows, audits,
+        missing_model_pages, removed_margins,
     )

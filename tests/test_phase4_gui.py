@@ -1,5 +1,4 @@
 """Phase 4 GUI backend API, security, launcher, and 16 GB Mac memory tests."""
-import pytest
 import io
 import json
 import os
@@ -18,12 +17,6 @@ from doc2md.launcher import find_app_dir, pick_port
 from .test_api import finished, submit, web  # noqa: F401
 from .test_engine import record_pdf
 from .test_web_pages import allow, by_path, scan_ocr, settled, stopped
-
-
-@pytest.fixture(autouse=True)
-def _rerun_enabled(monkeypatch):
-    """Single-page re-run ships disabled; these tests keep its code covered for the rebuild."""
-    monkeypatch.setattr(app, "RERUN_ENABLED", True)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -788,6 +781,7 @@ def test_phase3b_integration_images_docling_workers_and_rerun_cache_clear(web, t
     assert r.status_code == 200
     assert cleared == [True]
 
-    # When RERUN_ENABLED is False (the release default), rerun returns 404
+    # Feature flag enabled by default; disabling it returns 404
+    assert app.RERUN_ENABLED is True
     monkeypatch.setattr(app, "RERUN_ENABLED", False)
     assert web.post(f"/api/jobs/{pjid}/page/1/rerun", json={"force_ocr": False}).status_code == 404

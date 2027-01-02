@@ -6,7 +6,7 @@ Thank you for your interest in contributing to Doc-2-Markdown — a PDF-to-Markd
 
 1. **Fork** the repository and clone your fork
 2. **Install dependencies:** `uv venv -p 3.12 .venv && uv pip install -r requirements.txt -e ".[dev]"`
-3. **Run tests:** `pytest tests/ -v` and `node --test tests/frontend.test.js`
+3. **Run tests:** `pytest tests/ -v` and `node --test tests/frontend.test.js tests/frontend_safe_render.test.js tests/frontend_rerun_copy.test.js`
 
 ## Project Structure
 
