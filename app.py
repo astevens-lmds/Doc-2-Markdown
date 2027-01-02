@@ -423,10 +423,11 @@ JOB_FIELDS = {"record_version", "record_sha256", "status", "filename", "input_na
               "started_at", "elapsed_s", "model", "provider", "percent", "current", "total",
               "message", "cost_info", "warnings", "page_warnings", "failed_pages",
               "failure_notice_pages", "error", "resumable", "pages", "accounting",
-              "trust_summary", "repeated_margins", "page_counts", "volumes", "estimate", "artifacts",
-              "download_name", "volumes_name", "unverified", "output_format", "page_range",
-              "page_details", "page_map", "source_sha256", "screen_findings", "has_source_preview",
-              "needs_review_count", "preset", "low_memory", "recovery_pending"}
+              "trust_summary", "repeated_margins", "bates_state", "page_counts", "volumes",
+              "estimate", "artifacts", "download_name", "volumes_name", "unverified",
+              "output_format", "page_range", "page_details", "page_map", "source_sha256",
+              "screen_findings", "has_source_preview", "needs_review_count", "preset",
+              "low_memory", "recovery_pending"}
 _RECORD_DIGEST_FIELDS = (
     "record_version",
     "status",
@@ -445,6 +446,7 @@ _RECORD_DIGEST_FIELDS = (
     "accounting",
     "trust_summary",
     "repeated_margins",
+    "bates_state",
     "page_range",
     "pages",
     "volumes",
@@ -787,6 +789,28 @@ def _expected_text_blank_pages(pdf_path, blank_page_nums):
 _UI_REASON_RE = re.compile(
     r"^(?:Blank page \(text expected\)|Low text \(\d+ chars\)|Possible failed redaction|Hidden text flagged)$"
 )
+
+
+def _initial_bates_state(page_details):
+    """Build per-page Bates baseline (originally accepted label and unresolved state) from page_details."""
+    state = {}
+    for d in page_details or ():
+        num = d.get("number")
+        if type(num) is not int or num < 1:
+            continue
+        bates_list = d.get("bates") if isinstance(d.get("bates"), list) else []
+        accepted = bates_list[0] if bates_list and isinstance(bates_list[0], str) else None
+        codes = d.get("reason_codes") if isinstance(d.get("reason_codes"), list) else []
+        unresolved = "unconfirmed_bates" in codes
+        if accepted is not None or unresolved:
+            reasons = d.get("reasons") if isinstance(d.get("reasons"), list) else []
+            reason = next((r for r in reasons if isinstance(r, str) and "bates" in r.lower()), None)
+            state[str(num)] = {
+                "accepted": accepted,
+                "unresolved": bool(unresolved),
+                "reason": reason if unresolved else None,
+            }
+    return state
 
 
 def _page_report_from_detail(prev):
@@ -1866,6 +1890,9 @@ def _run_pages(job_id, job_dir):
                 for key in keys:
                     repeated_margins.setdefault(key, []).append(int(pnum))
             terminal_patch["repeated_margins"] = repeated_margins
+        bates_state = _initial_bates_state(page_details)
+        if bates_state:
+            terminal_patch["bates_state"] = bates_state
         state = _get_job(job_id) or state
         digest_state = dict(state)
         digest_state.update(terminal_patch)
@@ -2584,6 +2611,20 @@ def _validate_job_record(directory, state, *, verified=None, require_map_match=F
     if "source_sha256" in state and state["source_sha256"] is not None:
         if not isinstance(state["source_sha256"], str) or not _SHA256_RE.match(state["source_sha256"]):
             return False, None
+
+    if "bates_state" in state and state["bates_state"] is not None:
+        bs = state["bates_state"]
+        if not isinstance(bs, dict):
+            return False, None
+        for k, v in bs.items():
+            if (
+                not isinstance(k, str) or not k.isdigit() or int(k) < 1
+                or not isinstance(v, dict)
+                or not (v.get("accepted") is None or isinstance(v.get("accepted"), str))
+                or type(v.get("unresolved")) is not bool
+                or not (v.get("reason") is None or isinstance(v.get("reason"), str))
+            ):
+                return False, None
 
     ci = state.get("cost_info") if isinstance(state.get("cost_info"), dict) else None
     has_page_meta = bool(
@@ -3433,7 +3474,7 @@ def rerun_job_page(job_id, page_num):
     from doc2md.engine.assemble import page_marker_bytes, splice_page_stream
     from doc2md.engine.docling_engine import clear_converter_cache
     from doc2md.engine.slots import default_workers, shared_slots
-    from doc2md.engine.trust import reconcile_rerun_bates, strip_rerun_margins
+    from doc2md.engine.trust import reconcile_rerun_bates
     from doc2md.errors import Cancelled
     from doc2md.results import trust_summary_for_pages
 
@@ -3652,59 +3693,50 @@ def rerun_job_page(job_id, page_num):
                 cancelled=True,
             ), 409
 
-        # Apply the job's stored repeated header/footer strip targets to the re-run page
-        # (never stripping Bates stamps or protected lines; flag if margins had to be kept).
-        updated_repeated_margins = state.get("repeated_margins")
+        # Never strip lines on a single-page re-run (a single page cannot verify a multi-page
+        # run and must never risk deleting body text). Keep all text and flag for review.
         if strip_repeated_headers_footers:
-            if isinstance(updated_repeated_margins, dict):
-                target_keys = {
-                    line for line, pages in updated_repeated_margins.items()
-                    if isinstance(line, str) and isinstance(pages, list)
-                    and (page_num in pages or (prev_status == "failed" and (page_num - 1) in pages))
-                }
-                if target_keys:
-                    new_body_text, page_report, removed_count = strip_rerun_margins(
-                        new_body_text, page_report, target_keys, bates_prefix=bates_prefix,
-                    )
-                    if removed_count == 0:
-                        kept_note = "Repeated headers and footers were kept on this re-run page."
-                        page_report = dataclass_replace(
-                            page_report,
-                            reasons=list(dict.fromkeys([*page_report.reasons, kept_note])),
-                            needs_review=True,
-                        )
-                    elif prev_status == "failed":
-                        updated_repeated_margins = {
-                            k: (sorted(set(v) | {page_num}) if k in target_keys and page_num not in v else list(v))
-                            for k, v in updated_repeated_margins.items()
-                            if isinstance(k, str) and isinstance(v, list)
-                        }
-            else:
-                kept_note = "Repeated headers and footers were kept on this re-run page."
-                page_report = dataclass_replace(
-                    page_report,
-                    reasons=list(dict.fromkeys([*page_report.reasons, kept_note])),
-                    needs_review=True,
-                )
+            kept_note = "Re-run page kept its repeated header/footer lines."
+            page_report = dataclass_replace(
+                page_report,
+                reasons=list(dict.fromkeys([*page_report.reasons, kept_note])),
+                needs_review=True,
+            )
 
-        # Reconcile Bates labels against the whole document's stored series without modifying
-        # any other page. A wrong label is worse than a missing one; missing labels are flagged.
-        other_bates = {
-            d["number"]: d["bates"][0]
-            for d in old_details
-            if d["number"] != page_num and d["status"] != "skipped"
-            and isinstance(d.get("bates"), list) and d["bates"]
-            and isinstance(d["bates"][0], str)
-        }
-        page_report = reconcile_rerun_bates(
-            page_report,
-            new_body_text,
-            prev_bates=prev_entry.get("bates") if isinstance(prev_entry.get("bates"), list) else (),
-            other_bates=other_bates,
-            total_selected=len(expected_pages),
-            stamp_candidates=stamp_candidates,
-            prev_status=prev_status,
+        # Bates on re-run: confirm only, never discover or change labels. Persist the originally
+        # accepted label and unresolved state separately from the current display label so retries
+        # and restarts never forget dropped or unconfirmed stamps.
+        prev_bates_state = state.get("bates_state")
+        if isinstance(prev_bates_state, dict):
+            next_bates_state = {
+                str(k): dict(v) for k, v in prev_bates_state.items()
+                if isinstance(k, str) and isinstance(v, dict)
+            }
+        else:
+            next_bates_state = _initial_bates_state(old_details)
+        page_bates_entry = next_bates_state.get(str(page_num)) or {}
+        accepted_bates = (
+            page_bates_entry.get("accepted")
+            if isinstance(page_bates_entry.get("accepted"), str)
+            else None
         )
+        was_unresolved = bool(page_bates_entry.get("unresolved", False))
+        prev_unresolved_reason = (
+            page_bates_entry.get("reason")
+            if isinstance(page_bates_entry.get("reason"), str)
+            else None
+        )
+        page_report, updated_bates_entry = reconcile_rerun_bates(
+            page_report,
+            accepted_bates=accepted_bates,
+            was_unresolved=was_unresolved,
+            prev_unresolved_reason=prev_unresolved_reason,
+            stamp_candidates=stamp_candidates,
+        )
+        if updated_bates_entry["accepted"] is not None or updated_bates_entry["unresolved"]:
+            next_bates_state[str(page_num)] = updated_bates_entry
+        else:
+            next_bates_state.pop(str(page_num), None)
 
         # Stream-verify output.md again while splicing only page_num's byte span into output.next.md.
         splice_info = {}
@@ -3850,8 +3882,8 @@ def rerun_job_page(job_id, page_num):
             needs_review_count=sum(1 for p in new_details if p.get("needs_review")),
             updated_at=time.time(),
         )
-        if updated_repeated_margins is not None:
-            next_state["repeated_margins"] = updated_repeated_margins
+        if next_bates_state or isinstance(prev_bates_state, dict):
+            next_state["bates_state"] = next_bates_state
         next_state.pop("recovery_pending", None)
         next_state["record_sha256"] = _compute_record_digest(next_state)
         if not _validate_job_record(

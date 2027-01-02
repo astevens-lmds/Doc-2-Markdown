@@ -3,7 +3,7 @@
 [![Python 3.11–3.13](https://img.shields.io/badge/python-3.11%E2%80%933.13-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**Version 3.3.0a1 · Internal firm use only.** Convert PDF, DOCX, TIFF (multi-page), JPG, PNG, TXT, MSG, EML, EPUB and MOBI documents to Markdown on this Mac. Nothing ever leaves your computer.
+**Version 3.3.0a2 · Internal firm use only.** Convert PDF, DOCX, TIFF (multi-page), JPG, PNG, TXT, MSG, EML, EPUB and MOBI documents to Markdown on this Mac. Nothing ever leaves your computer.
 
 ## Getting started (for attorneys, paralegals & staff)
 

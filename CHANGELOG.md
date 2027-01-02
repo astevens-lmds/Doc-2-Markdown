@@ -30,8 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Phase 3c / S3 audit preservation on page re-run:**
     - Passed the job's stored `keep_pleading_numbers`, `strip_repeated_headers_footers`, and `bates_prefix` options into single-page re-runs, and preserved every untouched page's full `PageReport` audit fields (`lost_chars`, `lost_ratio`, `lost_digits`, `bates`, `reasons`, `reason_codes`, margin/pleading counts) while remaining compatible with legacy `job.json` records that lack Phase 3c fields.
     - Recomputed `trust_summary` and `needs_review_count` from the updated page reports and refreshed the review header summary immediately after a re-run.
-    - Stored detected repeated margin lines per job (`repeated_margins`) when margin stripping is enabled so re-run pages keep stripped running headers without stripping Bates stamps or protected lines (and flag re-run pages with a visible note when margins had to be kept).
-    - Reconciled re-run Bates labels against the document's stored series without changing other pages: matching labels are kept, missing or changed labels are dropped and flagged (never relabelled), newly recovered candidates are re-validated with `consistent_bates`, and coverage/per-prefix ranges stay consistent.
+    - When repeated header/footer stripping is enabled, re-run pages keep all of their margins and body text (never stripping lines on a single-page re-run) with a visible review note (`Re-run page kept its repeated header/footer lines.`), and lost-text counts reflect the full page text.
+    - Re-run Bates handling is confirm-only: a re-run confirms or drops a page's previously accepted Bates label using stamp-band evidence (never searching body text), never adds or changes a label, persists the originally accepted label and unresolved state in the verified record across retries and restarts until the original label is confirmed again, and leaves all other pages' labels, flags, per-prefix ranges, and coverage untouched.
 
 ## [3.3.0a1] - 2027-01-01 — Page review and legal records
 

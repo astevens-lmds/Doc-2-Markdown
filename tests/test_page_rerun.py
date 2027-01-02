@@ -2105,10 +2105,11 @@ def test_s3_rerun_preserves_keep_pleading_numbers_and_bates_prefix(web, tmp_path
     assert spans_after[2] == spans_before[2]
 
 
-def test_s3_rerun_strip_repeated_headers_footers_keeps_strip_and_bates(web, tmp_path):
-    """S3.4: Re-run on a job with strip_repeated_headers_footers=True does not restore
-    the stripped running header, keeps the first copy on page 1, always preserves the
-    Bates stamp, and flags a legacy job without stored margins with a visible note."""
+def test_s3_rerun_strip_repeated_headers_footers_keeps_margins_and_bates(web, tmp_path):
+    """S3.4 (conservative): Re-run on a job with strip_repeated_headers_footers=True keeps
+    all of the re-run page's text/margins (never stripping lines on a single-page re-run),
+    preserves Bates and protected lines, shows a visible review note, reflects full text
+    in lost-text counts, and leaves other pages untouched."""
     from doc2md.lab import synthetic
 
     pdf = tmp_path / "running_bates.pdf"
@@ -2135,17 +2136,20 @@ def test_s3_rerun_strip_repeated_headers_footers_keeps_strip_and_bates(web, tmp_
     assert "Synthetic clinic record" not in spans_before[2].decode("utf-8")
     assert "LMDS-000124" in spans_before[2].decode("utf-8")
 
-    # 1. Re-run page 2: running header stays stripped, protected line & Bates stamp stay intact.
+    # 1. Re-run page 2: keeps all text (including margins and Bates), adds visible note,
+    #    reports 0 running_lines_removed on page 2, and leaves pages 1, 3, 4 byte-identical.
     rerun2 = web.post(f"/api/jobs/{job_id}/page/2/rerun", json={"force_ocr": False})
     assert rerun2.status_code == 200
-    assert "Synthetic clinic record" not in rerun2.json["markdown"]
+    assert "Synthetic clinic record" in rerun2.json["markdown"]
     assert "Confidential copy" in rerun2.json["markdown"]
     assert "LMDS-000124" in rerun2.json["markdown"]
     assert rerun2.json["page"]["bates"] == ["LMDS-000124"]
-    assert rerun2.json["page"]["running_lines_removed"] == 1
-    assert "1 repeated margin line removed" in rerun2.json["page"]["reasons"]
+    assert rerun2.json["page"]["running_lines_removed"] == 0
+    assert rerun2.json["page"]["lost_chars"] == 0
+    assert rerun2.json["page"]["needs_review"] is True
+    assert "Re-run page kept its repeated header/footer lines." in rerun2.json["page"]["reasons"]
     ts2 = rerun2.json["job"]["trust_summary"]
-    assert ts2["running_lines_removed"] == 3
+    assert ts2["running_lines_removed"] == 2  # pages 3 and 4 still have 1 each
     assert ts2["first_bates"] == "LMDS-000123"
     assert ts2["last_bates"] == "LMDS-000126"
     assert ts2["pages_with_bates"] == 4
@@ -2156,29 +2160,14 @@ def test_s3_rerun_strip_repeated_headers_footers_keeps_strip_and_bates(web, tmp_
     assert spans_after2[3] == spans_before[3]
     assert spans_after2[4] == spans_before[4]
 
-    # 2. Re-run page 1 (first copy in the run): keeps first copy of header and its Bates stamp.
+    # 2. Re-run page 1: also keeps all text and Bates stamp with the visible note.
     rerun1 = web.post(f"/api/jobs/{job_id}/page/1/rerun", json={"force_ocr": False})
     assert rerun1.status_code == 200
     assert "Synthetic clinic record" in rerun1.json["markdown"]
     assert "LMDS-000123" in rerun1.json["markdown"]
     assert rerun1.json["page"]["bates"] == ["LMDS-000123"]
     assert rerun1.json["page"]["running_lines_removed"] == 0
-
-    # 3. Older job without stored repeated_margins: skips strip and shows a visible note while keeping Bates.
-    job_dir = app.TEMP_DIR / job_id
-    rec = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
-    rec.pop("repeated_margins", None)
-    rec["record_sha256"] = app._compute_record_digest(rec)
-    (job_dir / "job.json").write_text(json.dumps(rec), encoding="utf-8")
-    _codex_restart()
-    assert app._get_job(job_id)["status"] == "done"
-
-    rerun_legacy = web.post(f"/api/jobs/{job_id}/page/2/rerun", json={"force_ocr": False})
-    assert rerun_legacy.status_code == 200
-    assert "LMDS-000124" in rerun_legacy.json["markdown"]
-    assert rerun_legacy.json["page"]["bates"] == ["LMDS-000124"]
-    assert rerun_legacy.json["page"]["needs_review"] is True
-    assert any("kept on this re-run page" in r.lower() for r in rerun_legacy.json["page"]["reasons"])
+    assert "Re-run page kept its repeated header/footer lines." in rerun1.json["page"]["reasons"]
 
 
 def test_s3_rerun_stamped_production_bates_rules(web, tmp_path, monkeypatch):
@@ -2505,3 +2494,426 @@ def test_s3_rerun_multi_prefix_bates_ranges_stay_consistent(web, tmp_path, monke
     assert ts["bates_range_incomplete"] is True
     assert dropped.json["page"]["bates"] == []
     assert "unconfirmed_bates" in dropped.json["page"]["reason_codes"]
+
+
+# ---- Codex review 5 regression tests (confirm-only Bates, persistent unresolved state, no re-run strip) ----
+
+
+def test_codex_r5_finding1_constant_header_never_promoted_on_rerun(web, tmp_path):
+    """Codex review 5 finding 1: a repeated document identifier (DEF-000999) in the header
+    must never become a confirmed Bates label on an unreadable or unstamped last page,
+    nor in a second PL production after four DEF pages."""
+    # Case 1a: constant header DEF-000999 + unreadable DEF-00010X on page 4, with bates_prefix=DEF.
+    pdf = tmp_path / "const_header_unreadable.pdf"
+    doc = pymupdf.open()
+    for idx, footer in enumerate(["DEF-000101", "DEF-000102", "DEF-000103", "DEF-00010X"], 1):
+        page = doc.new_page(width=612, height=792)
+        page.insert_text((60, 36), "DEF-000999", fontsize=10)
+        page.insert_text((72, 220), f"Synthetic clinical progress note page {idx}.", fontsize=11)
+        page.insert_text((430, 766), footer, fontsize=10)
+    doc.save(str(pdf))
+    doc.close()
+
+    resp = submit(web, pdf.name, pdf.read_bytes(), bates_prefix="DEF")
+    assert resp.status_code == 200
+    job_id = resp.json["job_id"]
+    state = settled(web, job_id)
+    assert state["trust_summary"]["pages_with_bates"] == 3
+    assert state["trust_summary"]["last_bates"] == "DEF-000103"
+    assert state["page_details"][3]["bates"] == []
+    assert "unconfirmed_bates" in state["page_details"][3]["reason_codes"]
+
+    rerun = web.post(f"/api/jobs/{job_id}/page/4/rerun", json={"force_ocr": False})
+    assert rerun.status_code == 200
+    p4 = rerun.json["page"]
+    assert p4["bates"] == []
+    assert p4["needs_review"] is True
+    assert "unconfirmed_bates" in p4["reason_codes"]
+    ts = rerun.json["job"]["trust_summary"]
+    assert ts["pages_with_bates"] == 3
+    assert ts["first_bates"] == "DEF-000101"
+    assert ts["last_bates"] == "DEF-000103"
+    assert ts["bates_range_incomplete"] is True
+
+    # Case 1b: unstamped last page without bates_prefix must also never accept DEF-000999.
+    pdf_unstamped = tmp_path / "const_header_unstamped_last.pdf"
+    doc = pymupdf.open()
+    for idx, footer in enumerate(["DEF-000101", "DEF-000102", "DEF-000103", ""], 1):
+        page = doc.new_page(width=612, height=792)
+        page.insert_text((60, 36), "DEF-000999", fontsize=10)
+        page.insert_text((72, 220), f"Synthetic encounter summary page {idx}.", fontsize=11)
+        if footer:
+            page.insert_text((430, 766), footer, fontsize=10)
+    doc.save(str(pdf_unstamped))
+    doc.close()
+
+    resp2 = submit(web, pdf_unstamped.name, pdf_unstamped.read_bytes())
+    assert resp2.status_code == 200
+    job2 = resp2.json["job_id"]
+    settled(web, job2)
+    rerun2 = web.post(f"/api/jobs/{job2}/page/4/rerun", json={"force_ocr": False})
+    assert rerun2.status_code == 200
+    assert rerun2.json["page"]["bates"] == []
+    assert "unconfirmed_bates" in rerun2.json["page"]["reason_codes"]
+    assert rerun2.json["job"]["trust_summary"]["last_bates"] == "DEF-000103"
+    assert rerun2.json["job"]["trust_summary"]["pages_with_bates"] == 3
+
+    # Case 1c: second production PL-000999 constant header after four DEF pages.
+    pdf_two_prod = tmp_path / "two_prod_pl999.pdf"
+    doc = pymupdf.open()
+    for idx in range(1, 5):
+        page = doc.new_page(width=612, height=792)
+        page.insert_text((72, 220), f"Defense production page {idx}.", fontsize=11)
+        page.insert_text((430, 766), f"DEF-00010{idx}", fontsize=10)
+    for idx, footer in enumerate(["PL-000201", "PL-000202", "PL-000203", "PL-00020X"], 5):
+        page = doc.new_page(width=612, height=792)
+        page.insert_text((60, 36), "PL-000999", fontsize=10)
+        page.insert_text((72, 220), f"Plaintiff production page {idx}.", fontsize=11)
+        page.insert_text((430, 766), footer, fontsize=10)
+    doc.save(str(pdf_two_prod))
+    doc.close()
+
+    resp3 = submit(web, pdf_two_prod.name, pdf_two_prod.read_bytes())
+    assert resp3.status_code == 200
+    job3 = resp3.json["job_id"]
+    state3 = settled(web, job3)
+    orig_ranges = state3["trust_summary"]["bates_ranges"]
+    assert orig_ranges == [
+        {"prefix": "DEF", "first_bates": "DEF-000101", "last_bates": "DEF-000104", "pages_with_bates": 4},
+        {"prefix": "PL", "first_bates": "PL-000201", "last_bates": "PL-000203", "pages_with_bates": 3},
+    ]
+    rerun3 = web.post(f"/api/jobs/{job3}/page/8/rerun", json={"force_ocr": False})
+    assert rerun3.status_code == 200
+    assert rerun3.json["page"]["bates"] == []
+    assert "unconfirmed_bates" in rerun3.json["page"]["reason_codes"]
+    assert rerun3.json["job"]["trust_summary"]["bates_ranges"] == orig_ranges
+
+
+def test_codex_r5_finding1_duplicate_and_unsupported_inset_stay_rejected(web, tmp_path):
+    """Codex review 5 finding 1 variants: a duplicate final label (107, 108, 109, 109) and
+    an unsupported top-left inset stamp must remain unlabeled and flagged on re-run."""
+    # Duplicate 107, 108, 109, 109
+    pdf_dup = _build_stamped_production_pdf(
+        tmp_path / "dup_109.pdf",
+        ["DEF-000107", "DEF-000108", "DEF-000109", "DEF-000109"],
+    )
+    r_dup = submit(web, pdf_dup.name, pdf_dup.read_bytes())
+    assert r_dup.status_code == 200
+    jid_dup = r_dup.json["job_id"]
+    st_dup = settled(web, jid_dup)
+    assert st_dup["page_details"][3]["bates"] == []
+    assert "unconfirmed_bates" in st_dup["page_details"][3]["reason_codes"]
+
+    rr_dup = web.post(f"/api/jobs/{jid_dup}/page/4/rerun", json={"force_ocr": False})
+    assert rr_dup.status_code == 200
+    assert rr_dup.json["page"]["bates"] == []
+    assert rr_dup.json["page"]["needs_review"] is True
+    assert "unconfirmed_bates" in rr_dup.json["page"]["reason_codes"]
+    assert rr_dup.json["job"]["trust_summary"]["pages_with_bates"] == st_dup["trust_summary"]["pages_with_bates"]
+
+    # Unsupported top-left inset stamp on page 3 at (65, 83) among bottom-right 101, 102, 104
+    pdf_inset = tmp_path / "unsupported_inset.pdf"
+    doc = pymupdf.open()
+    for idx in range(1, 5):
+        page = doc.new_page(width=612, height=792)
+        page.insert_text((72, 260), f"Synthetic medical record body page {idx}.", fontsize=11)
+        if idx == 3:
+            page.insert_text((65, 83), "DEF-000103", fontsize=10)
+        else:
+            page.insert_text((430, 766), f"DEF-00010{idx}", fontsize=10)
+    doc.save(str(pdf_inset))
+    doc.close()
+
+    r_ins = submit(web, pdf_inset.name, pdf_inset.read_bytes())
+    assert r_ins.status_code == 200
+    jid_ins = r_ins.json["job_id"]
+    st_ins = settled(web, jid_ins)
+    assert st_ins["page_details"][2]["bates"] == []
+    assert "unconfirmed_bates" in st_ins["page_details"][2]["reason_codes"]
+    assert st_ins["trust_summary"]["pages_with_bates"] == 3
+
+    rr_ins = web.post(f"/api/jobs/{jid_ins}/page/3/rerun", json={"force_ocr": False})
+    assert rr_ins.status_code == 200
+    assert rr_ins.json["page"]["bates"] == []
+    assert rr_ins.json["page"]["needs_review"] is True
+    assert "unconfirmed_bates" in rr_ins.json["page"]["reason_codes"]
+    assert rr_ins.json["job"]["trust_summary"]["pages_with_bates"] == 3
+
+
+def test_codex_r5_finding2_unresolved_bates_persists_across_retries_restarts_and_misreads(
+    web, tmp_path, monkeypatch
+):
+    """Codex review 5 finding 2: a dropped Bates stamp persists its originally accepted label
+    and unresolved state across repeated retries and restarts; repeated conflicting readings
+    (DEF-000994) never become accepted; only confirming the original stamp clears the flag."""
+    pdf = tmp_path / "faint_footer.pdf"
+    doc = pymupdf.open()
+    for idx in range(1, 5):
+        page = doc.new_page(width=612, height=792)
+        for line_i in range(6):
+            page.insert_text(
+                (54, 120 + line_i * 28),
+                f"Synthetic outpatient note page {idx} line {line_i + 1}.",
+                fontsize=13,
+            )
+        if idx == 2:
+            page.insert_text((425, 765), "DEF-000102", fontsize=3, fontname="helv", color=(0.93, 0.93, 0.93))
+        else:
+            page.insert_text((425, 765), f"DEF-00010{idx}", fontsize=10)
+    doc.save(str(pdf))
+    doc.close()
+
+    resp = submit(web, pdf.name, pdf.read_bytes())
+    assert resp.status_code == 200
+    job_id = resp.json["job_id"]
+    state = settled(web, job_id)
+    assert state["trust_summary"]["pages_with_bates"] == 4
+    assert state["bates_state"]["2"] == {"accepted": "DEF-000102", "unresolved": False, "reason": None}
+
+    def _stub_missed_footer(*_a, **_kw):
+        class _Body:
+            stamp_candidates = {}
+
+            def iter_pages(self):
+                yield (2, "\n".join(f"Synthetic outpatient note page 2 line {i}." for i in range(1, 7)))
+
+        return SimpleNamespace(
+            pages=(PageReport(2, "ok", triage="scan_standard", engine="docling"),),
+            body=_Body(),
+            warnings=(),
+            status="ok",
+            release=lambda: None,
+        )
+
+    # First missed-footer re-run drops DEF-000102 and sets unresolved=True.
+    with monkeypatch.context() as mp:
+        mp.setattr(doc2md, "convert", _stub_missed_footer)
+        rr1 = web.post(f"/api/jobs/{job_id}/page/2/rerun", json={"force_ocr": True})
+    assert rr1.status_code == 200
+    assert rr1.json["page"]["bates"] == []
+    assert rr1.json["page"]["needs_review"] is True
+    assert "unconfirmed_bates" in rr1.json["page"]["reason_codes"]
+    assert rr1.json["job"]["needs_review_count"] == 1
+    assert rr1.json["job"]["bates_state"]["2"]["accepted"] == "DEF-000102"
+    assert rr1.json["job"]["bates_state"]["2"]["unresolved"] is True
+
+    # Restart server, then repeat the exact same missed-footer re-run: must stay flagged!
+    _codex_restart()
+    assert app._get_job(job_id)["status"] == "done"
+    with monkeypatch.context() as mp:
+        mp.setattr(doc2md, "convert", _stub_missed_footer)
+        rr2 = web.post(f"/api/jobs/{job_id}/page/2/rerun", json={"force_ocr": True})
+    assert rr2.status_code == 200
+    assert rr2.json["page"]["bates"] == []
+    assert rr2.json["page"]["needs_review"] is True
+    assert "unconfirmed_bates" in rr2.json["page"]["reason_codes"]
+    assert any("DEF-000102" in r for r in rr2.json["page"]["reasons"])
+    assert rr2.json["job"]["needs_review_count"] == 1
+    assert rr2.json["job"]["trust_summary"]["pages_with_bates"] == 3
+
+    # Confirming the original label via text layer clears unresolved and restores 4/4 coverage.
+    rr3 = web.post(f"/api/jobs/{job_id}/page/2/rerun", json={"force_ocr": False})
+    assert rr3.status_code == 200
+    assert rr3.json["page"]["bates"] == ["DEF-000102"]
+    assert rr3.json["page"]["needs_review"] is False
+    assert "unconfirmed_bates" not in rr3.json["page"]["reason_codes"]
+    assert rr3.json["job"]["needs_review_count"] == 0
+    assert rr3.json["job"]["trust_summary"]["pages_with_bates"] == 4
+    assert rr3.json["job"]["bates_state"]["2"] == {"accepted": "DEF-000102", "unresolved": False, "reason": None}
+
+    # Repeated conflicting OCR reading (DEF-000994 on page 4 twice with restart) never accepts 994.
+    def _stub_misread_994(*_a, **_kw):
+        class _Body:
+            stamp_candidates = {4: [("DEF-000994", "bottom", 0.7, False)]}
+
+            def iter_pages(self):
+                yield (4, "Synthetic outpatient note page 4.\n\nDEF-000994")
+
+        return SimpleNamespace(
+            pages=(PageReport(4, "ok", triage="scan_standard", engine="pymupdf", bates=["DEF-000994"]),),
+            body=_Body(),
+            warnings=(),
+            status="ok",
+            release=lambda: None,
+        )
+
+    for attempt in range(2):
+        with monkeypatch.context() as mp:
+            mp.setattr(doc2md, "convert", _stub_misread_994)
+            rr_bad = web.post(f"/api/jobs/{job_id}/page/4/rerun", json={"force_ocr": True})
+        assert rr_bad.status_code == 200, f"attempt {attempt}"
+        assert rr_bad.json["page"]["bates"] == []
+        assert rr_bad.json["page"]["needs_review"] is True
+        assert "unconfirmed_bates" in rr_bad.json["page"]["reason_codes"]
+        assert any("DEF-000104" in r for r in rr_bad.json["page"]["reasons"])
+        assert rr_bad.json["job"]["trust_summary"]["last_bates"] == "DEF-000103"
+        assert rr_bad.json["job"]["trust_summary"]["pages_with_bates"] == 3
+        assert rr_bad.json["job"]["bates_state"]["4"]["accepted"] == "DEF-000104"
+        assert rr_bad.json["job"]["bates_state"]["4"]["unresolved"] is True
+        _codex_restart()
+
+
+def test_codex_r5_body_citation_never_masks_missing_footer(web, tmp_path, monkeypatch):
+    """Codex review 5 related high finding: a body citation 'See DEF-000102 for further
+    information.' must never confirm a missing footer Bates stamp on re-run."""
+    pdf = tmp_path / "body_citation.pdf"
+    doc = pymupdf.open()
+    for idx in range(1, 5):
+        page = doc.new_page(width=612, height=792)
+        for line_i in range(6):
+            page.insert_text((54, 120 + line_i * 28), f"Synthetic record page {idx} line {line_i + 1}.", fontsize=13)
+        if idx == 2:
+            page.insert_text((54, 520), "See DEF-000102 for further information.", fontsize=13)
+            page.insert_text((425, 765), "DEF-000102", fontsize=3, fontname="helv", color=(0.93, 0.93, 0.93))
+        else:
+            page.insert_text((425, 765), f"DEF-00010{idx}", fontsize=10)
+    doc.save(str(pdf))
+    doc.close()
+
+    resp = submit(web, pdf.name, pdf.read_bytes())
+    assert resp.status_code == 200
+    job_id = resp.json["job_id"]
+    state = settled(web, job_id)
+    assert state["trust_summary"]["pages_with_bates"] == 4
+
+    # Re-run omits footer (no stamp-band candidate) while body still contains "See DEF-000102..."
+    def _stub_body_only(*_a, **_kw):
+        class _Body:
+            stamp_candidates = {}
+
+            def iter_pages(self):
+                yield (
+                    2,
+                    "Synthetic record page 2 line 1.\n\nSee DEF-000102 for further information.",
+                )
+
+        return SimpleNamespace(
+            pages=(PageReport(2, "ok", triage="scan_standard", engine="docling"),),
+            body=_Body(),
+            warnings=(),
+            status="ok",
+            release=lambda: None,
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(doc2md, "convert", _stub_body_only)
+        rr = web.post(f"/api/jobs/{job_id}/page/2/rerun", json={"force_ocr": True})
+    assert rr.status_code == 200
+    assert "See DEF-000102 for further information." in rr.json["markdown"]
+    assert rr.json["page"]["bates"] == []
+    assert rr.json["page"]["needs_review"] is True
+    assert "unconfirmed_bates" in rr.json["page"]["reason_codes"]
+    assert rr.json["job"]["trust_summary"]["pages_with_bates"] == 3
+
+
+def test_codex_r5_finding3_strip_never_deletes_clinical_body_line_on_rerun(web, tmp_path, monkeypatch):
+    """Codex review 5 finding 3: repairing a failed page when strip_repeated_headers_footers=True
+    must never delete a body line ('No known allergies') that matches a margin line on pages 1-3,
+    must not extend repeated_margins, must keep full lost-text counts, and must show the kept-margins note."""
+    pdf = tmp_path / "clinical_body_nka.pdf"
+    doc = pymupdf.open()
+    for idx in range(1, 4):
+        page = doc.new_page(width=612, height=792)
+        page.insert_text((72, 28), "No known allergies", fontsize=10)
+        page.insert_text((72, 240), f"Routine clinic summary for page {idx}.", fontsize=12)
+    p4 = doc.new_page(width=612, height=792)
+    p4.insert_text((72, 290), "Surgical history", fontsize=12)
+    p4.insert_text((72, 326), "No known allergies", fontsize=12)
+    p4.insert_text((72, 362), "Vaccinations current.", fontsize=12)
+    p4.insert_text((72, 398), "Follow up in one month.", fontsize=12)
+    doc.save(str(pdf))
+    doc.close()
+
+    resp = submit(web, pdf.name, pdf.read_bytes(), strip_repeated_headers_footers="true")
+    assert resp.status_code == 200
+    job_id = resp.json["job_id"]
+    state = settled(web, job_id)
+    assert state["repeated_margins"] == {"No known allergies": [2, 3]}
+
+    # Simulate initial OCR failure on page 4 (partial job with page 4 failed), then repair page 4.
+    job_dir = app.TEMP_DIR / job_id
+    rec = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+    rec["status"] = "partial"
+    rec["failed_pages"] = [4]
+    rec["failure_notice_pages"] = [4]
+    rec["download_name"] = Path(rec["filename"]).stem + ".partial.md"
+    rec["page_counts"] = {"ok": 3, "blank": 0, "failed": 1, "skipped": 0}
+    rec["cost_info"]["failed_pages"] = [4]
+    rec["page_details"][3]["status"] = "failed"
+    rec["page_details"][3]["needs_review"] = True
+    rec["page_details"][3]["reasons"] = ["OCR or extraction failed"]
+    rec["needs_review_count"] = sum(1 for d in rec["page_details"] if d["needs_review"])
+    rec["record_sha256"] = app._compute_record_digest(rec)
+    (job_dir / "job.json").write_text(json.dumps(rec), encoding="utf-8")
+    _codex_restart()
+    assert app._get_job(job_id)["status"] == "partial"
+
+    rr = web.post(f"/api/jobs/{job_id}/page/4/rerun", json={"force_ocr": False})
+    assert rr.status_code == 200
+    md4 = rr.json["markdown"]
+    for clinical in ("Surgical history", "No known allergies", "Vaccinations current.", "Follow up in one month."):
+        assert clinical in md4
+    assert rr.json["page"]["running_lines_removed"] == 0
+    assert rr.json["page"]["lost_chars"] == 0
+    assert rr.json["page"]["source_chars"] >= 65
+    assert "Re-run page kept its repeated header/footer lines." in rr.json["page"]["reasons"]
+    # Stored repeated_margins must never be extended to page 4.
+    assert rr.json["job"]["repeated_margins"] == {"No known allergies": [2, 3]}
+
+
+def test_codex_r5_stored_header_tall_page_keeps_all_lines_with_note(web, tmp_path):
+    """Codex review 5 related medium finding: tall 612x1800 pages with protected lines,
+    custom bates_prefix=Xyz, unprotected 'Surgical records' header, repeated footer, and
+    Bates stamps keep every line on re-run with a visible kept-margins note."""
+    pdf = tmp_path / "tall_headers.pdf"
+    doc = pymupdf.open()
+    top_lines = [
+        (62, 10, "Patient: Alex Doe", "helv"),
+        (92, 42, "MRN: 121212", "hebo"),
+        (62, 74, "DOB: 01/05/2001", "helv"),
+        (92, 106, "Xyz-12", "hebo"),
+        (62, 138, "Surgical records", "helv"),
+    ]
+    for idx in range(1, 5):
+        page = doc.new_page(width=612, height=1800)
+        for x, y, text, font in top_lines:
+            page.insert_text((x, y), text, fontsize=6, fontname=font)
+        for body_i in range(8):
+            page.insert_text((72, 420 + body_i * 40), f"Tall page {idx} clinical paragraph {body_i + 1}.", fontsize=11)
+        page.insert_text((72, 1740), "General Hospital Internal Copy", fontsize=9)
+        page.insert_text((430, 1775), f"LMDS-00020{idx}", fontsize=10)
+    doc.save(str(pdf))
+    doc.close()
+
+    resp = submit(
+        web,
+        pdf.name,
+        pdf.read_bytes(),
+        strip_repeated_headers_footers="true",
+        bates_prefix="Xyz",
+    )
+    assert resp.status_code == 200
+    job_id = resp.json["job_id"]
+    state = settled(web, job_id)
+    assert state["status"] == "done"
+    assert state["trust_summary"]["pages_with_bates"] == 4
+    assert state["page_details"][1]["running_lines_removed"] >= 1
+
+    rr = web.post(f"/api/jobs/{job_id}/page/2/rerun", json={"force_ocr": False})
+    assert rr.status_code == 200
+    md2 = rr.json["markdown"]
+    for expected in (
+        "Patient: Alex Doe",
+        "MRN: 121212",
+        "DOB: 01/05/2001",
+        "Xyz-12",
+        "Surgical records",
+        "General Hospital Internal Copy",
+        "LMDS-000202",
+    ):
+        assert expected in md2
+    assert rr.json["page"]["bates"] == ["LMDS-000202"]
+    assert rr.json["page"]["running_lines_removed"] == 0
+    assert rr.json["page"]["lost_chars"] == 0
+    assert rr.json["page"]["needs_review"] is True
+    assert "Re-run page kept its repeated header/footer lines." in rr.json["page"]["reasons"]
