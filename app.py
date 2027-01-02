@@ -347,9 +347,9 @@ def _input_path(path, roots):
         if not any(path.is_relative_to(root) for root in roots.values()):
             raise InputDenied()
     try:
-        if fs.linked(fs.validate(path)):
+        if not fs.WINDOWS and fs.linked(path):
             raise InputDenied()
-        return path.resolve(strict=True)
+        return fs.checked_path(path)
     except (OSError, RuntimeError, ValueError):
         raise InputDenied() from None
 
@@ -2308,7 +2308,7 @@ def _scan_allowed_folder(value, roots, recursive=True, limit=MAX_FOLDER_FILES):
                     continue
                 candidate = current / name
                 try:
-                    resolved = candidate.resolve(strict=True)
+                    resolved = fs.checked_path(candidate)
                 except (OSError, RuntimeError):
                     skipped += 1
                     continue

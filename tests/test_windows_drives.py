@@ -100,8 +100,13 @@ def test_drive_access_and_settings(kind, request, tmp_path, monkeypatch, web):
     monkeypatch.setenv("DOC2MD_ALLOWED_ROOTS", str(root))
     monkeypatch.setenv("DOC2MD_WRITE_ROOTS", str(root))
     policy = PathPolicy(private_dir(tmp_path / "private"), Limits()).for_client([root])
+    assert policy.roots and policy.writes
+    assert fs.checked_path(source).samefile(local / source.name)
     assert policy.check(source).samefile(local / source.name)
     assert policy.check(root / "new.md", write=True).parent.samefile(local)
+    assert policy.check(root / "new" / "sub" / "note.md", write=True).parents[2].samefile(local)
+    with pytest.raises(PathDenied):
+        policy.check(root / "new" / "sub" / "note.md")
     with pytest.raises(PathDenied):
         policy.check(drive / "other.txt")
     with pytest.raises(PathDenied):
@@ -213,3 +218,22 @@ def test_precreated_private_folders_give_recovery_steps(tmp_path):
         with pytest.raises(error, match="let doc2md create"):
             operation()
     assert not list(folder.iterdir())
+
+
+@windows
+def test_smb_claim_cleanup_checks_identity_and_bytes_on_delete_handle(tmp_path, monkeypatch):
+    claim = tmp_path / "empty.md"
+    claim.touch()
+    claimed = export.file_identity(claim)
+    # Simulate a swap after the path-based check and before opening for deletion.
+    with monkeypatch.context() as patch:
+        patch.setattr(export, "_placeholder_intact", lambda *args: True)
+        claim.rename(tmp_path / "previous")
+        claim.touch()
+        assert not export._drop_placeholder(claim, claimed, False)
+        new = export.file_identity(claim)
+        claim.write_bytes(b"someone else's bytes")
+        assert not export._drop_placeholder(claim, new, False)
+        assert claim.read_bytes() == b"someone else's bytes"
+    assert export._drop_placeholder(tmp_path / "previous", claimed, False)
+    assert not (tmp_path / "previous").exists()

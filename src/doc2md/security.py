@@ -234,7 +234,7 @@ class PathPolicy:
         # No filesystem content is read here. During exclusive publication the
         # destination can temporarily share its inode with a private stage.
         try:
-            if path.resolve() != path:
+            if fs.checked_path(path, missing=True) != path:
                 raise PathDenied()
             self._root(path, write)
         except (RuntimeError, OSError):
@@ -252,10 +252,9 @@ class PathPolicy:
                 path = fs.map_root(path, self.aliases)
                 if not any(path.is_relative_to(root) for root in self.roots):
                     raise PathDenied()
-            fs.validate(path, missing=write or missing)
-            if fs.linked(path):
+            if not fs.WINDOWS and fs.linked(path):
                 raise PathDenied()
-            path = path.resolve(strict=not (write or missing))
+            path = fs.checked_path(path, missing=write or missing)
             self._root(path, write)
             if path.exists():
                 info = path.lstat()

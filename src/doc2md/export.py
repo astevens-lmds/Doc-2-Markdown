@@ -564,6 +564,8 @@ def _drop_placeholder(target, claimed, directory):
     if not _placeholder_intact(target, claimed, directory):
         return False
     try:
+        if fs.WINDOWS and not directory:
+            return fs.remove_verified(target, hashlib.sha256(b"").hexdigest(), identity=tuple(claimed))
         fs.rmdir(target) if directory else fs.unlink(target)
     except OSError:
         return False

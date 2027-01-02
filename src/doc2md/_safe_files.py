@@ -185,7 +185,7 @@ def _check(handle, path, directory, *, anchor=False):
     attributes = _call(wf.GetFileInformationByHandle, handle)[0]
     if attributes & wc.FILE_ATTRIBUTE_REPARSE_POINT and _unsafe_reparse(attributes, _handle_tag(handle)):
         raise PermissionError(errno.EACCES, UNSUPPORTED_FOLDER, str(path))
-    if bool(attributes & wc.FILE_ATTRIBUTE_DIRECTORY) != directory:
+    if directory is not None and bool(attributes & wc.FILE_ATTRIBUTE_DIRECTORY) != directory:
         raise PermissionError(errno.EACCES, "Refusing a link or unexpected file type", str(path))
     final = _call(wf.GetFinalPathNameByHandle, handle, 0)
     if os.path.normcase(final.rstrip("\\")) == os.path.normcase(_extended(path).rstrip("\\")):
@@ -263,6 +263,45 @@ def resolved_directory(path):
         with pin(path) as ref:
             return ref.path
     return path.resolve(strict=True)
+
+
+def checked_path(path, *, missing=False):
+    """Resolve the existing prefix without a second, following realpath on SMB.
+
+    Pin every parent. For an existing leaf use a metadata handle, which
+    neither reads a placeholder nor needs to open an export for data access.
+    A missing suffix is allowed only after all components pass _absolute.
+    """
+    if not WINDOWS:
+        return path.resolve(strict=not missing)
+    path = _absolute(path)
+    if path == path.parent:
+        return resolved_directory(path)
+    parent = _Directory(path.anchor)
+    try:
+        for index, name in enumerate(path.parts[1:-1], 1):
+            try:
+                parent = _Directory(parent.child(name), parent)
+            except FileNotFoundError:
+                if missing:
+                    return parent.path.joinpath(*path.parts[index:])
+                raise
+        leaf = parent.child(path.name)
+        try:
+            handle = _call(wf.CreateFile, _extended(leaf), 0x80,
+                           wc.FILE_SHARE_READ | wc.FILE_SHARE_WRITE | wc.FILE_SHARE_DELETE,
+                           None, wc.OPEN_EXISTING,
+                           wc.FILE_FLAG_BACKUP_SEMANTICS | wf.FILE_FLAG_OPEN_REPARSE_POINT, None)
+        except FileNotFoundError:
+            if missing:
+                return leaf
+            raise
+        try:
+            return _check(handle, leaf, None)
+        finally:
+            handle.Close()
+    finally:
+        close(parent)
 
 
 def map_root(path, aliases):
@@ -589,7 +628,7 @@ def rename_noreplace(source, target):
     raise OSError(code, os.strerror(code), str(source))
 
 
-def remove_verified(path, digest):
+def remove_verified(path, digest, *, identity=None):
     """On Windows, hash and mark the very same file for deletion under a deny-write handle."""
     with _parent(path, None) as target:
         handle = _call(wf.CreateFile, _extended(target), wc.GENERIC_READ | wc.DELETE,
@@ -597,12 +636,19 @@ def remove_verified(path, digest):
         try:
             _check(handle, target, False)
             if _call(wf.GetFileInformationByHandle, handle)[7] != 1:
-                return
+                handle.Close()
+                return False
             fd = msvcrt.open_osfhandle(int(handle), os.O_BINARY | os.O_RDONLY)
             handle.Detach()
         except BaseException:
             handle.Close()
             raise
         with os.fdopen(fd, "rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() == digest:
-                _call(wf.SetFileInformationByHandle, _handle(fd), wf.FileDispositionInfo, True)
+            if identity is not None:
+                info = fstat(fd)
+                if (info.st_dev, info.st_ino) != identity:
+                    return False
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                return False
+            _call(wf.SetFileInformationByHandle, _handle(fd), wf.FileDispositionInfo, True)
+            return True
