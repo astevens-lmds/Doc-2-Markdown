@@ -34,7 +34,6 @@ import json
 import os
 import stat
 import sys
-import tempfile
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -255,7 +254,7 @@ def record_exports(output_root, published) -> None:
     files = {rel: {"sha256": digest} for rel, digest in prior.items()}
     files.update({rel: {"sha256": digest} for rel, digest in published.items()})
     payload = json.dumps({"doc2md_exports": 1, "files": dict(sorted(files.items()))}, indent=1)
-    fd, staged = tempfile.mkstemp(prefix=".doc2md-exports-", suffix=".tmp", dir=output_root)
+    fd, staged = fs.mkstemp(prefix=".doc2md-exports-", suffix=".tmp", dir=output_root)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(payload)

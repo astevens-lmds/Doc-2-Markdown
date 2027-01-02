@@ -169,6 +169,8 @@ def _single_thread_onnx():
         import onnxruntime as ort
     except ImportError:
         return
+    if fs.WINDOWS:
+        ort.disable_telemetry_events()
     original = ort.InferenceSession
     if getattr(original, "_doc2md_single_thread", False):
         return
@@ -194,6 +196,8 @@ def _init_worker(cancel_event, progress_queue, quiet, slot_folder, slot_count, s
         import tempfile
         real_scratch = os.path.realpath(scratch)
         os.environ["TMPDIR"] = tempfile.tempdir = real_scratch
+        if fs.WINDOWS:
+            os.environ["TEMP"] = os.environ["TMP"] = real_scratch
         os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(real_scratch, "torchinductor")
     _single_thread_onnx()
     _worker_state.update(cancel=cancel_event, queue=progress_queue,

@@ -8,9 +8,12 @@ Only single components are accepted relative to a pin. No process-wide patches.
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import re
+import secrets
 import stat
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -88,10 +91,10 @@ def _retry(fn, *args):
         try:
             return fn(*args)
         except OSError as exc:
-            if getattr(exc, "winerror", None) not in (32, 33):
+            if getattr(exc, "winerror", None) not in (5, 32, 33):
                 raise
             if delay is None:
-                raise PermissionError(errno.EACCES, "File in use. Close it in other programs and retry.",
+                raise PermissionError(errno.EACCES, "File in use or access denied. Check permissions and close other programs before retrying.",
                                       str(args[0])) from exc
             time.sleep(delay)
 
@@ -159,6 +162,9 @@ def _check(handle, path, directory):
         raise PermissionError(errno.EACCES, "Refusing a link or unexpected file type", str(path))
     final = _call(wf.GetFinalPathNameByHandle, handle, 0)
     if os.path.normcase(final.rstrip("\\")) != os.path.normcase(_extended(path).rstrip("\\")):
+        # TEMP and the Python launcher may supply an 8.3 short-name alias.
+        if "~" in str(path) and os.path.samefile(final, _extended(path)):
+            return
         raise PermissionError(errno.EACCES, "Opened path differs from requested path", str(path))
 
 
@@ -170,6 +176,8 @@ class _Directory:
         self.handles = list(parent.handles) if parent else []
         components = [self.path] if parent else [*reversed(self.path.parents), self.path]
         for part in components:
+            # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES. Holding only metadata
+            # access would not participate in Windows sharing checks.
             handle = _call(wf.CreateFile, _extended(part), 0x81 | wc.READ_CONTROL,
                            wc.FILE_SHARE_READ, None, wc.OPEN_EXISTING,
                            wc.FILE_FLAG_BACKUP_SEMANTICS | wf.FILE_FLAG_OPEN_REPARSE_POINT, None)
@@ -370,23 +378,28 @@ def lock(fd, *, wait=True, unlock=False):
     ov = pywintypes.OVERLAPPED()
     ov.Offset = 1 << 20
     if unlock:
-        return _call(wf.UnlockFileEx, _handle(fd), 0, 1, ov)
+        return _call(wf.UnlockFileEx, _handle(fd), 1, 0, ov)
     try:
-        wf.LockFileEx(_handle(fd), 2 if wait else 3, 0, 1, ov)
+        wf.LockFileEx(_handle(fd), 2 if wait else 3, 1, 0, ov)
     except pywintypes.error as exc:
         if exc.winerror == 33:
             raise BlockingIOError(errno.EAGAIN, "Lock is held") from None
         raise ctypes.WinError(exc.winerror) from None
 
 
-def mkdtemp(*, prefix):
-    import tempfile
+def mkdtemp(*, prefix, dir=None):
     if not WINDOWS:
-        return tempfile.mkdtemp(prefix=prefix)
-    import secrets
-    folder = Path(tempfile.gettempdir()) / (prefix + secrets.token_hex(12))
+        return tempfile.mkdtemp(prefix=prefix, dir=dir)
+    folder = Path(dir or tempfile.gettempdir()) / (prefix + secrets.token_hex(12))
     mkdir(folder, 0o700)
     return str(folder)
+
+
+def mkstemp(*, dir, prefix, suffix=""):
+    if not WINDOWS:
+        return tempfile.mkstemp(dir=dir, prefix=prefix, suffix=suffix)
+    path = Path(dir) / (prefix + secrets.token_hex(12) + suffix)
+    return open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600), str(path)
 
 
 def read_source(path):
@@ -411,7 +424,7 @@ def protect_copy(path):
             handle.Close()
 
 
-_RENAME_UNSUPPORTED = {errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS}
+_RENAME_UNSUPPORTED = set() if WINDOWS else {errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS}
 
 
 def rename_noreplace(source, target):
@@ -421,7 +434,12 @@ def rename_noreplace(source, target):
     """
     if WINDOWS:
         with _parent(source, None) as src, _parent(target, None) as dst:
-            _retry(os.rename, _extended(src), _extended(dst))
+            try:
+                _retry(os.rename, _extended(src), _extended(dst))
+            except PermissionError as error:
+                if os.path.lexists(_extended(dst)):
+                    raise FileExistsError(errno.EEXIST, "Output exists", str(dst)) from error
+                raise
         return True
     import ctypes
     import sys
@@ -445,3 +463,22 @@ def rename_noreplace(source, target):
     if code in _RENAME_UNSUPPORTED:
         return False
     raise OSError(code, os.strerror(code), str(source))
+
+
+def remove_verified(path, digest):
+    """On Windows, hash and mark the very same file for deletion under a deny-write handle."""
+    with _parent(path, None) as target:
+        handle = _call(wf.CreateFile, _extended(target), wc.GENERIC_READ | wc.DELETE,
+                       wc.FILE_SHARE_READ, None, wc.OPEN_EXISTING, wf.FILE_FLAG_OPEN_REPARSE_POINT, None)
+        try:
+            _check(handle, target, False)
+            if _call(wf.GetFileInformationByHandle, handle)[7] != 1:
+                return
+            fd = msvcrt.open_osfhandle(int(handle), os.O_BINARY | os.O_RDONLY)
+            handle.Detach()
+        except BaseException:
+            handle.Close()
+            raise
+        with os.fdopen(fd, "rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() == digest:
+                _call(wf.SetFileInformationByHandle, _handle(fd), wf.FileDispositionInfo, True)

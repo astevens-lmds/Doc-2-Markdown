@@ -147,8 +147,10 @@ def _roots(paths):
     for path in paths:
         try:
             path = Path(path).expanduser()
-            if path.is_absolute() and path.is_dir():
-                yield fs.validate(path).resolve(strict=True)
+            if fs.WINDOWS and path.root and path == path.parent:
+                raise PathDenied()
+            if path.is_absolute() and fs.validate(path).is_dir():
+                yield path.resolve(strict=True)
         except (ValueError, RuntimeError, OSError):
             continue
 
@@ -177,6 +179,10 @@ class PathPolicy:
             self._narrow(client_roots)
 
     def _narrow(self, client_roots):
+        if fs.WINDOWS:
+            # An untrusted roots/list must never provoke a lookup on another SMB server.
+            client_roots = [p for p in client_roots if any(Path(p).drive.lower() == root.drive.lower()
+                                                          for root in self.roots)]
         client = tuple(_roots(client_roots))
         self.roots = _intersect(self.roots, client)
         self.writes = _intersect(self.writes, client)
@@ -218,7 +224,11 @@ class PathPolicy:
             path = Path(value)
             if not self.roots or ".." in path.parts or not value:
                 raise PathDenied()
+            if fs.WINDOWS and bool(path.drive) != bool(path.root):
+                raise PathDenied()
             path = self.roots[0] / path
+            if fs.WINDOWS and not any(path.is_relative_to(root) for root in self.roots):
+                raise PathDenied()
             fs.validate(path, missing=write or missing)
             if fs.linked(path):
                 raise PathDenied()

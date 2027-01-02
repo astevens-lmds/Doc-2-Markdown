@@ -197,7 +197,7 @@ def get_about():
         name="Doc-2-Markdown",
         version=doc2md.__version__,
         local_only=True,
-        statement="Local only — nothing leaves this Mac.",
+        statement="Local only — nothing leaves this PC." if fs.WINDOWS else "Local only — nothing leaves this Mac.",
         licences=[
             {"name": "Doc-2-Markdown", "licence": "MIT", "note": "Internal firm document converter."},
             {"name": "PyMuPDF / pymupdf4llm", "licence": "AGPL-3.0",
@@ -326,11 +326,16 @@ class InputDenied(Exception):
     """A local path that is not a regular file under an allowed folder."""
 
 
+def _outside_windows_roots(path, roots):
+    # Check the spelling before any stat or resolve that could contact a UNC server.
+    return fs.WINDOWS and (".." in path.parts or not any(path.is_relative_to(root) for root in roots))
+
+
 def _input_root(value):
     """Validate one allowed folder and return its resolved form."""
     if not isinstance(value, str) or not value.strip() or "\0" in value:
         raise ValueError("Invalid folder")
-    path = Path(value.strip()).expanduser()
+    path = Path(value if fs.WINDOWS else value.strip()).expanduser()
     if not path.is_absolute():
         raise ValueError("Folder must be absolute")
     resolved = fs.validate(path).resolve(strict=True)
@@ -370,7 +375,7 @@ def _stage_local_input(value, roots, destination, max_bytes):
     if not isinstance(value, str) or not value or "\0" in value:
         raise InputDenied()
     path = Path(value).expanduser()
-    if not path.is_absolute() or fs.linked(path):
+    if not path.is_absolute() or _outside_windows_roots(path, roots) or fs.linked(path):
         raise InputDenied()
     try:
         path = fs.validate(path).resolve(strict=True)
@@ -1084,11 +1089,11 @@ def _save_job(state):
     directory = TEMP_DIR / state["job_id"]
     record = {key: state[key] for key in JOB_FIELDS if key in state}
     encoded = json.dumps(record, allow_nan=False)
-    stage = tempfile.mkdtemp(dir=directory, prefix=".stage-")
+    stage = fs.mkdtemp(dir=directory, prefix=".stage-")
     try:
         index = Path(stage) / "job.json"
-        index.write_text(encoded, encoding="utf-8")
-        fs.chmod(index, 0o600, follow_symlinks=False)
+        with os.fdopen(fs.open(index, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+            out.write(encoded.encode("utf-8"))
         fs.replace(index, directory / "job.json")
     finally:
         try:
@@ -1669,7 +1674,7 @@ def _job_input(directory, state):
 
 def _stage_file(directory, name, write):
     """Write a private file in ``directory``, move it to ``name`` atomically; return its SHA-256."""
-    fd, staged = tempfile.mkstemp(dir=directory, prefix=".stage-")
+    fd, staged = fs.mkstemp(dir=directory, prefix=".stage-")
     try:
         with os.fdopen(fd, "wb") as stream:
             write(stream)
@@ -2020,7 +2025,9 @@ def _start(job_id, target, *args):
 
 @app.post("/api/convert")
 def convert():
-    local_path = request.form.get("path", "").strip()
+    local_path = request.form.get("path", "")
+    if not fs.WINDOWS:
+        local_path = local_path.strip()
     file = request.files.get("file")
     if local_path:
         name = Path(local_path).name
@@ -2229,8 +2236,8 @@ def _open_allowed_dir(value, roots):
     """Open an allowed directory by walking from its allowed root with O_NOFOLLOW."""
     if not isinstance(value, str) or not value.strip() or "\0" in value:
         raise InputDenied()
-    path = Path(value.strip()).expanduser()
-    if not path.is_absolute() or fs.linked(path):
+    path = Path(value if fs.WINDOWS else value.strip()).expanduser()
+    if not path.is_absolute() or _outside_windows_roots(path, roots) or fs.linked(path):
         raise InputDenied()
     try:
         resolved = fs.validate(path).resolve(strict=True)
@@ -2343,7 +2350,7 @@ def _inspect_payload(report, name, limits):
             or len(report.pages) >= 500
         ):
             data["memory_advice"] = (
-                f"This Mac has {int(round(mem['system_memory_gb']))} GB of memory. "
+                f"This computer has {int(round(mem['system_memory_gb']))} GB of memory. "
                 "Large scanned records take longer — consider splitting into 500-page volumes, "
                 "turning on 'Use less memory' under Advanced, or closing other heavy apps."
             )
@@ -2377,8 +2384,9 @@ def inspect_path():
         return jsonify(error="Add an allowed folder in Settings to convert by path"), 400
     # Check if the allowed path is a folder first.
     if isinstance(value, str) and value.strip() and "\0" not in value:
-        raw_path = Path(value.strip()).expanduser()
-        if raw_path.is_absolute() and not fs.linked(raw_path) and raw_path.is_dir():
+        raw_path = Path(value if fs.WINDOWS else value.strip()).expanduser()
+        if (raw_path.is_absolute() and not _outside_windows_roots(raw_path, roots)
+                and not fs.linked(raw_path) and raw_path.is_dir()):
             try:
                 folder, files, skipped, total_bytes, truncated = _scan_allowed_folder(value, roots)
             except InputDenied:
@@ -2412,7 +2420,9 @@ def inspect_path():
 def convert_folder():
     """Convert all supported regular files inside an allowlisted folder."""
     payload = request.get_json(silent=True) or request.form or {}
-    value = str(payload.get("path", "")).strip()
+    value = str(payload.get("path", ""))
+    if not fs.WINDOWS:
+        value = value.strip()
     config = load_config()
     roots = _allowed_roots(config)
     if not roots:
@@ -3445,7 +3455,7 @@ def _backup_output_file(job_dir):
     opened = _open_artifact(job_dir, "output.md")
     if opened is None:
         return
-    fd, tmp_path = tempfile.mkstemp(dir=job_dir, prefix=".stage-")
+    fd, tmp_path = fs.mkstemp(dir=job_dir, prefix=".stage-")
     try:
         with opened, os.fdopen(fd, "wb") as out:
             shutil.copyfileobj(opened, out, 1 << 20)
@@ -4103,8 +4113,8 @@ def _resolve_reveal_target(job_id=None, part=None, path=None):
         roots = _allowed_roots(load_config())
         if not roots:
             raise InputDenied()
-        raw = Path(path.strip()).expanduser()
-        if not raw.is_absolute() or fs.linked(raw):
+        raw = Path(path if fs.WINDOWS else path.strip()).expanduser()
+        if not raw.is_absolute() or _outside_windows_roots(raw, roots) or fs.linked(raw):
             raise InputDenied()
         try:
             resolved = fs.validate(raw).resolve(strict=True)
@@ -4195,7 +4205,7 @@ def test_local_ai():
             else:
                 return jsonify(ok=False, error=f"Local server replied with HTTP {resp.status_code}. Check that Ollama or LM Studio is running.")
     except requests.RequestException:
-        return jsonify(ok=False, error="Could not connect to the local server. Make sure Ollama or LM Studio is running on this Mac.")
+        return jsonify(ok=False, error="Could not connect to the local server. Make sure Ollama or LM Studio is running on this computer.")
     except ValueError:
         return jsonify(ok=False, error="The local server did not return a valid model list.")
     if model:
@@ -4207,7 +4217,7 @@ def test_local_ai():
             return jsonify(ok=False, models=models_found,
                            error=f"Connected, but model '{model}' was not found on this server.")
         return jsonify(ok=True, models=models_found,
-                       message=f"Connected locally. Model '{model}' is ready on this Mac.")
+                       message=f"Connected locally. Model '{model}' is ready on this computer.")
     if models_found:
         return jsonify(ok=True, models=models_found,
                        message=f"Connected locally. Found {len(models_found)} installed model(s).")

@@ -79,7 +79,7 @@ def _remove_tree(fd_parent, name):
     except OSError:
         return False
     try:
-        for entry in fs.listdir(fd):
+        for entry in sorted(fs.listdir(fd), key=lambda name: name == ".lock"):
             # Entries may vanish meanwhile: on exFAT, deleting .lock also removes
             # its AppleDouble sidecar ._.lock.
             try:
@@ -109,7 +109,7 @@ def _remove_scratch_tree(fd_parent, name):
     except OSError:
         return False
     try:
-        for entry in fs.listdir(fd):
+        for entry in sorted(fs.listdir(fd), key=lambda name: name == ".lock"):
             try:
                 info = fs.stat_at(entry, dir_fd=fd, follow_symlinks=False)
                 if stat.S_ISDIR(info.st_mode) and not fs.reparse(info):
@@ -125,6 +125,8 @@ def _remove_scratch_tree(fd_parent, name):
         return True
     except OSError:
         return False
+
+
 class StaleCheckpoint(OSError):
     """The checkpoint folder was removed while it was being opened: open the key again."""
 
@@ -147,7 +149,11 @@ class RunFolder:
                 self._lock_fd = fs.open(".lock", os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600, dir_fd=self.fd)
             except FileNotFoundError:
                 raise StaleCheckpoint(getattr(errno, "ESTALE", errno.ENOENT), "Checkpoint folder was removed") from None
-        fs.lock(self._lock_fd, wait=wait)
+        try:
+            fs.lock(self._lock_fd, wait=wait)
+        except OSError:
+            self.unlock()
+            raise
         # The lock counts only if it is this key's live lock file in this key's live folder:
         # a cleanup that held the lock may have removed both just before we got it.
         try:

@@ -147,3 +147,29 @@ def test_exclusive_reader(tmp_path):
     finally:
         handle.Close()
     assert path.read_text() == "synthetic"
+
+
+def test_transient_sharing_violation(monkeypatch):
+    retries = []
+    monkeypatch.setattr(fs.time, "sleep", retries.append)
+
+    def move(source, dest):
+        if not retries:
+            error = PermissionError()
+            error.winerror = 32
+            raise error
+        return dest
+
+    assert fs._retry(move, "old", "new") == "new"
+    assert retries == [0.025]
+
+
+@windows
+def test_unapproved_share_never_probed(tmp_path, monkeypatch):
+    monkeypatch.setenv("DOC2MD_ALLOWED_ROOTS", str(tmp_path))
+    policy = PathPolicy(tmp_path / "private", Limits())
+    with monkeypatch.context() as patch:
+        patch.setattr(fs, "validate", lambda *a, **kw: pytest.fail("probed an unapproved share"))
+        with pytest.raises(PathDenied):
+            policy.check(r"\\untrusted.invalid\share\document.txt")
+        assert not policy.for_client([r"\\untrusted.invalid\share\records"]).roots

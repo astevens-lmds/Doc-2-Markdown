@@ -47,6 +47,8 @@ async def client_roots(ctx):
                 if _os.name == "nt" and re.match(r"^/[A-Za-z]:/", local):
                     local = local[1:]
                 paths.append(local)
+            elif _os.name == "nt" and uri.scheme == "file" and uri.hostname == uri.netloc:
+                paths.append("//" + uri.netloc + unquote(uri.path, errors="strict"))
         return paths
     except Exception:
         # An advertised but unavailable roots list must not widen access.

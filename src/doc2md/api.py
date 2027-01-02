@@ -316,6 +316,8 @@ def convert(path, options: Optional[ConvertOptions] = None, *,
 
     if paged:
         page_count = pageset.page_count
+        if fs.WINDOWS and any("TesseractNotFoundError" in w for w in pageset.warnings):
+            pageset.warnings.append("Install Tesseract OCR with English language data and add it to PATH.")
         pages = tuple(
             PageReport(
                 n,
@@ -363,6 +365,7 @@ def inspect(path) -> InspectReport:
     """Describe a document without converting it: pages, text layer, scans."""
     path = Path(path)
     try:
+        fs.validate(path, missing=True)
         is_file = path.is_file()
     except OSError as error:
         raise SourceUnreadable(f"Cannot read {path.name}") from error

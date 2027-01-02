@@ -148,7 +148,7 @@ def load_config():
     
     if CONFIG_FILE.exists():
         try:
-            with open(CONFIG_FILE, 'r') as f:
+            with fs.read_source(CONFIG_FILE) as f:
                 config = json.load(f)
                 
                 # Migration: Move old 'openrouter_api_key' to new structure
@@ -179,8 +179,8 @@ def save_config(config):
     ensure_data_dir(CONFIG_FILE.parent)
     with tempfile.TemporaryDirectory(dir=CONFIG_FILE.parent) as stage:
         staged = Path(stage) / CONFIG_FILE.name
-        staged.write_text(json.dumps(config, indent=4), encoding="utf-8")
-        staged.chmod(0o600)
+        with os.fdopen(fs.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as out:
+            json.dump(config, out, indent=4)
         fs.replace(staged, CONFIG_FILE)
 
 
@@ -194,7 +194,7 @@ def load_usage():
     }
     if USAGE_FILE.exists():
         try:
-            with open(USAGE_FILE, 'r') as f:
+            with fs.read_source(USAGE_FILE) as f:
                 usage = json.load(f)
                 current_month = datetime.now().strftime("%Y-%m")
                 if usage.get("month") != current_month:
@@ -208,8 +208,11 @@ def load_usage():
 def save_usage(usage):
     """Save usage tracking data."""
     ensure_data_dir(USAGE_FILE.parent)
-    with open(USAGE_FILE, 'w') as f:
-        json.dump(usage, f, indent=4)
+    with tempfile.TemporaryDirectory(dir=USAGE_FILE.parent) as stage:
+        staged = Path(stage) / USAGE_FILE.name
+        with os.fdopen(fs.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as out:
+            json.dump(usage, out, indent=4)
+        fs.replace(staged, USAGE_FILE)
 
 
 # Available models with pricing (per 1M tokens)

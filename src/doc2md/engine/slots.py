@@ -1,6 +1,6 @@
 """Cross-process CPU and Docling slots: machine-wide caps on busy page workers.
 
-A slot is an advisory ``flock`` on one of ``count`` files in a private
+A slot is a kernel lock (flock or LockFileEx) on one of ``count`` files in a private
 folder (:func:`shared_slots`: one folder in the data directory, shared by the CLI,
 MCP and the web app; processes with different ``DOC2MD_DATA_DIR`` values have
 separate budgets, and concurrent jobs started with different counts share the
@@ -177,8 +177,10 @@ class SlotPool:
                 try:
                     fs.lock(fd, wait=False)
                     return fd
-                except BlockingIOError:
+                except OSError as exc:
                     fs.close(fd)
+                    if fs.WINDOWS and not isinstance(exc, BlockingIOError):
+                        raise
             if cancelled():
                 return None
             time.sleep(poll)
@@ -197,8 +199,12 @@ class SlotPool:
             try:
                 fs.lock(fd, wait=False)
                 held.append(fd)
-            except BlockingIOError:
+            except OSError as exc:
                 fs.close(fd)   # held by another conversion (or by us already)
+                if fs.WINDOWS and not isinstance(exc, BlockingIOError):
+                    for other in held:
+                        fs.close(other)
+                    raise
         return held
 
     def acquire(self, cancelled=lambda: False, poll=0.05, *, docling: bool = False):

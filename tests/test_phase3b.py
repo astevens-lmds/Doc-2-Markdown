@@ -874,6 +874,7 @@ def test_docling_conversion_under_sandbox_exec_zero_network_and_no_telemetry(tmp
 
     out_md = work / "bundle.md"
     env = {
+        **{k: os.environ[k] for k in ("SystemRoot", "TEMP", "USERPROFILE", "LOCALAPPDATA", "PYTHONUTF8") if k in os.environ},
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(home),
         "TMPDIR": str(tmp),
@@ -1049,6 +1050,7 @@ docling_engine.DoclingEngine.run_window = fake_run_window
 
     # Test with DOC2MD_MEMORY_GB=16 -> docling_count == 2
     env = {
+        **{k: os.environ[k] for k in ("SystemRoot", "TEMP", "USERPROFILE", "LOCALAPPDATA", "PYTHONUTF8") if k in os.environ},
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(tmp_path),
         "TMPDIR": str(tmp_path),

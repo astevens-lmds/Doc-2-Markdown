@@ -18,7 +18,7 @@ from . import _safe_files as fs
 from ._deps import get_docx
 
 if not fs.WINDOWS:
-    from ._safe_files import fcntl  # exposed to POSIX lock probes
+    fcntl = fs.fcntl  # exposed to POSIX lock probes
 
 
 def numbered_paths(target):
@@ -698,7 +698,7 @@ class _Stage:
 
 def _write_journal(stage, journal):
     staged = stage / (_JOURNAL + ".new")
-    with open(staged, "x" if fs.WINDOWS else "w", encoding="utf-8") as stream:
+    with fs.pin(stage), open(staged, "x" if fs.WINDOWS else "w", encoding="utf-8") as stream:
         json.dump(journal, stream)
         stream.flush()
         os.fsync(stream.fileno())
@@ -792,7 +792,14 @@ def _finish_stage(stage):
     files = journal.get("files")
     for relative, digest in (files.items() if isinstance(files, dict) else ()):
         path = _journaled(stage, relative, (_SET_DIR,))
-        if path is not None and isinstance(digest, str) and _file_sha256(path) == digest:
+        if path is None or not isinstance(digest, str):
+            continue
+        if fs.WINDOWS:
+            try:
+                fs.remove_verified(path, digest)
+            except OSError:
+                pass  # absent, linked, or busy: anything remaining is kept below
+        elif _file_sha256(path) == digest:
             fs.unlink(path)
     built = stage / _SET_DIR
     if os.path.lexists(built) and _only_metadata(built, ()):
@@ -1155,9 +1162,11 @@ def publish_volumes(source, target, body, split_pages, output_format="markdown",
 def _write_stage(path, content, output_format="markdown"):
     """Write ``content`` to the private stage file ``path``, synced; return its SHA-256."""
     try:
-        _write_output(path, content, output_format)
+        with fs.pin(Path(path).parent):
+            _write_output(path, content, output_format)
     except BaseException:
-        Path(path).unlink(missing_ok=True)   # this process's own half-written file
+        if not fs.WINDOWS:
+            Path(path).unlink(missing_ok=True)   # this process's own half-written file
         raise
     digest = _file_sha256(path)
     if digest is None:
